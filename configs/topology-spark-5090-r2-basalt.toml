@@ -174,15 +174,15 @@ id = "eval-extra-stress"
 name = "Extra 5 Suites (Euro6/Tool/RPG)"
 role = "eval"
 workload = "memory_heavy"
-est_minutes = 28.0
+est_minutes = 7.4
 depends_on = ["gate-agentic", "prepare-basalt-spark"]
 requires = ["eval-long"]
-preferred_node = "spark"
+preferred_node = "rtx5090"
 movable = true
 priority = 85
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites euro6,toolbatch,translit,rpgbatch,cotstress --tag {tag} --workers {student_workers_spark}"
+cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites euro6,toolbatch,translit,rpgbatch,cotstress --tag {tag} --workers {student_workers_5090}"
 [tasks.cmd_by_node]
-rtx5090 = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites euro6,toolbatch,translit,rpgbatch,cotstress --tag {tag} --workers {student_workers_5090}"
+spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites euro6,toolbatch,translit,rpgbatch,cotstress --tag {tag} --workers {student_workers_spark}"
 
 [[tasks]]
 id = "eval-pfgen-a"
@@ -204,30 +204,30 @@ id = "eval-pfgen-b"
 name = "Japanese pfgen Shard B (16..30)"
 role = "eval"
 workload = "memory_heavy"
-est_minutes = 11.0
+est_minutes = 41.8
 depends_on = ["gate-agentic", "prepare-basalt-spark"]
 requires = ["eval-long"]
-preferred_node = "rtx5090"
+preferred_node = "spark"
 movable = true
 priority = 80
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers_5090}"
+cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers_spark}"
 [tasks.cmd_by_node]
-spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers_spark}"
+rtx5090 = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers_5090}"
 
 [[tasks]]
 id = "eval-code-mmlu"
 name = "HumanEval (164) + MMLU (300) + GSM8K (40)"
 role = "eval"
 workload = "compute_heavy"
-est_minutes = 5.5
+est_minutes = 23.1
 depends_on = ["gate-agentic", "prepare-basalt-spark"]
 requires = ["eval-short"]
-preferred_node = "rtx5090"
+preferred_node = "spark"
 movable = true
 priority = 75
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers_5090}"
+cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers_spark}"
 [tasks.cmd_by_node]
-spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers_spark}"
+rtx5090 = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers_5090}"
 
 [[tasks]]
 id = "eval-jaclean-pp15"
@@ -249,30 +249,60 @@ id = "eval-jaclean-pp0"
 name = "Japanese ja-clean pp0 (300)"
 role = "eval"
 workload = "memory_heavy"
-est_minutes = 12.5
+est_minutes = 3.3
 depends_on = ["gate-agentic", "prepare-basalt-spark"]
 requires = ["eval-long"]
-preferred_node = "spark"
+preferred_node = "rtx5090"
 movable = true
 priority = 72
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers_spark}"
+cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers_5090}"
 [tasks.cmd_by_node]
-rtx5090 = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers_5090}"
+spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers_spark}"
 
 [[tasks]]
-id = "eval-ibench"
-name = "Index-Translate (InstTrans/MEME/Sandglass)"
+id = "eval-meme"
+name = "Index-Translate MEME (1,200)"
 role = "eval"
 workload = "memory_heavy"
-est_minutes = 23.0
+est_minutes = 9.5
 depends_on = ["gate-agentic", "prepare-basalt-spark"]
-requires = ["eval-long"]
+requires = ["eval-short"]
 preferred_node = "spark"
 movable = true
-priority = 71
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites ibench --tag {tag} --workers {student_workers_spark}"
+priority = 83
+cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites meme --tag {tag} --workers {student_workers_spark}"
 [tasks.cmd_by_node]
-rtx5090 = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites ibench --tag {tag} --workers {student_workers_5090}"
+rtx5090 = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites meme --tag {tag} --workers {student_workers_5090}"
+
+[[tasks]]
+id = "eval-insttrans"
+name = "Index-Translate InstTrans (600)"
+role = "eval"
+workload = "memory_heavy"
+est_minutes = 9.5
+depends_on = ["gate-agentic", "prepare-basalt-spark"]
+requires = ["eval-long"]
+preferred_node = "rtx5090"
+movable = true
+priority = 71
+cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites insttrans --tag {tag} --workers {student_workers_5090}"
+[tasks.cmd_by_node]
+spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites insttrans --tag {tag} --workers {student_workers_spark}"
+
+[[tasks]]
+id = "eval-sandglass"
+name = "Index-Translate Sandglass (3,600)"
+role = "eval"
+workload = "memory_heavy"
+est_minutes = 7.0
+depends_on = ["gate-agentic", "prepare-basalt-spark"]
+requires = ["eval-long"]
+preferred_node = "rtx5090"
+movable = true
+priority = 70
+cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites sandglass --tag {tag} --workers {student_workers_5090}"
+[tasks.cmd_by_node]
+spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites sandglass --tag {tag} --workers {student_workers_spark}"
 
 # ---------------- Teacher Judging, MetricX & Unified Scoring ----------------
 
@@ -295,7 +325,7 @@ name = "Gemma-4 Judge + Eye 300 + MEME 1200 (Basalt)"
 role = "teacher"
 workload = "compute_heavy"
 est_minutes = 12.0
-depends_on = ["eval-core-s0", "eval-ibench"]
+depends_on = ["eval-core-s0", "eval-meme"]
 requires = ["teacher"]
 preferred_node = "rtx5090"
 movable = true
@@ -308,7 +338,7 @@ name = "CPU Unified Scorecard"
 role = "score"
 workload = "io_cpu"
 est_minutes = 1.5
-depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-ibench", "eval-qe", "gate-agentic-70k", "teacher-judge-eye"]
+depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge-eye"]
 requires = ["cpu"]
 preferred_node = "rtx5090"
 movable = false

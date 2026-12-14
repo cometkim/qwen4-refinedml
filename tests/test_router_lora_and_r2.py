@@ -193,7 +193,9 @@ def test_r2_configs_validate_cleanly():
         "diag-loop-64k",
         "gate-agentic",
         "gate-agentic-70k",
-        "eval-ibench",
+        "eval-insttrans",
+        "eval-meme",
+        "eval-sandglass",
         "eval-qe",
         "score-summary",
     } <= ids
@@ -209,6 +211,10 @@ def test_r2_configs_validate_cleanly():
         "diag-loop-64k",
         "gate-agentic",
         "gate-agentic-70k",
+        "eval-insttrans",
+        "eval-meme",
+        "eval-sandglass",
+        "eval-qe",
         "score-summary",
     } <= bids
     assert all("strata" not in t.cmd.lower() for t in btopo.tasks)
