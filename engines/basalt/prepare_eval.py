@@ -13,11 +13,13 @@ can run strictly on Basalt v2 across Windows x64 (RTX 5090 sm_120) and Linux ARM
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import subprocess
 import sys
+import time
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any
@@ -46,6 +48,31 @@ def _sha256_file(path: Path) -> str:
 
 def _ctx_label(ctx: int) -> str:
     return f"{ctx // 1024}k" if ctx % 1024 == 0 else str(ctx)
+
+
+@contextlib.contextmanager
+def _pack_lock(lock_path: Path, timeout_s: float = 900.0):
+    """Cross-platform lockfile so two GPUs on one host safely share one `.basalt` pack build."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()}\n".encode())
+            os.close(fd)
+            fd = None
+            break
+        except FileExistsError:
+            if time.time() - t0 > timeout_s:
+                typer.echo(f"[prepare-basalt] Timed out waiting for lock {lock_path}", err=True)
+                raise typer.Exit(code=1) from None
+            time.sleep(1.0)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            lock_path.unlink(missing_ok=True)
 
 
 def write_basalt_config(
@@ -175,6 +202,9 @@ def prepare(
     keep_gguf: Annotated[bool, typer.Option("--keep-gguf", help="Keep intermediate merged shard-1 GGUF after .basalt conversion.")] = False,
     sync_lora_from_env: Annotated[str, typer.Option("--sync-lora-from-env")] = "",
     remote_workdir: Annotated[str, typer.Option("--remote-workdir")] = "~/Workspace/src/github.com/cometkim/qwen4-refinedml",
+    serve: Annotated[bool, typer.Option("--serve", help="Ensure Basalt server is running with the primary generated config.")] = False,
+    pid_file: Annotated[Path | None, typer.Option("--pid-file", help="Optional PID file path when --serve is set.")] = None,
+    log_file: Annotated[Path | None, typer.Option("--log-file", help="Optional log file path when --serve is set.")] = None,
     force: Annotated[bool, typer.Option("--force")] = False,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
 ) -> None:
@@ -268,92 +298,93 @@ def prepare(
             "base_pack_name": base_pack_path.name if base_pack_path else "",
             "dflash2": df2_path.name if df2_path else "",
         }
-        cached = False
-        if not force and stamp_path.is_file() and out_pack.is_file():
-            try:
-                cached = json.loads(stamp_path.read_text(encoding="utf-8")) == want_stamp
-            except Exception:
-                cached = False
+        with _pack_lock(out_pack.with_suffix(".basalt.lock")):
+            cached = False
+            if not force and stamp_path.is_file() and out_pack.is_file():
+                try:
+                    cached = json.loads(stamp_path.read_text(encoding="utf-8")) == want_stamp
+                except Exception:
+                    cached = False
 
-        if cached:
-            typer.echo(f"[prepare-basalt] Stamp match ({adapter_sha[:12]}): reusing {out_pack.name}.")
-        else:
-            engines_dir.mkdir(parents=True, exist_ok=True)
-            gguf_for_convert = trunk_src
-            created_tmp = False
-            if lora_dir is not None:
-                merge_script = Path(__file__).resolve().parents[1] / "strata" / "merge_peft_gguf.py"
-                typer.echo(f"[prepare-basalt] Step 1/2: Merging PEFT + Router LoRA -> {tmp_shard1.name}")
-                rc = subprocess.run(
-                    [
-                        sys.executable,
-                        str(merge_script),
-                        "--lora",
-                        str(lora_dir),
-                        "--weights",
-                        str(weights_dir),
-                        "--src-trunk",
-                        str(trunk_src),
-                        "--out-trunk",
-                        str(tmp_shard1),
-                        "--records",
-                        str(lora_dir.parent / f"merge-basalt-{tag}.json"),
-                    ]
-                ).returncode
-                if rc != 0:
-                    raise typer.Exit(code=rc)
-                if shard2_src is not None:
-                    _link_or_copy(shard2_src, tmp_shard2)
-                gguf_for_convert = tmp_shard1
-                created_tmp = True
-
-            conv_cmd = [
-                sys.executable,
-                str(conv_path),
-                "--gguf",
-                str(gguf_for_convert),
-                "--compat-bf16",
-                "--name",
-                f"Qwen4-35B-A3B-RefinedML {tag}",
-                "--out",
-                str(out_pack),
-                "--force",
-            ]
-            if base_pack_path is not None and base_pack_path.is_file():
-                conv_cmd += ["--sections-from", str(base_pack_path)]
+            if cached:
+                typer.echo(f"[prepare-basalt] Stamp match ({adapter_sha[:12]}): reusing {out_pack.name}.")
             else:
-                conv_cmd += ["--no-vision"]
+                engines_dir.mkdir(parents=True, exist_ok=True)
+                gguf_for_convert = trunk_src
+                created_tmp = False
+                if lora_dir is not None:
+                    merge_script = Path(__file__).resolve().parents[1] / "strata" / "merge_peft_gguf.py"
+                    typer.echo(f"[prepare-basalt] Step 1/2: Merging PEFT + Router LoRA -> {tmp_shard1.name}")
+                    rc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(merge_script),
+                            "--lora",
+                            str(lora_dir),
+                            "--weights",
+                            str(weights_dir),
+                            "--src-trunk",
+                            str(trunk_src),
+                            "--out-trunk",
+                            str(tmp_shard1),
+                            "--records",
+                            str(lora_dir.parent / f"merge-basalt-{tag}.json"),
+                        ]
+                    ).returncode
+                    if rc != 0:
+                        raise typer.Exit(code=rc)
+                    if shard2_src is not None:
+                        _link_or_copy(shard2_src, tmp_shard2)
+                    gguf_for_convert = tmp_shard1
+                    created_tmp = True
 
-            typer.echo(f"[prepare-basalt] Step 2/2: Converting GGUF -> {out_pack.name}")
-            rc = subprocess.run(conv_cmd).returncode
-            if created_tmp and not keep_gguf:
-                tmp_shard1.unlink(missing_ok=True)
-                tmp_shard2.unlink(missing_ok=True)
-            if rc != 0:
-                raise typer.Exit(code=rc)
-            if df2_path is not None and base_pack_path is None:
-                import shutil
+                conv_cmd = [
+                    sys.executable,
+                    str(conv_path),
+                    "--gguf",
+                    str(gguf_for_convert),
+                    "--compat-bf16",
+                    "--name",
+                    f"Qwen4-35B-A3B-RefinedML {tag}",
+                    "--out",
+                    str(out_pack),
+                    "--force",
+                ]
+                if base_pack_path is not None and base_pack_path.is_file():
+                    conv_cmd += ["--sections-from", str(base_pack_path)]
+                else:
+                    conv_cmd += ["--no-vision"]
 
-                undo_dir = engines_dir / f"_undo-{tag}"
-                if undo_dir.exists():
-                    shutil.rmtree(undo_dir, ignore_errors=True)
-                typer.echo(f"[prepare-basalt] Attaching DFlash 2 drafter -> {out_pack.name}")
-                rc = subprocess.run(
-                    [
-                        sys.executable,
-                        str(conv_path),
-                        "--drafter",
-                        str(df2_path),
-                        "--into",
-                        str(out_pack),
-                        "--undo-dir",
-                        str(undo_dir),
-                    ]
-                ).returncode
-                shutil.rmtree(undo_dir, ignore_errors=True)
+                typer.echo(f"[prepare-basalt] Step 2/2: Converting GGUF -> {out_pack.name}")
+                rc = subprocess.run(conv_cmd).returncode
+                if created_tmp and not keep_gguf:
+                    tmp_shard1.unlink(missing_ok=True)
+                    tmp_shard2.unlink(missing_ok=True)
                 if rc != 0:
                     raise typer.Exit(code=rc)
-            stamp_path.write_text(json.dumps(want_stamp, indent=2) + "\n", encoding="utf-8")
+                if df2_path is not None and base_pack_path is None:
+                    import shutil
+
+                    undo_dir = engines_dir / f"_undo-{tag}"
+                    if undo_dir.exists():
+                        shutil.rmtree(undo_dir, ignore_errors=True)
+                    typer.echo(f"[prepare-basalt] Attaching DFlash 2 drafter -> {out_pack.name}")
+                    rc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(conv_path),
+                            "--drafter",
+                            str(df2_path),
+                            "--into",
+                            str(out_pack),
+                            "--undo-dir",
+                            str(undo_dir),
+                        ]
+                    ).returncode
+                    shutil.rmtree(undo_dir, ignore_errors=True)
+                    if rc != 0:
+                        raise typer.Exit(code=rc)
+                stamp_path.write_text(json.dumps(want_stamp, indent=2) + "\n", encoding="utf-8")
     else:
         typer.echo(f"[prepare-basalt] mode=config-only tag={tag} pack={out_pack}")
         if dry_run:
@@ -398,6 +429,16 @@ def prepare(
             teacher_pack=teacher_pack,
         )
     typer.echo(f"[prepare-basalt] Ready for `{tag}`.")
+    if serve:
+        serve_script = Path(__file__).resolve().parent / "serve_basalt.py"
+        serve_cmd = [sys.executable, str(serve_script), "ensure", "--config", str(cfg_primary)]
+        if pid_file is not None:
+            serve_cmd += ["--pid-file", str(pid_file)]
+        if log_file is not None:
+            serve_cmd += ["--log-file", str(log_file)]
+        rc = subprocess.run(serve_cmd).returncode
+        if rc != 0:
+            raise typer.Exit(code=rc)
 
 
 if __name__ == "__main__":

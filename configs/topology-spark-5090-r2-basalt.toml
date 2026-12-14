@@ -1,75 +1,79 @@
-# Unified Basalt-Only Multi-Node Topology for `r2` Clean Redesign: DGX Spark GB10 (ARM64) + RTX 5090 (Windows x64)
+# Hardware-Agnostic Declarative Basalt-Only DAG Topology for `r2`
 #
-# Eliminates Strata completely — runs BOTH Student (`Qwen4-35B-A3B-RefinedML`) and Teacher (`Gemma-4-31B-IT`)
-# strictly through Basalt v0.7.3+ (`engines/basalt/prepare_eval.py` + `engines/basalt/serve_basalt.py`):
-#   - Prerequisites (one-time per host):
-#       1. Install Basalt v0.7.3 (`windows-x64` on RTX 5090, `linux-arm64` on DGX Spark GB10) + `jinja2` venv.
-#       2. Set `BASALT_BIN`, `BASALT_DIR`, `BASALT_BASE_PACK`, `BASALT_CONVERT_PY`, `BASALT_CONFIG` in `.env`.
-#   - Per-run deterministic automation:
-#       - `prepare-basalt-5090` / `prepare-basalt-spark` automatically merge PEFT+Router LoRA, build `.basalt` packs,
-#         and emit `$REFINEDML_DATA_DIR/runs/engines/basalt-{tag}*.json` (`--kv int8`, 32K + 96K) before any eval starts.
+# Design principles:
+#   1. Nodes inherit speeds, capabilities & optimal Basalt flags from hardware-class `node_type` presets
+#      (`uma-128g`, `blackwell-32g`, `blackwell-16g`, `blackwell-96g`, `hopper-80g`, or custom `[node_types.*]`).
+#   2. Each `[[nodes]]` entry is a LOGICAL GPU worker — one host with 2 GPUs simply defines 2 workers with
+#      distinct `gpu_index` (ports, PIDs, logs & API URLs auto-isolate per worker; shared `.basalt` build is lock-safe).
+#   3. Tasks declare ONLY hardware-independent `work_units` (reference minutes on a 1.0x node) + `workload` + `requires`.
+#      Only tasks needing a specific capability (`train`, `long-ctx`) or final aggregation set constraints;
+#      HEFT dynamically computes placement & ETA for any mix of nodes:
+#        - Spark-only:       `refinedml-schedule plan --topology configs/topology-spark-5090-r2-basalt.toml --drop-node rtx5090`
+#        - Add rented H100:  `refinedml-schedule plan --topology configs/topology-spark-5090-r2-basalt.toml --add-node id=h100,type=hopper-80g,ssh_env=H100_SSH_HOST,workdir=~/qwen4-refinedml,sync_lora_env=SPARK_SSH_HOST`
+#        - Dual-GPU 1 host:  `refinedml-schedule plan --topology configs/topology-spark-5090-r2-basalt.toml --add-node id=local-gpu0,type=blackwell-16g,gpu_index=0,transport=local,sync_lora_env=SPARK_SSH_HOST`
 
 [topology]
-name = "spark-5090-r2-basalt"
+name = "r2-basalt-agnostic"
 mode = "multi-node-dag"
-description = "Basalt-only unified r2 multi-node DAG (auto LoRA -> .basalt pack -> v2 JSON config on both Spark ARM64 & RTX 5090)"
+description = "Hardware-agnostic declarative Basalt-only r2 DAG (node_type presets + work_units + dynamic HEFT placement)"
 max_hours = 12.0
 rebalance_drift_pct = 0.15
 rebalance_min_delta_min = 2.0
 
 [vars]
 train_config = "configs/train-r2a-kl-sft.toml"
-student_workers_5090 = "12"
-student_workers_spark = "12"
 teacher_workers = "4"
+ensure_student = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -{node_id} --ctx 32768 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {max_running} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
+ensure_student_96k = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -{node_id}-96k --ctx 98304 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running 2 --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
+
+# ---------------- Logical GPU Workers (inherit from built-in hardware presets) ----------------
 
 [[nodes]]
 id = "spark"
+node_type = "uma-128g"
 label = "DGX Spark GB10 (128 GB UMA · Basalt ARM64)"
-mem_gib = 121.0
-bw_gbs = 273.0
-tdp_w = 170.0
-compute_speed = 1.0
-memory_path_speed = 1.0
-max_concurrent = 1
-capabilities = ["train", "dpo", "merge", "eval-long", "eval-medium", "eval-short", "agentic", "teacher", "metricx", "basalt-long", "cpu"]
 transport = "auto"
 match_gpu = "GB10"
 ssh_host_env = "SPARK_SSH_HOST"
 remote_workdir = "~/Workspace/src/github.com/cometkim/qwen4-refinedml"
 gpu_index = 0
-gpu_idle_mib = 2000
 enabled = true
 optional = false
 
 [[nodes]]
 id = "rtx5090"
+node_type = "blackwell-32g"
 label = "NVIDIA RTX 5090 (32 GB GDDR7 · Basalt x64)"
-mem_gib = 32.0
-bw_gbs = 1792.0
-tdp_w = 575.0
-compute_speed = 4.20
-memory_path_speed = 3.80
-max_concurrent = 1
-capabilities = ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu"]
 transport = "auto"
 match_gpu = "RTX 5090"
 ssh_host_env = "RTX5090_SSH_HOST"
 gpu_index = 1
-gpu_idle_mib = 2000
 enabled = true
 optional = true
+[nodes.vars]
+sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
 
-# ---------------- Stage 1: Clean r2 Data Surgery, KL-SFT & Deterministic Basalt Pack Prep ----------------
+# Optional 2nd GPU on the same workstation (flip `enabled = true` to run both local GPUs in parallel):
+# [[nodes]]
+# id = "local-gpu0"
+# node_type = "blackwell-16g"
+# label = "Local Secondary GPU (16 GB · GPU 0)"
+# transport = "local"
+# gpu_index = 0
+# enabled = false
+# optional = true
+# [nodes.vars]
+# sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
+
+# ---------------- Capability-Constrained Stages (no machine-name hardcoding) ----------------
 
 [[tasks]]
 id = "data-verify"
 name = "Verify & Assemble Clean r2 Dataset"
 role = "data"
 workload = "io_cpu"
-est_minutes = 1.0
-requires = ["cpu"]
-preferred_node = "spark"
+work_units = 1.0
+requires = ["train"]
 movable = false
 priority = 100
 cmd = "uv run refinedml-data verify && uv run refinedml-data assemble --mode full --exclude-groups toolexit,fastexit,tooldirect,writexit,listexit,cotexit --exclude-ids r1-anc-sub-yield- --cap-groups toolbatch=90 --out runs/assembled/train-{run_name}.jsonl"
@@ -79,254 +83,178 @@ id = "train-s1"
 name = "Stage 1 r2a KL-SFT (DeltaNet readout + Router LoRA)"
 role = "train"
 workload = "train"
-est_minutes = 240.0
+work_units = 240.0
 depends_on = ["data-verify"]
 requires = ["train"]
-preferred_node = "spark"
 movable = false
 priority = 100
 cmd = "uv run refinedml-train --config {train_config} --run-name {run_name}"
-
-[[tasks]]
-id = "prepare-basalt-spark"
-name = "Spark Build .basalt Pack + 32K/96K int8 Configs"
-role = "merge"
-workload = "io_cpu"
-est_minutes = 3.0
-depends_on = ["train-s1"]
-requires = ["cpu"]
-preferred_node = "spark"
-movable = false
-priority = 98
-cmd = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -spark --ctx 32768 --extra-ctx 98304 --kv int8 --vram-reserve-mib 4096 --max-running 12 --extra-max-running 2 --spec 8 --drafter dflash2 --gpu 0 --host 0.0.0.0"
-
-[[tasks]]
-id = "prepare-basalt-5090"
-name = "RTX 5090 Sync LoRA + .basalt Pack + 32K int8 Config"
-role = "merge"
-workload = "io_cpu"
-est_minutes = 3.0
-depends_on = ["train-s1"]
-requires = ["merge"]
-preferred_node = "rtx5090"
-movable = false
-priority = 98
-cmd = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --sync-lora-from-env SPARK_SSH_HOST --ctx 32768 --kv int8 --vram-reserve-mib 512 --max-running 16 --spec 0 --gpu 1"
 
 [[tasks]]
 id = "diag-loop-64k"
 name = "Multilingual 64K-70K Loop & Router Lock-in Diag"
 role = "gate"
 workload = "memory_heavy"
-est_minutes = 6.0
-depends_on = ["prepare-basalt-spark"]
+work_units = 6.0
+depends_on = ["train-s1"]
 requires = ["train"]
-preferred_node = "spark"
 movable = false
 priority = 96
 cmd = "uv run --extra train python refinedml/eval/scripts/p4_loop_diag.py --weights weights/Qwen4-35B-A3B --adapter runs/train/{run_name}/final --ctx 64k --test-k16 --rollout --out runs/train/{run_name}/loop-diag-64k.json"
 
 [[tasks]]
-id = "gate-agentic"
-name = "Pre-Deploy Multilingual Agentic Gate (33 · Basalt)"
-role = "gate"
-workload = "compute_heavy"
-est_minutes = 2.0
-depends_on = ["prepare-basalt-5090"]
-requires = ["agentic"]
-preferred_node = "rtx5090"
-movable = true
-priority = 95
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites agentic --tag {tag} --workers 4"
-
-# ---------------- Distributed Post-Gate Evaluations (Basalt-Only · HEFT Optimal) ----------------
-
-[[tasks]]
 id = "gate-agentic-70k"
-name = "70K Multilingual Long-Horizon Gate (6 · Spark Basalt)"
+name = "70K Multilingual Long-Horizon Gate (6 · 96K ctx)"
 role = "gate"
 workload = "memory_heavy"
-est_minutes = 5.0
-depends_on = ["gate-agentic", "prepare-basalt-spark", "diag-loop-64k"]
-requires = ["basalt-long"]
-preferred_node = "spark"
-movable = false
+work_units = 5.0
+depends_on = ["gate-agentic", "diag-loop-64k"]
+requires = ["long-ctx"]
 priority = 92
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark-96k.json && uv run --extra eval refinedml-eval --suites agentic-70k --tag {tag} --workers 2"
+cmd = "{ensure_student_96k} && uv run --extra eval refinedml-eval --suites agentic-70k --tag {tag} --workers 2 --student-api {student_api}"
+
+# ---------------- Dynamic HEFT-Placed Evaluations (any worker pool) ----------------
+
+[[tasks]]
+id = "gate-agentic"
+name = "Pre-Deploy Multilingual Agentic Gate (33)"
+role = "gate"
+workload = "compute_heavy"
+work_units = 12.0
+depends_on = ["train-s1"]
+requires = ["agentic"]
+priority = 95
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites agentic --tag {tag} --workers 4 --student-api {student_api}"
 
 [[tasks]]
 id = "eval-core-s0"
 name = "Core Held-Out Suite (1,106)"
 role = "eval"
 workload = "compute_heavy"
-est_minutes = 28.0
-depends_on = ["gate-agentic", "prepare-basalt-spark"]
+work_units = 117.6
+depends_on = ["gate-agentic"]
 requires = ["eval-short"]
-preferred_node = "rtx5090"
-movable = true
 priority = 90
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites core --tag {tag} --seed 0 --workers {student_workers_5090}"
-[tasks.cmd_by_node]
-spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites core --tag {tag} --seed 0 --workers {student_workers_spark}"
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites core --tag {tag} --seed 0 --workers {student_workers} --student-api {student_api}"
 
 [[tasks]]
 id = "eval-extra-stress"
 name = "Extra 5 Suites (Euro6/Tool/RPG)"
 role = "eval"
 workload = "memory_heavy"
-est_minutes = 7.4
-depends_on = ["gate-agentic", "prepare-basalt-spark"]
+work_units = 28.0
+depends_on = ["gate-agentic"]
 requires = ["eval-long"]
-preferred_node = "rtx5090"
-movable = true
 priority = 85
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites euro6,toolbatch,translit,rpgbatch,cotstress --tag {tag} --workers {student_workers_5090}"
-[tasks.cmd_by_node]
-spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites euro6,toolbatch,translit,rpgbatch,cotstress --tag {tag} --workers {student_workers_spark}"
-
-[[tasks]]
-id = "eval-pfgen-a"
-name = "Japanese pfgen Shard A (1..15)"
-role = "eval"
-workload = "memory_heavy"
-est_minutes = 11.0
-depends_on = ["gate-agentic", "prepare-basalt-spark"]
-requires = ["eval-long"]
-preferred_node = "rtx5090"
-movable = true
-priority = 82
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites pfgen-a --tag {tag} --workers {student_workers_5090}"
-[tasks.cmd_by_node]
-spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites pfgen-a --tag {tag} --workers {student_workers_spark}"
-
-[[tasks]]
-id = "eval-pfgen-b"
-name = "Japanese pfgen Shard B (16..30)"
-role = "eval"
-workload = "memory_heavy"
-est_minutes = 41.8
-depends_on = ["gate-agentic", "prepare-basalt-spark"]
-requires = ["eval-long"]
-preferred_node = "spark"
-movable = true
-priority = 80
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers_spark}"
-[tasks.cmd_by_node]
-rtx5090 = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers_5090}"
-
-[[tasks]]
-id = "eval-code-mmlu"
-name = "HumanEval (164) + MMLU (300) + GSM8K (40)"
-role = "eval"
-workload = "compute_heavy"
-est_minutes = 23.1
-depends_on = ["gate-agentic", "prepare-basalt-spark"]
-requires = ["eval-short"]
-preferred_node = "spark"
-movable = true
-priority = 75
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers_spark}"
-[tasks.cmd_by_node]
-rtx5090 = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers_5090}"
-
-[[tasks]]
-id = "eval-jaclean-pp15"
-name = "Japanese ja-clean pp15 (300)"
-role = "eval"
-workload = "memory_heavy"
-est_minutes = 4.5
-depends_on = ["gate-agentic", "prepare-basalt-spark"]
-requires = ["eval-long"]
-preferred_node = "rtx5090"
-movable = true
-priority = 73
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites jaclean-pp15 --tag {tag} --workers {student_workers_5090}"
-[tasks.cmd_by_node]
-spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites jaclean-pp15 --tag {tag} --workers {student_workers_spark}"
-
-[[tasks]]
-id = "eval-jaclean-pp0"
-name = "Japanese ja-clean pp0 (300)"
-role = "eval"
-workload = "memory_heavy"
-est_minutes = 3.3
-depends_on = ["gate-agentic", "prepare-basalt-spark"]
-requires = ["eval-long"]
-preferred_node = "rtx5090"
-movable = true
-priority = 72
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers_5090}"
-[tasks.cmd_by_node]
-spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers_spark}"
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites euro6,toolbatch,translit,rpgbatch,cotstress --tag {tag} --workers {student_workers} --student-api {student_api}"
 
 [[tasks]]
 id = "eval-meme"
 name = "Index-Translate MEME (1,200)"
 role = "eval"
 workload = "memory_heavy"
-est_minutes = 9.5
-depends_on = ["gate-agentic", "prepare-basalt-spark"]
+work_units = 9.5
+depends_on = ["gate-agentic"]
 requires = ["eval-short"]
-preferred_node = "spark"
-movable = true
 priority = 83
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites meme --tag {tag} --workers {student_workers_spark}"
-[tasks.cmd_by_node]
-rtx5090 = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites meme --tag {tag} --workers {student_workers_5090}"
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites meme --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-pfgen-a"
+name = "Japanese pfgen Shard A (1..15)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 41.8
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 82
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites pfgen-a --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-pfgen-b"
+name = "Japanese pfgen Shard B (16..30)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 41.8
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 80
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-code-mmlu"
+name = "HumanEval (164) + MMLU (300) + GSM8K (40)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 23.1
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 75
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-jaclean-pp15"
+name = "Japanese ja-clean pp15 (300)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 17.1
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 73
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites jaclean-pp15 --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-jaclean-pp0"
+name = "Japanese ja-clean pp0 (300)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 12.5
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 72
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers} --student-api {student_api}"
 
 [[tasks]]
 id = "eval-insttrans-a"
 name = "Index-Translate InstTrans Shard A (300)"
 role = "eval"
 workload = "memory_heavy"
-est_minutes = 4.8
-depends_on = ["gate-agentic", "prepare-basalt-spark"]
+work_units = 18.2
+depends_on = ["gate-agentic"]
 requires = ["eval-long"]
-preferred_node = "rtx5090"
-movable = true
 priority = 72
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites insttrans-a --tag {tag} --workers {student_workers_5090}"
-[tasks.cmd_by_node]
-spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites insttrans-a --tag {tag} --workers {student_workers_spark}"
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites insttrans-a --tag {tag} --workers {student_workers} --student-api {student_api}"
 
 [[tasks]]
 id = "eval-insttrans-b"
 name = "Index-Translate InstTrans Shard B (300)"
 role = "eval"
 workload = "memory_heavy"
-est_minutes = 4.8
-depends_on = ["gate-agentic", "prepare-basalt-spark"]
+work_units = 18.2
+depends_on = ["gate-agentic"]
 requires = ["eval-long"]
-preferred_node = "rtx5090"
-movable = true
 priority = 71
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites insttrans-b --tag {tag} --workers {student_workers_5090}"
-[tasks.cmd_by_node]
-spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites insttrans-b --tag {tag} --workers {student_workers_spark}"
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites insttrans-b --tag {tag} --workers {student_workers} --student-api {student_api}"
 
 [[tasks]]
 id = "eval-sandglass"
 name = "Index-Translate Sandglass (3,600)"
 role = "eval"
 workload = "memory_heavy"
-est_minutes = 7.0
-depends_on = ["gate-agentic", "prepare-basalt-spark"]
+work_units = 26.6
+depends_on = ["gate-agentic"]
 requires = ["eval-long"]
-preferred_node = "rtx5090"
-movable = true
 priority = 70
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites sandglass --tag {tag} --workers {student_workers_5090}"
-[tasks.cmd_by_node]
-spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites sandglass --tag {tag} --workers {student_workers_spark}"
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites sandglass --tag {tag} --workers {student_workers} --student-api {student_api}"
 
-# ---------------- Teacher Judging, MetricX & Unified Scoring ----------------
+# ---------------- Teacher Judging, CPU QE & Final Aggregation ----------------
 
 [[tasks]]
 id = "eval-qe"
 name = "MetricX-24 QE (CPU, 264 pairs)"
 role = "eval"
 workload = "io_cpu"
-est_minutes = 3.0
+work_units = 3.0
 depends_on = ["eval-core-s0"]
 requires = ["metricx"]
 preferred_node = "rtx5090"
@@ -339,20 +267,18 @@ id = "teacher-judge-eye"
 name = "Gemma-4 Judge + Eye 300 + MEME 1200 (Basalt)"
 role = "teacher"
 workload = "compute_heavy"
-est_minutes = 12.0
+work_units = 50.4
 depends_on = ["eval-core-s0", "eval-meme"]
 requires = ["teacher"]
-preferred_node = "rtx5090"
-movable = true
 priority = 68
-cmd = "uv run python engines/basalt/serve_basalt.py ensure && uv run --extra eval refinedml-teacher judge --tags {tag} --workers {teacher_workers} && uv run --extra eval refinedml-teacher spans --tags {tag} --limit 300 --workers {teacher_workers} && uv run --extra eval refinedml-eval --score meme-judge --tags {tag} --workers {teacher_workers} && uv run python engines/basalt/serve_basalt.py stop"
+cmd = "uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid} && uv run python engines/basalt/serve_basalt.py ensure --pid-file {basalt_pid} --log-file {basalt_log} && uv run --extra eval refinedml-teacher judge --tags {tag} --workers {teacher_workers} && uv run --extra eval refinedml-teacher spans --tags {tag} --limit 300 --workers {teacher_workers} && uv run --extra eval refinedml-eval --score meme-judge --tags {tag} --workers {teacher_workers} && uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid}"
 
 [[tasks]]
 id = "score-summary"
 name = "CPU Unified Scorecard"
 role = "score"
 workload = "io_cpu"
-est_minutes = 1.5
+work_units = 1.5
 depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge-eye"]
 requires = ["cpu"]
 preferred_node = "rtx5090"
