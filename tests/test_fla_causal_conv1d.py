@@ -70,7 +70,7 @@ def test_route_matches_reference_forward_and_backward(patched, batch: int, lengt
     reference = _run(patched._refinedml_orig, base)
     route = _run(patched, base)
     for name, want, got in zip(("output", "dx", "dweight"), reference, route, strict=True):
-        print(f"  {str(dtype):16} ({batch}, {length}): {name:8} max|diff|={(got.float() - want.float()).abs().max():.3e}")
+        print(f"  {dtype!s:16} ({batch}, {length}): {name:8} max|diff|={(got.float() - want.float()).abs().max():.3e}")
     if dtype == torch.float32:
         # Same algorithm: everything, the weight gradient included, agrees to fp32 round-off.
         for want, got in zip(reference, route, strict=True):
@@ -89,14 +89,18 @@ def test_route_matches_reference_forward_and_backward(patched, batch: int, lengt
 def test_variable_lengths_reuse_one_tuned_config(patched) -> None:
     from fla.modules.causal_conv1d import ops
 
+    kernels = (ops.causal_conv1d_fwd_kernel, ops.causal_conv1d_bwd_kernel)
+    # The autotuner keys on (channels, width, dtypes) only: one entry per dtype set, whatever ran before this test.
+    before = {len(_autotuner_cache(kernel)) for kernel in kernels}
+    assert before and all(n >= 1 for n in before)
+
     conv = _conv(DTYPE)
     for length in (96, 160, 392, 1024, 2048, 4096, 8192):
         x_btd = torch.randn(1, length, CHANNELS, device="cuda", dtype=DTYPE, requires_grad=True)
         y = patched(conv, x_btd.transpose(1, 2), None, 0, activation="silu")
         y.transpose(1, 2).float().sum().backward()
-    # The autotuner keys on (channels, width, dtypes) only: seven different lengths must not grow its cache.
-    for kernel in (ops.causal_conv1d_fwd_kernel, ops.causal_conv1d_bwd_kernel):
-        assert len(_autotuner_cache(kernel)) == 1
+    # Seven different lengths must not add a tuned config to either kernel.
+    assert {len(_autotuner_cache(kernel)) for kernel in kernels} == before
 
 
 def test_unsupported_calls_fall_back_to_the_reference(patched) -> None:
