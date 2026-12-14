@@ -44,6 +44,7 @@ from refinedml.dashboard import (
     probe_all_nodes,
     push_peer_state,
     resolve_node_transport,
+    resolve_ssh_bin,
     run_tui_dashboard,
     run_web_dashboard,
     start_meter_daemon,
@@ -985,7 +986,7 @@ def _run_on_node(
             f"{('export ' + exports + '; ') if exports else ''}"
             f"cd {node.remote_workdir or '.'} && {cmd_str}"
         )
-        proc = subprocess.run(["ssh", host, remote_cmd])
+        proc = subprocess.run([resolve_ssh_bin(), host, remote_cmd])
         return proc.returncode
     env = dict(os.environ)
     env.update(env_extra)

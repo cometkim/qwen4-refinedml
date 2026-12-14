@@ -59,6 +59,23 @@ def schedule_dir() -> Path:
     return resolve_path("runs/schedule")
 
 
+def resolve_ssh_bin() -> str:
+    """Prefer native Windows OpenSSH (`%SystemRoot%\\System32\\OpenSSH\\ssh.exe`) over Git Bash MSYS2 ssh.exe.
+
+    MSYS2/Git-Bash ssh cannot parse Windows-path `Include` / `IdentityFile` directives (such as NVIDIA Sync's
+    `ssh_config`), causing silent config misses and `Permission denied (publickey,password)` when agents run
+    with Git/usr/bin ahead of System32/OpenSSH in PATH.
+    """
+    override = os.environ.get("REFINEDML_SSH_BIN")
+    if override:
+        return override
+    if os.name == "nt":
+        win_ssh = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe"
+        if win_ssh.is_file():
+            return str(win_ssh)
+    return shutil.which("ssh") or "ssh"
+
+
 def energy_log_path() -> Path:
     return schedule_dir() / "energy.jsonl"
 
@@ -642,7 +659,7 @@ def probe_node(node: NodeProfile, timeout_s: float = 5.0, local_node_override: s
         try:
             out = subprocess.check_output(
                 [
-                    "ssh",
+                    resolve_ssh_bin(),
                     "-o",
                     "BatchMode=yes",
                     "-o",
@@ -2126,7 +2143,7 @@ def fetch_train_metrics_series(
             try:
                 out = subprocess.check_output(
                     [
-                        "ssh",
+                        resolve_ssh_bin(),
                         "-o",
                         "BatchMode=yes",
                         "-o",
