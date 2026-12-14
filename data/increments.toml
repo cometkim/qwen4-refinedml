@@ -12,3 +12,15 @@ date = "2026-12-12"
 rows = 82
 description = "Post-p4zf audit increment: creative-writing re-draft exit (24), Japanese/multilingual list-stall exit (24), SFX oscillation pick/exit (16), Euro6 Turn-0 inertia switch (12), European Write-tool direct batch (6)."
 categories = ["loop_exit_antidotes", "euro6_multilingual", "tool_calling_batch"]
+
+[shards.02_r1_redesign]
+date = "2026-12-14"
+rows = 81
+description = "r1 clean-room redesign: 35 tool-calling agentic rows (Agent/Glob paths, prefix, formal register, long-context Edit), 20 loop-exit antidotes, 14 multi-turn language-switch rows, 12 core-translation rows."
+categories = ["tool_calling_batch", "loop_exit_antidotes", "multiturn_conversation", "core_translation"]
+
+[shards.03_r2_agentic]
+date = "2026-12-14"
+rows = 54
+description = "r2 clean-room multilingual agentic SFT (drafted from the 70K Q8 field-test audit): 18 consolidated Agent-delegation rows, 16 duplicate-Bash <system-reminder>/No-such-file escape rows (history=drop), 20 long-context (8.8K–11.1K rendered tok) verbatim non-ASCII path Write rows. Language mix KO 19 / EN 16 / JA 11 / DE 3 / FR 2 / ZH 2 / RU 1. Builder: refinedml/data/build_r2_agentic.py."
+categories = ["tool_calling_batch"]
