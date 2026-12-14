@@ -326,6 +326,7 @@ class ScheduleRunState(BaseModel, extra="forbid"):
     created_utc: NonEmptyStr
     updated_utc: NonEmptyStr
     node_speed_scale: dict[str, float] = Field(default_factory=dict)
+    node_workload_scale: dict[str, float] = Field(default_factory=dict)
     slots: list[ScheduledSlot] = Field(default_factory=list)
     rebalance_events: list[RebalanceEvent] = Field(default_factory=list)
     makespan_min: NonNegativeFloat = 0.0
@@ -346,6 +347,9 @@ class HistoryRecord(BaseModel, extra="forbid"):
     actual_min: NonNegativeFloat
     drift_pct: float
     exit_code: int
+    work_units: NonNegativeFloat | None = None
+    effective_speed: NonNegativeFloat | None = None
+    concurrent_peers: NonNegativeInt = 1
 
 
 class NodeTelemetry(BaseModel, extra="forbid"):

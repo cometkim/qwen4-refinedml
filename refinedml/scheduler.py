@@ -190,8 +190,8 @@ def render_task_cmd(task: DagTaskConfig, node: NodeProfile, variables: dict[str,
 # ---------------------------------------------------------------------------
 
 
-def _load_history_medians() -> dict[tuple[str, str], float]:
-    hp = _history_path()
+def _load_history_medians(path: Path | None = None) -> dict[tuple[str, str], float]:
+    hp = path or _history_path()
     if not hp.is_file():
         return {}
     buckets: dict[tuple[str, str], list[float]] = defaultdict(list)
@@ -205,6 +205,53 @@ def _load_history_medians() -> dict[tuple[str, str], float]:
         except Exception:
             continue
     return {k: round(statistics.median(v[-5:]), 2) for k, v in buckets.items() if v}
+
+
+def load_empirical_speed_scales(
+    cfg: MultiNodeTopologyConfig,
+    path: Path | None = None,
+) -> dict[str, float]:
+    """Infer live empirical duration multipliers per `(node_id:workload)` & `node_id` from `history.jsonl`.
+
+    Static `compute_speed` / `memory_path_speed` act only as cold-start priors; once tasks complete,
+    real measured `actual_min / prior_est` continuously recalibrates each node (including dual-GPU host contention).
+    """
+    hp = path or _history_path()
+    if not hp.is_file():
+        return {}
+    nodes = {n.id: n for n in cfg.nodes}
+    tasks = {t.id: t for t in cfg.tasks}
+    wl_ratios: dict[str, list[float]] = defaultdict(list)
+    node_ratios: dict[str, list[float]] = defaultdict(list)
+    for ln in hp.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            rec = HistoryRecord.model_validate_json(ln)
+            if rec.exit_code != 0 or rec.actual_min <= 0.1:
+                continue
+            node = nodes.get(rec.node_id)
+            if node is None:
+                continue
+            if rec.work_units and rec.work_units > 0:
+                prior = rec.work_units / max(0.05, _workload_speed(node, rec.workload))
+            elif rec.task_id in tasks:
+                prior = estimate_duration_min(tasks[rec.task_id], node, nodes)
+            else:
+                prior = rec.est_min
+            if prior <= 0.1:
+                continue
+            ratio = min(4.0, max(0.25, rec.actual_min / prior))
+            wl_ratios[f"{rec.node_id}:{rec.workload}"].append(ratio)
+            node_ratios[rec.node_id].append(ratio)
+        except Exception:
+            continue
+    out: dict[str, float] = {}
+    for k, vals in node_ratios.items():
+        out[k] = round(statistics.median(vals[-8:]), 3)
+    for k, vals in wl_ratios.items():
+        out[k] = round(statistics.median(vals[-6:]), 3)
+    return out
 
 
 def _workload_speed(node: NodeProfile, workload: str) -> float:
@@ -273,6 +320,16 @@ def parse_node_spec(spec: str, node_types: dict[str, Any] | None = None) -> Node
         node_vars["basalt_port"] = kv["port"]
     if "workers" in kv:
         node_vars["student_workers"] = kv["workers"]
+    if "short_workers" in kv:
+        node_vars["short_workers"] = kv["short_workers"]
+    if "vram_reserve_mib" in kv or "reserve" in kv:
+        node_vars["vram_reserve_mib"] = kv.get("vram_reserve_mib", kv.get("reserve", "512"))
+    if "max_running" in kv:
+        node_vars["max_running"] = kv["max_running"]
+    if "spec" in kv:
+        node_vars["spec"] = kv["spec"]
+    if "drafter" in kv:
+        node_vars["drafter"] = kv["drafter"]
     if "sync_lora_env" in kv:
         node_vars["sync_lora_args"] = f"--sync-lora-from-env {kv['sync_lora_env']}"
 
@@ -303,9 +360,10 @@ def apply_topology_overrides(
     *,
     drop_nodes: list[str] | None = None,
     add_nodes: list[str] | None = None,
+    node_vars: list[str] | None = None,
     probe_live: bool = False,
 ) -> tuple[MultiNodeTopologyConfig, list[str]]:
-    """Return an updated topology reflecting runtime node removals, additions, or offline probe filtering."""
+    """Return an updated topology reflecting runtime node removals, additions, per-node var overrides, or probes."""
     nodes = [n.model_copy(deep=True) for n in cfg.nodes]
     notes: list[str] = []
 
@@ -322,6 +380,27 @@ def apply_topology_overrides(
                 notes.append(
                     f"added node `{new_n.id}` (compute={new_n.compute_speed}x, mem={new_n.memory_path_speed}x)"
                 )
+
+    if node_vars:
+        for expr in node_vars:
+            expr = expr.strip()
+            if not expr:
+                continue
+            if ":" not in expr or "=" not in expr.split(":", 1)[1]:
+                raise ValueError(
+                    f"Invalid --node-var {expr!r}; expected NODE:KEY=VALUE (e.g. rtx5090:vram_reserve_mib=256)"
+                )
+            target_nid, kv_part = expr.split(":", 1)
+            k, v = kv_part.split("=", 1)
+            target_nid, k, v = target_nid.strip(), k.strip(), v.strip()
+            matched = False
+            for n in nodes:
+                if target_nid in ("*", "all") or n.id == target_nid:
+                    n.vars[k] = v
+                    matched = True
+            if not matched:
+                raise ValueError(f"--node-var target node {target_nid!r} not found in {[n.id for n in nodes]}")
+            notes.append(f"override `{target_nid}.{k}={v}`")
 
     drop_set = {d.strip() for d in (drop_nodes or []) if d.strip()}
     if drop_set:
@@ -371,7 +450,8 @@ def estimate_duration_min(
         base_est = task.est_minutes * (ref_spd / max(0.05, cand_spd))
     if history_medians and (task.id, node.id) in history_medians:
         base_est = 0.60 * history_medians[(task.id, node.id)] + 0.40 * base_est
-    scale = (speed_scale or {}).get(node.id, 1.0)
+    wl_key = f"{node.id}:{task.workload}"
+    scale = (speed_scale or {}).get(wl_key, (speed_scale or {}).get(node.id, 1.0))
     return round(max(0.1, base_est * scale), 2)
 
 
@@ -792,8 +872,10 @@ def rebalance_schedule(
     old_map = {s.task_id: s.model_copy(deep=True) for s in state.slots}
     old_ms = state.makespan_min
     scales = dict(state.node_speed_scale)
+    wl_scales = dict(state.node_workload_scale)
     for n in cfg.nodes:
         scales.setdefault(n.id, 1.0)
+    combined_scales = {**scales, **wl_scales}
 
     if trigger_task is not None:
         if trigger_task not in old_map:
@@ -850,10 +932,16 @@ def rebalance_schedule(
 
         drift_ratio = actual_min / orig_est
         drift_pct = round(100.0 * (drift_ratio - 1.0), 1)
-        prev_scale = scales.get(trig.node_id, 1.0)
-        if orig_est >= 3.0:
-            new_scale = 0.65 * prev_scale + 0.35 * (prev_scale * drift_ratio)
-            scales[trig.node_id] = round(min(2.0, max(0.45, new_scale)), 3)
+        wl_key = f"{trig.node_id}:{trig.workload}"
+        prev_wl = combined_scales.get(wl_key, scales.get(trig.node_id, 1.0))
+        prev_node = scales.get(trig.node_id, 1.0)
+        if orig_est >= 1.0:
+            new_wl = 0.50 * prev_wl + 0.50 * (prev_wl * drift_ratio)
+            new_node = 0.65 * prev_node + 0.35 * (prev_node * drift_ratio)
+            wl_scales[wl_key] = round(min(4.0, max(0.25, new_wl)), 3)
+            scales[trig.node_id] = round(min(4.0, max(0.25, new_node)), 3)
+            combined_scales[wl_key] = wl_scales[wl_key]
+            combined_scales[trig.node_id] = scales[trig.node_id]
         ev_trigger = trigger_task
         ev_est = round(orig_est, 2)
         ev_act = round(actual_min, 2)
@@ -871,7 +959,7 @@ def rebalance_schedule(
     new_slots, new_ms = compute_schedule(
         cfg,
         optimize=True,
-        speed_scale=scales,
+        speed_scale=combined_scales,
         history_medians=history_medians,
         fixed_slots=old_map,
         now_min=eff_now,
@@ -901,6 +989,7 @@ def rebalance_schedule(
             "updated_utc": _utc_now(),
             "topology_name": cfg.topology.name,
             "node_speed_scale": scales,
+            "node_workload_scale": wl_scales,
             "slots": new_slots,
             "rebalance_events": [*state.rebalance_events, ev],
             "makespan_min": new_ms,
@@ -1104,7 +1193,11 @@ def plan(
     ] = None,
     add_node: Annotated[
         list[str] | None,
-        typer.Option("--add-node", help="Simulate adding node(s), e.g. `id=gpu2,mem=48,compute=1.8` (repeatable)."),
+        typer.Option("--add-node", help="Simulate adding node(s), e.g. `id=h100,type=hopper-80g,reserve=1024` (repeatable)."),
+    ] = None,
+    node_var: Annotated[
+        list[str] | None,
+        typer.Option("--node-var", help="Override node var(s), e.g. `rtx5090:vram_reserve_mib=256` (repeatable)."),
     ] = None,
     probe_live: Annotated[
         bool, typer.Option("--probe-live", help="Probe live hardware and auto-exclude offline/detached nodes.")
@@ -1115,13 +1208,16 @@ def plan(
 ) -> None:
     """Preview multi-node schedule placement, ASCII Gantt timeline, and wall-clock ETA."""
     cfg = load_multi_topology(resolve_path(topology))
-    cfg, notes = apply_topology_overrides(cfg, drop_nodes=drop_node, add_nodes=add_node, probe_live=probe_live)
+    cfg, notes = apply_topology_overrides(
+        cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, probe_live=probe_live
+    )
     for note in notes:
         typer.echo(f"[topology] {note}")
     hist = _load_history_medians() if use_history else {}
-    slots, makespan = compute_schedule(cfg, optimize=optimize, history_medians=hist)
+    emp_scales = load_empirical_speed_scales(cfg) if use_history else {}
+    slots, makespan = compute_schedule(cfg, optimize=optimize, speed_scale=emp_scales, history_medians=hist)
     mode_lbl = "HEFT Optimized Plan" if optimize else "Configured Preferred-Node Plan"
-    _print_schedule_view(cfg, slots, makespan, title=f"Qwen4-RefinedML {mode_lbl}")
+    _print_schedule_view(cfg, slots, makespan, title=f"Qwen4-RefinedML {mode_lbl}", speed_scale=emp_scales)
     if save_state:
         st = ScheduleRunState(
             run_name=run_name,
@@ -1129,7 +1225,8 @@ def plan(
             tag=tag,
             created_utc=_utc_now(),
             updated_utc=_utc_now(),
-            node_speed_scale={n.id: 1.0 for n in cfg.nodes if n.enabled},
+            node_speed_scale={n.id: emp_scales.get(n.id, 1.0) for n in cfg.nodes if n.enabled},
+            node_workload_scale={k: v for k, v in emp_scales.items() if ":" in k},
             slots=slots,
             makespan_min=makespan,
             status="planned",
@@ -1184,6 +1281,7 @@ def audit(
     ] = True,
     drop_node: Annotated[list[str] | None, typer.Option("--drop-node")] = None,
     add_node: Annotated[list[str] | None, typer.Option("--add-node")] = None,
+    node_var: Annotated[list[str] | None, typer.Option("--node-var")] = None,
     probe: Annotated[
         bool, typer.Option("--probe", help="Also probe live GPU utilization, memory, and power draw per node.")
     ] = False,
@@ -1193,11 +1291,14 @@ def audit(
 ) -> None:
     """Audit whether each step's multi-node placement is optimal and quantify time savings."""
     cfg = load_multi_topology(resolve_path(topology))
-    cfg, notes = apply_topology_overrides(cfg, drop_nodes=drop_node, add_nodes=add_node, probe_live=probe_live)
+    cfg, notes = apply_topology_overrides(
+        cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, probe_live=probe_live
+    )
     for note in notes:
         typer.echo(f"[topology] {note}")
     hist = _load_history_medians() if use_history else {}
-    rep = audit_placement(cfg, history_medians=hist)
+    emp_scales = load_empirical_speed_scales(cfg) if use_history else {}
+    rep = audit_placement(cfg, speed_scale=emp_scales, history_medians=hist)
     delta_lbl = f"SAVES {rep['saved_min']:.1f} min" if rep["saved_min"] > 0.1 else "ALREADY OPTIMAL (0.0 min delta)"
     typer.echo("================================================================================")
     typer.echo(f" Placement Optimization Audit: {cfg.topology.name}")
@@ -1373,6 +1474,12 @@ def run(
     auto_rebalance: Annotated[
         bool, typer.Option("--auto-rebalance/--no-auto-rebalance", help="Auto-rebalance on duration drift.")
     ] = True,
+    drop_node: Annotated[list[str] | None, typer.Option("--drop-node")] = None,
+    add_node: Annotated[list[str] | None, typer.Option("--add-node")] = None,
+    node_var: Annotated[
+        list[str] | None,
+        typer.Option("--node-var", help="Override node var(s), e.g. `rtx5090:vram_reserve_mib=256` (repeatable)."),
+    ] = None,
     resume: Annotated[bool, typer.Option("--resume", help="Resume from saved state file.")] = False,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Simulate concurrent multi-node DAG execution without running commands.")
@@ -1382,34 +1489,40 @@ def run(
     """Execute a multi-node DAG pipeline concurrently with live drift detection, topology hot-reload, and auto-rebalancing."""
     topo_path = resolve_path(topology)
     cfg = load_multi_topology(topo_path)
+    cfg, notes = apply_topology_overrides(cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var)
+    for note in notes:
+        typer.echo(f"[topology] {note}")
     last_topo_mtime = topo_path.stat().st_mtime if topo_path.is_file() else 0.0
     if max_hours > 0:
         cfg.topology.max_hours = max_hours
     nodes = {n.id: n for n in cfg.nodes}
     tasks = {t.id: t for t in cfg.tasks}
     hist = _load_history_medians()
+    emp_scales = load_empirical_speed_scales(cfg)
     variables = {"repo_root": str(REPO_ROOT), "python": sys.executable, "run_name": run_name, "tag": tag, **cfg.vars}
 
     sp = _state_path(run_name)
     if resume and sp.is_file():
         state = ScheduleRunState.model_validate_json(sp.read_text(encoding="utf-8"))
+        combined = {**emp_scales, **state.node_speed_scale, **state.node_workload_scale}
         # Re-optimize pending tasks on resume
         if optimize:
             fixed = {s.task_id: s for s in state.slots if s.status == "done"}
             slots, ms = compute_schedule(
-                cfg, optimize=True, speed_scale=state.node_speed_scale, history_medians=hist, fixed_slots=fixed
+                cfg, optimize=True, speed_scale=combined, history_medians=hist, fixed_slots=fixed
             )
             state.slots = slots
             state.makespan_min = ms
     else:
-        slots, ms = compute_schedule(cfg, optimize=optimize, history_medians=hist)
+        slots, ms = compute_schedule(cfg, optimize=optimize, speed_scale=emp_scales, history_medians=hist)
         state = ScheduleRunState(
             run_name=run_name,
             topology_name=cfg.topology.name,
             tag=tag,
             created_utc=_utc_now(),
             updated_utc=_utc_now(),
-            node_speed_scale={n.id: 1.0 for n in cfg.nodes},
+            node_speed_scale={n.id: emp_scales.get(n.id, 1.0) for n in cfg.nodes},
+            node_workload_scale={k: v for k, v in emp_scales.items() if ":" in k},
             slots=slots,
             makespan_min=ms,
             status="running",
@@ -1531,6 +1644,10 @@ def run(
                         est_min = max(0.1, sl.est_min)
                         drift_pct = round(100.0 * ((actual_min / est_min) - 1.0), 1)
                         if not dry_run:
+                            t_cfg = tasks[tid]
+                            wu = t_cfg.work_units
+                            eff_spd = round(wu / max(0.05, actual_min), 3) if (wu is not None and wu > 0) else None
+                            peers_now = max(1, sum(1 for v in active_by_node.values() if v > 0) + 1)
                             _append_history(
                                 HistoryRecord(
                                     at_utc=_utc_now(),
@@ -1544,6 +1661,9 @@ def run(
                                     actual_min=actual_min,
                                     drift_pct=drift_pct,
                                     exit_code=rc,
+                                    work_units=wu,
+                                    effective_speed=eff_spd,
+                                    concurrent_peers=peers_now,
                                 )
                             )
                         if rc != 0 and not tasks[tid].allow_fail:

@@ -192,7 +192,7 @@ def prepare(
     kv: Annotated[str, typer.Option("--kv", help="Basalt KV cache precision (default int8).")] = "int8",
     max_running: Annotated[int, typer.Option("--max-running", min=1, max=64)] = 12,
     extra_max_running: Annotated[int, typer.Option("--extra-max-running", min=1, max=64)] = 2,
-    vram_reserve_mib: Annotated[int, typer.Option("--vram-reserve-mib", min=128, help="GPU memory reserve MiB (512 discrete; 4096+ UMA/Spark).")] = 512,
+    vram_reserve_mib: Annotated[int, typer.Option("--vram-reserve-mib", min=0, help="GPU memory reserve MiB (0-512 discrete/eGPU; 4096+ UMA/shared GPU).")] = 512,
     gpu: Annotated[int | None, typer.Option("--gpu", min=0)] = None,
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int | None, typer.Option("--port", min=1, max=65535)] = None,
