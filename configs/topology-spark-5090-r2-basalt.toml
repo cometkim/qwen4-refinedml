@@ -115,7 +115,11 @@ depends_on = ["train-s1"]
 requires = ["train"]
 movable = false
 priority = 96
-cmd = "uv run --extra train python refinedml/eval/scripts/p4_loop_diag.py --weights weights/Qwen4-35B-A3B --adapter runs/train/{run_name}/final --ctx 64k --test-k16 --rollout --out runs/train/{run_name}/loop-diag-64k.json"
+# Purely informational HF probe (the only non-Basalt long-context step): a failure here must never abort the
+# evaluation DAG -- it is re-run standalone. `--experts int8` (training-time numerics, ~36 GiB less than bf16)
+# and `--chunk 2048` slice the ~68K-token prefill so it fits next to the weights under the 90% memory cap.
+allow_fail = true
+cmd = "uv run --extra train python refinedml/eval/scripts/p4_loop_diag.py --weights weights/Qwen4-35B-A3B --adapter runs/train/{run_name}/final --ctx 64k --test-k16 --rollout --experts int8 --chunk 2048 --out runs/train/{run_name}/loop-diag-64k.json"
 
 [[tasks]]
 id = "gate-agentic-70k"

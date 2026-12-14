@@ -15,6 +15,7 @@ Language-balanced across EN, KO, JA, and DE/CJK/Cyrillic so anti-loop metrics NE
 Optional modes:
   --test-k16  Compare stock k=8 vs Ebing & Glavas (EMNLP 2026) Eq. 4 (k=16 + token_alpha)
   --rollout   Run transparent 14-token greedy rollouts on key probes
+  --chunk N   Prefill in N-token slices so a ~70K-token probe fits in 128 GB (0 = one full forward)
 """
 
 from __future__ import annotations
@@ -31,9 +32,6 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-from transformers import AutoTokenizer
-
-from refinedml.train.train_lora import load_int8
 
 
 @dataclass
@@ -390,21 +388,64 @@ class RouterDiagController:
         self._orig.clear()
 
 
-def _greedy_rollout(model: Any, tok: Any, prompt: str, max_new: int = 14) -> str:
+def _out_cache(out: Any) -> Any:
+    try:
+        return out.cache
+    except AttributeError:
+        return out.past_key_values
+
+
+def _prefill_slices(n_tokens: int, chunk: int) -> list[tuple[int, int]]:
+    """`[start, end)` slices covering `n_tokens` tokens exactly once.
+
+    With `chunk > 0` every slice before the last holds at most `chunk` tokens and the last exactly `chunk`, so the
+    router's `uniq160` window still ends on the true final tokens; `chunk <= 0` is one full forward.
+    """
+    if chunk <= 0 or n_tokens <= chunk:
+        return [(0, n_tokens)]
+    cut = n_tokens - chunk
+    return [(s, min(s + chunk, cut)) for s in range(0, cut, chunk)] + [(cut, n_tokens)]
+
+
+def _prefill(model: Any, ids: list[int], keep: int, chunk: int) -> tuple[torch.Tensor, Any]:
+    """Greedy prefill over `ids`, in `chunk`-token slices when `chunk > 0`; returns `(logits, cache)`.
+
+    `logits` holds the float32 last `keep` positions and `cache` the KV/recurrent state for further decoding.
+    One full 70K-token forward allocates ~31 GiB of logits and tens of GiB of QSA indexer scores next to the
+    weights; slicing keeps every intermediate proportional to `chunk` instead of the context.
+    """
+    spans = _prefill_slices(len(ids), chunk)
+    model.config.use_cache = True
+    cache = None
+    logits = None
+    with torch.no_grad():
+        for i, (s, e) in enumerate(spans):
+            last = i == len(spans) - 1
+            kw: dict[str, Any] = {"logits_to_keep": keep if last else 1}
+            if cache is not None:
+                kw["cache"] = cache
+            out = model(input_ids=torch.tensor([ids[s:e]], dtype=torch.long, device="cuda"), use_cache=True, **kw)
+            cache = _out_cache(out)
+            if last:
+                logits = out.logits[0, -keep:].float()
+    model.config.use_cache = False
+    return logits, cache
+
+
+def _greedy_rollout(model: Any, tok: Any, prompt: str, max_new: int = 14, chunk: int = 0) -> str:
     ids = tok.encode(prompt, add_special_tokens=False)
-    inp = torch.tensor([ids], dtype=torch.long, device="cuda")
+    logits, cache = _prefill(model, ids, keep=1, chunk=chunk)
     model.config.use_cache = True
     gen: list[int] = []
     with torch.no_grad():
-        out = model(input_ids=inp, use_cache=True)
-        cache = out.past_key_values
-        nxt = int(out.logits[0, -1].argmax())
+        nxt = int(logits[-1].argmax())
         gen.append(nxt)
         for _ in range(max_new - 1):
             if nxt in (248044, 248046):
                 break
-            out = model(input_ids=torch.tensor([[nxt]], dtype=torch.long, device="cuda"), cache=cache, use_cache=True)
-            cache = out.past_key_values
+            step = torch.tensor([[nxt]], dtype=torch.long, device="cuda")
+            out = model(input_ids=step, cache=cache, use_cache=True, logits_to_keep=1)
+            cache = _out_cache(out)
             nxt = int(out.logits[0, -1].argmax())
             gen.append(nxt)
     model.config.use_cache = False
@@ -419,8 +460,20 @@ def main() -> None:
     ap.add_argument("--ctx", choices=("11k", "64k"), default="11k", help="Context scale: 11k (~11K tok fast check) or 64k (~65K-72K true 70K stress on Spark 128GB)")
     ap.add_argument("--test-k16", action="store_true", help="Also evaluate k=16 + Eq. 4 (`token_alpha`)")
     ap.add_argument("--rollout", action="store_true", help="Run 14-token greedy rollouts")
+    ap.add_argument(
+        "--chunk",
+        type=int,
+        default=0,
+        help="Prefill slice size in tokens (0 = one full forward). 2048 keeps a ~70K-token prefill inside 128 GB: "
+        "every activation, QSA indexer score and logit tensor then scales with the slice, not the context.",
+    )
     ap.add_argument("--out", default="", help="Optional JSON report output path")
     a = ap.parse_args()
+
+    # Imported here so the pure helpers above stay importable on hosts without the training stack.
+    from transformers import AutoTokenizer
+
+    from refinedml.train.train_lora import load_int8
 
     t0 = time.time()
     tok_dir = os.path.join(a.weights, "tokenizer-compat")
@@ -441,26 +494,26 @@ def main() -> None:
     if a.test_k16:
         modes.append(("k=16+Eq.4", 16, True))
 
-    report: dict[str, Any] = {"adapter": a.adapter or "stock", "ctx": a.ctx, "modes": {}}
+    report: dict[str, Any] = {"adapter": a.adapter or "stock", "ctx": a.ctx, "experts": a.experts, "chunk": a.chunk, "modes": {}}
     for mname, k, eq4 in modes:
         ctrl.k, ctrl.eq4 = k, eq4
         print(f"\n=== [{report['adapter']} | {a.ctx} | {mname}] Multilingual Loop & Router Lock-in Diagnostic ===", flush=True)
         mres: dict[str, Any] = {}
         for pr in probes:
             ids = tok.encode(pr.prompt, add_special_tokens=False)
-            inp = torch.tensor([ids], dtype=torch.long, device="cuda")
+            keep = 121 if pr.group == "nll" else 1
             ctrl.uniq_counts.clear()
-            with torch.no_grad():
-                logits = model(input_ids=inp, use_cache=False).logits[0]
+            logits, _ = _prefill(model, ids, keep=keep, chunk=a.chunk)
             uniq = round(sum(ctrl.uniq_counts.values()) / max(1, len(ctrl.uniq_counts)), 1)
             if pr.group == "nll":
-                nll = float(F.cross_entropy(logits[-121:-1].float(), inp[0, -120:]))
+                tail_ids = torch.tensor(ids[-120:], dtype=torch.long, device="cuda")
+                nll = float(F.cross_entropy(logits[-121:-1], tail_ids))
                 mres[pr.name] = {"nll": round(nll, 4), "ppl": round(math.exp(nll), 2), "uniq160": uniq}
                 print(f"  {pr.name:20s}: nll={nll:.4f} ppl={math.exp(nll):.2f} | uniq160={uniq}", flush=True)
             else:
                 pos_id = _next_token_id(tok, pr.prompt, pr.pos_text, ids)
                 neg_ids = [_next_token_id(tok, pr.prompt, t, ids) for t in pr.neg_texts]
-                last = logits[-1].float()
+                last = logits[-1]
                 probs = F.softmax(last, dim=-1)
                 margin = float(last[pos_id] - torch.logsumexp(last[neg_ids], dim=0))
                 rec: dict[str, Any] = {
@@ -470,7 +523,7 @@ def main() -> None:
                     "uniq160": uniq,
                 }
                 if a.rollout and pr.name in ("loop_cot_osc_en", "loop_final_eos_ko", "loop_final_eos_ja", "ctrl_path_cjk_ko", "ctrl_path_eu_cyr"):
-                    rec["rollout"] = _greedy_rollout(model, tok, pr.prompt, max_new=14)
+                    rec["rollout"] = _greedy_rollout(model, tok, pr.prompt, max_new=14, chunk=a.chunk)
                 mres[pr.name] = rec
                 r_txt = f" | rollout={rec['rollout'][:50]!r}" if "rollout" in rec else ""
                 print(
@@ -478,7 +531,7 @@ def main() -> None:
                     f"margin={rec['margin']:+.2f} | uniq160={uniq}{r_txt}",
                     flush=True,
                 )
-            del inp, logits
+            del logits
         report["modes"][mname] = mres
 
     ctrl.close()
