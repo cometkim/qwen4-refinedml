@@ -1123,7 +1123,7 @@ def build_task_specs() -> list[TaskSpec]:
             wmust=["json", "utf-8"], wforbid=["CHRONO SAGA", '"ko"'],
         ),
         dict(
-            rid="r2-vp-en-02", lang="en", style="manifest", n_lines=170, seed=3013,
+            rid="r2-vp-en-02", lang="en", style="manifest", n_lines=145, seed=3013,
             prefix="depot/Brückenschlag_Münster -橋の街-/locale_ru/Тёмный_Остров",
             wp="depot/Brückenschlag_Münster -橋の街-/locale_ru/Тёмный_Остров/apply_patch.py",
             title="Brückenschlag_Münster -橋の街-/locale_ru/Тёмный_Остров",
