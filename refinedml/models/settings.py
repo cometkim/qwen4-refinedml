@@ -116,7 +116,11 @@ class RefinedMLSettings(BaseSettings, env_file=REPO_ROOT / ".env", env_file_enco
     strata_config: Path = Field(
         default=Path("runs/engines/strata.json"), validation_alias=AliasChoices("STRATA_CONFIG")
     )
+    strata_base_gguf: str = Field(default="", validation_alias=AliasChoices("STRATA_BASE_GGUF"))
     strata_ple_gguf: str = Field(default="", validation_alias=AliasChoices("STRATA_PLE_GGUF"))
+    strata_expert_profile: str = Field(default="", validation_alias=AliasChoices("STRATA_EXPERT_PROFILE"))
+    strata_iq_pack: str = Field(default="", validation_alias=AliasChoices("STRATA_IQ_PACK"))
+    strata_packs_dir: str = Field(default="runs/engines/packs", validation_alias=AliasChoices("STRATA_PACKS_DIR"))
     strata_host: str = Field(default="127.0.0.1", validation_alias=AliasChoices("STRATA_HOST"))
     strata_port: Annotated[int, Field(ge=1, le=65535)] = Field(
         default=8095, validation_alias=AliasChoices("STRATA_PORT")
@@ -126,9 +130,16 @@ class RefinedMLSettings(BaseSettings, env_file=REPO_ROOT / ".env", env_file_enco
     basalt_bin: str = Field(default="basalt", validation_alias=AliasChoices("BASALT_BIN"))
     basalt_dir: Path = Field(default=Path("."), validation_alias=AliasChoices("BASALT_DIR"))
     basalt_config: Path = Field(default=Path("basalt/gemma4-31b.json"), validation_alias=AliasChoices("BASALT_CONFIG"))
+    basalt_base_pack: str = Field(default="", validation_alias=AliasChoices("BASALT_BASE_PACK"))
+    basalt_convert_py: str = Field(default="", validation_alias=AliasChoices("BASALT_CONVERT_PY"))
+    basalt_teacher_pack: str = Field(default="", validation_alias=AliasChoices("BASALT_TEACHER_PACK"))
     basalt_port: Annotated[int, Field(ge=1, le=65535)] = Field(
         default=8085, validation_alias=AliasChoices("BASALT_PORT")
     )
+    basalt_student_port: Annotated[int, Field(ge=1, le=65535)] = Field(
+        default=8095, validation_alias=AliasChoices("BASALT_STUDENT_PORT")
+    )
+    basalt_gpu: NonNegativeInt = Field(default=0, validation_alias=AliasChoices("BASALT_GPU"))
 
     # Multi-node scheduler & live telemetry defaults (100% node-name agnostic)
     local_node_id: str = Field(default="", validation_alias=AliasChoices("REFINEDML_LOCAL_NODE"))

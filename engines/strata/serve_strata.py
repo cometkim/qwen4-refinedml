@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import shutil
 import subprocess
@@ -90,7 +91,14 @@ def manage(
 ) -> None:
     """Start, stop, or health-check an independent Strata server."""
     s = RefinedMLSettings()
-    eff_port = port if port is not None else s.strata_port
+    pid_file = s.resolve(pid_file)
+    log_file = s.resolve(log_file)
+    cfg_path = s.resolve(config or s.strata_config).resolve()
+    cfg_port: int | None = None
+    if cfg_path.is_file():
+        with contextlib.suppress(Exception):
+            cfg_port = int(json.loads(cfg_path.read_text(encoding="utf-8")).get("port") or 0) or None
+    eff_port = port if port is not None else (cfg_port or s.strata_port)
     health_url = f"http://127.0.0.1:{eff_port}"
 
     if action == EngineAction.stop:
@@ -100,7 +108,6 @@ def manage(
         typer.echo(f"[strata] {health_url}: {'READY' if ok else 'DOWN'} | {body[:240]}")
         raise typer.Exit(code=0 if ok else 1)
 
-    cfg_path = s.resolve(config or s.strata_config).resolve()
     if not cfg_path.is_file():
         typer.echo(f"[strata] Missing config: {cfg_path}", err=True)
         raise typer.Exit(code=1)

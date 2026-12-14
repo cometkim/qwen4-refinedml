@@ -13,13 +13,30 @@ Use the standalone managers below (also wired automatically into `configs/topolo
 
 | Directory | Engine | Role |
 |---|---|---|
-| [`strata/`](strata/) | Strata (`0.1.79+`) | Merge PEFT LoRA / rsLoRA adapters directly into stock Qwen4 GGUF trunks (`merge_lora_gguf.py`, `merge_peft_gguf.py`), generate stateless eval configs (`make_gguf_cfg.py`, defaults to `--conversation-cache-mib 0`), and manage local/LAN servers (`serve_strata.py ensure/start/stop`). |
-| [`basalt/`](basalt/) | Basalt (`0.7.3+`) | Serve Gemma-4-31B-IT Teacher (`serve_basalt.py ensure/start/stop`) or unified multi-model routing (`basalt-multimodel.example.json`) with automatic venv PATH resolution and `starting`-state readiness polling. |
+| [`strata/`](strata/) | Strata (`0.1.79+`) | Deterministic 1-command eval preparation (`prepare_eval.py`: sync LoRA -> `merge_peft_gguf.py` -> `iq_pack.py --compat-bf16` -> `make_gguf_cfg.py --kv int8`), GGUF mergers (`merge_peft_gguf.py`, `merge_lora_gguf.py`), and `serve_strata.py ensure/start/stop`. |
+| [`basalt/`](basalt/) | Basalt (`0.7.3+`) | Unified Student + Teacher Basalt v2 bridge (`prepare_eval.py`: LoRA -> `.basalt` pack -> v2 JSON configs, `serve_basalt.py ensure/start/stop`, `configs/topology-spark-5090-r2-basalt.toml`) supporting Windows x64 (`sm_120`) and Spark ARM64 (`sm_121`). |
 | [`vllm/`](vllm/) | vLLM / SGLang | Reference OpenAI-compatible launch scripts for serving Qwen4 Student (`--enable-lora`) or Gemma-4 Teacher on standard CUDA nodes. |
 
 ## Quick Examples
 
-### 1. Merge PEFT / rsLoRA + Optional Router LoRA Adapter into Stock GGUF (`UD-Q4_K_XL` or `UD-Q8_K_XL`)
+### 1. Deterministic 1-Command Eval Preparation (Strata OR Basalt-Only)
+
+All engine helpers resolve relative `runs/...` paths consistently through `$REFINEDML_DATA_DIR` (`RefinedMLSettings.resolve()`), auto-pull missing ~25 MB LoRA adapters from a peer training host (`--sync-lora-from-env SPARK_SSH_HOST`), cache via SHA-256 stamps, and emit `--kv int8` configs before `ensure` starts:
+
+```bash
+# Option A — Strata (immediately ready on Windows + Spark; rebuilds dense.bin so r2 mlp.gate Router LoRA is live!)
+uv run --extra merge python engines/strata/prepare_eval.py \
+  --tag r2a0 --lora runs/train/r2a/final --sync-lora-from-env SPARK_SSH_HOST --ctx 32768 --kv int8 --gpu 1
+# Spark (emits both 32K and 96K int8 configs for agentic-70k):
+uv run --extra merge python engines/strata/prepare_eval.py \
+  --tag r2a0 --lora runs/train/r2a/final --suffix -q4 --ctx 32768 --extra-ctx 98304 --kv int8 --gpu 0 --host 0.0.0.0
+
+# Option B — Basalt-Only Unified Bridge (requires Basalt v0.7.3 + BASALT_BASE_PACK + BASALT_CONVERT_PY in .env)
+uv run --extra merge python engines/basalt/prepare_eval.py \
+  --tag r2a0 --lora runs/train/r2a/final --ctx 32768 --extra-ctx 98304 --kv int8 --gpu 0
+```
+
+Lower-level direct GGUF merge (used automatically by `prepare_eval.py` above):
 
 `merge_peft_gguf.py` reads `adapter_config.json` automatically (including `rank_pattern`/`alpha_pattern` and `use_rslora`), resolves Qwen4 DeltaNet `16×2` V-head column permutations (`ssm_out.weight`), merges `mlp.gate` (`ffn_gate_inp.weight`) losslessly in `F32`, verifies mapping error (`--check-only`), and records per-tensor RMS deltas (`merge_lora_gguf.py` remains available for legacy `r1` 5-module adapters):
 
