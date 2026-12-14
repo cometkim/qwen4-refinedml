@@ -288,8 +288,17 @@ def test_hardware_agnostic_node_types_and_dynamic_scaling():
     repo = Path(__file__).resolve().parent.parent
     base_cfg = load_multi_topology(repo / "configs" / "topology-spark-5090-r2-basalt.toml")
 
-    # 1) Spark-only (--drop-node rtx5090): 100% of tasks schedule cleanly on spark
+    # 1) Spark-only (--drop-node rtx5090): 100% of tasks schedule cleanly on spark once the lone host declares
+    #    every capability. The shipped spark node declares only what it has (no teacher pack, no MetricX, no
+    #    external benchmark checkouts), so the teacher, MetricX and ext-bench tasks need those granted here.
     spark_only, _ = apply_topology_overrides(base_cfg, drop_nodes=["rtx5090"])
+    everything = [
+        "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long", "agentic", "long-ctx", "basalt-long",
+        "teacher", "metricx", "cpu", "ext-bench",
+    ]
+    spark_only = spark_only.model_copy(
+        update={"nodes": [n.model_copy(update={"capabilities": everything}) for n in spark_only.nodes]}
+    )
     slots_s, ms_s = compute_schedule(spark_only, optimize=True)
     assert all(s.node_id == "spark" for s in slots_s)
     assert ms_s > 400.0
