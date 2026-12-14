@@ -10,7 +10,7 @@
 #      HEFT dynamically computes placement & ETA for any mix of nodes:
 #        - Spark-only:       `refinedml-schedule plan --topology configs/topology-spark-5090-r2-basalt.toml --drop-node rtx5090`
 #        - Add rented H100:  `refinedml-schedule plan --topology configs/topology-spark-5090-r2-basalt.toml --add-node id=h100,type=hopper-80g,ssh_env=H100_SSH_HOST,workdir=~/qwen4-refinedml,sync_lora_env=SPARK_SSH_HOST`
-#        - Dual-GPU 1 host:  `refinedml-schedule plan --topology configs/topology-spark-5090-r2-basalt.toml --add-node id=local-gpu0,type=blackwell-16g,gpu_index=0,transport=local,sync_lora_env=SPARK_SSH_HOST`
+#        - Dual-GPU 1 host:  `refinedml-schedule plan --topology configs/topology-spark-5090-r2-basalt.toml --add-node id=local-gpu0,type=blackwell-24g,gpu_index=0,transport=local,sync_lora_env=SPARK_SSH_HOST`
 
 [topology]
 name = "r2-basalt-agnostic"
@@ -56,9 +56,10 @@ sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
 # Optional 2nd GPU on the same workstation (flip `enabled = true` to run both local GPUs in parallel):
 # [[nodes]]
 # id = "local-gpu0"
-# node_type = "blackwell-16g"
-# label = "Local Secondary GPU (16 GB · GPU 0)"
+# node_type = "blackwell-24g"
+# label = "Local Secondary GPU (24 GB · GPU 0)"
 # transport = "local"
+# match_gpu = "Laptop"
 # gpu_index = 0
 # enabled = false
 # optional = true
@@ -157,7 +158,7 @@ work_units = 9.5
 depends_on = ["gate-agentic"]
 requires = ["eval-short"]
 priority = 83
-cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites meme --tag {tag} --workers {student_workers} --student-api {student_api}"
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites meme --tag {tag} --workers {short_workers} --student-api {student_api}"
 
 [[tasks]]
 id = "eval-pfgen-a"
@@ -245,7 +246,7 @@ work_units = 26.6
 depends_on = ["gate-agentic"]
 requires = ["eval-long"]
 priority = 70
-cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites sandglass --tag {tag} --workers {student_workers} --student-api {student_api}"
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites sandglass --tag {tag} --workers {short_workers} --student-api {student_api}"
 
 # ---------------- Teacher Judging, CPU QE & Final Aggregation ----------------
 

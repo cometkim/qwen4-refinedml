@@ -44,6 +44,7 @@ BUILTIN_NODE_TYPES: dict[str, dict[str, Any]] = {
             "spec": "8",
             "drafter": "dflash2",
             "student_workers": "12",
+            "short_workers": "8",
         },
     },
     "blackwell-32g": {
@@ -56,10 +57,28 @@ BUILTIN_NODE_TYPES: dict[str, dict[str, Any]] = {
         "capabilities": ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu"],
         "vars": {
             "vram_reserve_mib": "512",
-            "max_running": "16",
+            "max_running": "12",
             "spec": "0",
             "drafter": "dflash2",
             "student_workers": "12",
+            "short_workers": "6",
+        },
+    },
+    "blackwell-24g": {
+        "label": "24 GB Discrete Blackwell GPU (e.g. RTX 5090 Laptop)",
+        "mem_gib": 24.0,
+        "bw_gbs": 896.0,
+        "tdp_w": 175.0,
+        "compute_speed": 2.40,
+        "memory_path_speed": 1.90,
+        "capabilities": ["eval-short", "eval-medium", "agentic", "merge", "cpu"],
+        "vars": {
+            "vram_reserve_mib": "512",
+            "max_running": "6",
+            "spec": "8",
+            "drafter": "dflash2",
+            "student_workers": "6",
+            "short_workers": "6",
         },
     },
     "blackwell-16g": {

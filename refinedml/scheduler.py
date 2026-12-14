@@ -172,6 +172,7 @@ def node_runtime_vars(node: NodeProfile, variables: dict[str, str]) -> dict[str,
         "spec": "0",
         "drafter": "dflash2",
         "student_workers": "12",
+        "short_workers": "6",
         "sync_lora_args": "",
     }
     return {**defaults, **variables, **node.vars}
