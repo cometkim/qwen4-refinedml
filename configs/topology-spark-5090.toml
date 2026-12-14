@@ -1,0 +1,278 @@
+# Two-Node Dynamic Topology Example: DGX Spark GB10 (128 GB UMA) + NVIDIA RTX 5090 (32 GB GDDR7)
+#
+# Controller-agnostic & mutable:
+# - Run from ANY host (`transport = "auto"` matches local GPUs via `match_gpu`, falls back to SSH via
+#   `ssh_host_env`, or gracefully marks detached/absent nodes offline).
+# - Add/remove/disable any node at any time (edit this TOML mid-run, or use `--drop-node` / `--add-node`).
+# - `spark` (128 GB UMA, ~215-273 GB/s): 35B BF16 training, DPO, Q8 1M serving, smaller/side evals,
+#   and full solo fallback when no secondary GPU node is attached.
+# - `rtx5090` (32 GB GDDR7, ~1,792 GB/s): holds 100% of Q4_K_XL experts in VRAM — empirically ~3.5x faster
+#   than Spark on compute-heavy evals and ~2.6x faster even on long-prefill/memory-heavy Q4_K_XL evals
+#   (with --conversation-cache-mib 0). HEFT therefore routes heavy evals to rtx5090 and smaller side tasks to spark.
+
+[topology]
+name = "spark-5090-redesign"
+mode = "multi-node-dag"
+description = "Dynamic multi-node DGX Spark (128 GB UMA) + NVIDIA RTX 5090 (32 GB) training, eval, and DPO pipeline"
+max_hours = 14.0
+rebalance_drift_pct = 0.15
+rebalance_min_delta_min = 2.0
+
+[vars]
+train_config = "configs/train-r1-kl-sft.toml"
+student_workers_5090 = "6"
+student_workers_spark = "6"
+teacher_workers = "4"
+
+[[nodes]]
+id = "spark"
+label = "DGX Spark GB10 (128 GB UMA)"
+mem_gib = 121.0
+bw_gbs = 273.0
+tdp_w = 170.0
+compute_speed = 1.0
+memory_path_speed = 1.0
+max_concurrent = 1
+capabilities = ["train", "dpo", "merge", "eval-long", "eval-medium", "eval-short", "agentic", "teacher", "metricx", "strata-q8", "cpu"]
+transport = "auto"
+match_gpu = "GB10"
+ssh_host_env = "SPARK_SSH_HOST"
+remote_workdir = "~/Workspace/src/github.com/cometkim/qwen4-refinedml"
+gpu_index = 0
+gpu_idle_mib = 2000
+enabled = true
+optional = false
+
+[[nodes]]
+id = "rtx5090"
+label = "NVIDIA RTX 5090 (32 GB GDDR7)"
+mem_gib = 32.0
+bw_gbs = 1792.0
+tdp_w = 575.0
+compute_speed = 3.50
+memory_path_speed = 2.60
+max_concurrent = 1
+capabilities = ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu"]
+transport = "auto"
+match_gpu = "RTX 5090"
+ssh_host_env = "RTX5090_SSH_HOST"
+gpu_index = 1
+gpu_idle_mib = 2000
+enabled = true
+optional = true
+
+# ---------------- Stage 1: Data & Clean-Start KL-Anchored SFT ----------------
+
+[[tasks]]
+id = "data-verify"
+name = "Verify & Assemble Dataset"
+role = "data"
+workload = "io_cpu"
+est_minutes = 1.0
+requires = ["cpu"]
+preferred_node = "spark"
+movable = false
+priority = 100
+cmd = "uv run refinedml-data verify && uv run refinedml-data assemble --mode full --out runs/assembled/train-{run_name}.jsonl"
+
+[[tasks]]
+id = "train-s1"
+name = "Stage 1 KL-SFT (r1a)"
+role = "train"
+workload = "train"
+est_minutes = 260.0
+depends_on = ["data-verify"]
+requires = ["train"]
+preferred_node = "spark"
+movable = false
+priority = 100
+cmd = "uv run refinedml-train --config {train_config} --run-name {run_name}"
+
+[[tasks]]
+id = "merge-q4"
+name = "Merge Adapter -> Q4_K_XL"
+role = "merge"
+workload = "io_cpu"
+est_minutes = 2.0
+depends_on = ["train-s1"]
+requires = ["merge"]
+preferred_node = "rtx5090"
+movable = true
+priority = 95
+cmd = "uv run --extra merge python engines/strata/merge_peft_gguf.py --lora runs/train/{run_name}/final --weights \"$BASE_MODEL_DIR\" --src-trunk \"$STRATA_BASE_GGUF\" --out-trunk runs/engines/trunk40-UD-Q4_K_XL.{tag}.gguf"
+
+[[tasks]]
+id = "gate-agentic"
+name = "Pre-Deploy Agentic Gate (24)"
+role = "gate"
+workload = "compute_heavy"
+est_minutes = 2.0
+depends_on = ["merge-q4"]
+requires = ["agentic"]
+preferred_node = "rtx5090"
+movable = true
+priority = 95
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites agentic --tag {tag} --workers 4"
+
+# ---------------- Distributed Post-Gate Evaluations (Movable!) ----------------
+
+[[tasks]]
+id = "eval-core-s0"
+name = "Core Held-Out Suite (1,106)"
+role = "eval"
+workload = "compute_heavy"
+est_minutes = 35.0
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+preferred_node = "rtx5090"
+movable = true
+priority = 90
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites core --tag {tag} --seed 0 --workers {student_workers_5090}"
+[tasks.cmd_by_node]
+spark = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites core --tag {tag} --seed 0 --workers {student_workers_spark}"
+
+[[tasks]]
+id = "eval-extra-stress"
+name = "Extra 5 Suites (Euro6/Tool/RPG)"
+role = "eval"
+workload = "memory_heavy"
+est_minutes = 13.1
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+preferred_node = "rtx5090"
+movable = true
+priority = 85
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites euro6,toolbatch,translit,rpgbatch,cotstress --tag {tag} --workers {student_workers_5090}"
+[tasks.cmd_by_node]
+spark = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites euro6,toolbatch,translit,rpgbatch,cotstress --tag {tag} --workers {student_workers_spark}"
+
+[[tasks]]
+id = "eval-pfgen-a"
+name = "Japanese pfgen Shard A (1..15)"
+role = "eval"
+workload = "memory_heavy"
+est_minutes = 35.1
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+preferred_node = "spark"
+movable = true
+priority = 82
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites pfgen-a --tag {tag} --workers {student_workers_spark}"
+[tasks.cmd_by_node]
+rtx5090 = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites pfgen-a --tag {tag} --workers {student_workers_5090}"
+
+[[tasks]]
+id = "eval-pfgen-b"
+name = "Japanese pfgen Shard B (16..30)"
+role = "eval"
+workload = "memory_heavy"
+est_minutes = 35.1
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+preferred_node = "spark"
+movable = true
+priority = 80
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers_spark}"
+[tasks.cmd_by_node]
+rtx5090 = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers_5090}"
+
+[[tasks]]
+id = "eval-code-mmlu"
+name = "HumanEval (164) + MMLU (300)"
+role = "eval"
+workload = "compute_heavy"
+est_minutes = 6.0
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+preferred_node = "rtx5090"
+movable = true
+priority = 75
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites humaneval,mmlu --tag {tag} --workers {student_workers_5090}"
+[tasks.cmd_by_node]
+spark = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites humaneval,mmlu --tag {tag} --workers {student_workers_spark}"
+
+[[tasks]]
+id = "eval-jaclean-pp15"
+name = "Japanese ja-clean pp15 (300)"
+role = "eval"
+workload = "memory_heavy"
+est_minutes = 5.5
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+preferred_node = "rtx5090"
+movable = true
+priority = 73
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites jaclean-pp15 --tag {tag} --workers {student_workers_5090}"
+[tasks.cmd_by_node]
+spark = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites jaclean-pp15 --tag {tag} --workers {student_workers_spark}"
+
+[[tasks]]
+id = "eval-jaclean-pp0"
+name = "Japanese ja-clean pp0 (300)"
+role = "eval"
+workload = "memory_heavy"
+est_minutes = 15.6
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+preferred_node = "spark"
+movable = true
+priority = 72
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers_spark}"
+[tasks.cmd_by_node]
+rtx5090 = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers_5090}"
+
+[[tasks]]
+id = "eval-ibench"
+name = "Index-Translate (InstTrans/MEME/Sandglass)"
+role = "eval"
+workload = "memory_heavy"
+est_minutes = 11.0
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+preferred_node = "rtx5090"
+movable = true
+priority = 71
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites ibench --tag {tag} --workers {student_workers_5090}"
+[tasks.cmd_by_node]
+spark = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites ibench --tag {tag} --workers {student_workers_spark}"
+
+# ---------------- Teacher Judging, MetricX & Unified Scoring ----------------
+
+[[tasks]]
+id = "eval-qe"
+name = "MetricX-24 QE (CPU, 264 pairs)"
+role = "eval"
+workload = "io_cpu"
+est_minutes = 3.0
+depends_on = ["eval-core-s0"]
+requires = ["metricx"]
+preferred_node = "rtx5090"
+movable = false
+priority = 70
+cmd = "uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate refinedml-eval --score metricx --tags {tag}"
+
+[[tasks]]
+id = "teacher-judge-eye"
+name = "Gemma-4 Judge + Eye 300 + MEME 1200"
+role = "teacher"
+workload = "compute_heavy"
+est_minutes = 12.0
+depends_on = ["eval-core-s0", "eval-ibench"]
+requires = ["teacher"]
+preferred_node = "rtx5090"
+movable = true
+priority = 68
+cmd = "uv run python engines/strata/serve_strata.py stop && uv run python engines/basalt/serve_basalt.py ensure && uv run --extra eval refinedml-teacher judge --tags {tag} --workers {teacher_workers} && uv run --extra eval refinedml-teacher spans --tags {tag} --limit 300 --workers {teacher_workers} && uv run --extra eval refinedml-eval --score meme-judge --tags {tag} --workers {teacher_workers} && uv run python engines/basalt/serve_basalt.py stop"
+
+[[tasks]]
+id = "score-summary"
+name = "CPU Unified Scorecard"
+role = "score"
+workload = "io_cpu"
+est_minutes = 1.5
+depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-ibench", "eval-qe", "teacher-judge-eye"]
+requires = ["cpu"]
+preferred_node = "rtx5090"
+movable = false
+priority = 60
+cmd = "uv run refinedml-eval --score goals,euro6,toolbatch,translit,rpgbatch,cotstress,agentic,pfgen,jaclean,ibench --tags stock,v21gl0,p4zfh0,{tag}"

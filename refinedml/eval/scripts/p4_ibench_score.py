@@ -1,0 +1,163 @@
+"""Score Index-Translate-bench suites (InstTrans IF 600, MEME 1200, Sandglass 3600) cleanly via env_paths.
+
+Usage:
+  python p4_ibench_score.py --score stock,p4zeh0,p4zfh0,p4zgh0
+  python p4_ibench_score.py --judge-meme r2a0 --workers 4
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from env_paths import HF_IBENCH_DIR, PILOT_DIR, TEACHER_MODEL, TEACHER_URL  # noqa: E402
+
+IBENCH_RUNS = Path(PILOT_DIR) / "ibench"
+IBENCH_REPO = Path(HF_IBENCH_DIR)
+
+
+def _nd_tag(tag: str) -> str:
+    return tag if tag.endswith("-nd") else f"{tag}-nd"
+
+
+def _ensure_rule_scores(tag: str) -> None:
+    nd = _nd_tag(tag)
+    # 1) InstTrans (600 subset, rule-based IF via --skip-judge)
+    it_dir = IBENCH_RUNS / "insttrans"
+    it_pred = it_dir / f"pred.{nd}.jsonl"
+    it_out = it_dir / f"eval.{nd}"
+    it_sum = it_out / "summary.json"
+    it_eval = IBENCH_REPO / "insttrans" / "evaluate.py"
+    if it_pred.is_file() and not it_sum.is_file() and it_eval.is_file():
+        data_file = it_dir / "test.sub.jsonl"
+        if not data_file.is_file():
+            data_file = IBENCH_REPO / "insttrans" / "data" / "test.jsonl"
+        subprocess.run(
+            [
+                sys.executable,
+                str(it_eval),
+                "--predictions",
+                str(it_pred),
+                "--output-dir",
+                str(it_out),
+                "--data-file",
+                str(data_file),
+                "--skip-judge",
+            ],
+            check=False,
+        )
+
+    # 2) Sandglass (3600 full, rule-based syllable reward via --skip-judge)
+    sg_dir = IBENCH_RUNS / "sandglass"
+    sg_pred = sg_dir / f"pred.{nd}.jsonl"
+    sg_out = sg_dir / f"eval.{nd}"
+    sg_sum = sg_out / "summary.json"
+    sg_eval = IBENCH_REPO / "sandglass" / "evaluate.py"
+    if sg_pred.is_file() and not sg_sum.is_file() and sg_eval.is_file():
+        subprocess.run(
+            [
+                sys.executable,
+                str(sg_eval),
+                "--predictions",
+                str(sg_pred),
+                "--output-dir",
+                str(sg_out),
+                "--skip-judge",
+            ],
+            check=False,
+        )
+
+
+def _judge_meme(tag: str, workers: int = 4, limit: int = 1200) -> int:
+    nd = _nd_tag(tag)
+    mm_dir = IBENCH_RUNS / "meme"
+    mm_pred = mm_dir / f"pred.{nd}.jsonl"
+    mm_eval = IBENCH_REPO / "meme" / "evaluate.py"
+    if not mm_pred.is_file():
+        print(f"[ibench] meme predictions missing: {mm_pred}", file=sys.stderr)
+        return 1
+    if not mm_eval.is_file():
+        print(f"[ibench] meme evaluator missing (check IBENCH_DIR): {mm_eval}", file=sys.stderr)
+        return 1
+    # Match exact 1,200-row slice convention (`pred.<tag>-nd.jsonl.lim.jsonl`)
+    lines = [ln for ln in mm_pred.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    pred_for_eval = mm_pred
+    if len(lines) > limit:
+        lim_path = mm_dir / f"pred.{nd}.jsonl.lim.jsonl"
+        lim_path.write_text("\n".join(lines[:limit]) + "\n", encoding="utf-8")
+        pred_for_eval = lim_path
+    out_dir = mm_dir / f"judge.{nd}"
+    cmd = [
+        sys.executable,
+        str(mm_eval),
+        "--predictions",
+        str(pred_for_eval),
+        "--output-dir",
+        str(out_dir),
+        "--limit",
+        str(limit),
+        "--judge-model",
+        TEACHER_MODEL,
+        "--judge-base-url",
+        TEACHER_URL,
+        "--num-processes",
+        str(workers),
+    ]
+    print(f"[ibench] Running MEME-{limit} judge for {nd} via {TEACHER_URL} ({TEACHER_MODEL})...")
+    return subprocess.run(cmd, check=False).returncode
+
+
+def _read_json(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _print_scorecard(tags: list[str]) -> int:
+    print("Index-Translate-bench (non-thinking default recipe -nd): InstTrans IF (600) | MEME (1,200) | Sandglass (3,600)")
+    print(f"{'tag':14s} | {'InstTrans IF':>14s} | {'MEME 1200':>12s} | {'Sandglass syl':>14s}")
+    print("-" * 64)
+    for tag in tags:
+        _ensure_rule_scores(tag)
+        nd = _nd_tag(tag)
+        it = _read_json(IBENCH_RUNS / "insttrans" / f"eval.{nd}" / "summary.json")
+        mm = _read_json(IBENCH_RUNS / "meme" / f"judge.{nd}" / "eval_summary.json")
+        sg = _read_json(IBENCH_RUNS / "sandglass" / f"eval.{nd}" / "summary.json")
+        it_s = f"{it['if_score']:.3f} ({it.get('total', 0)})" if it and it.get("if_score") is not None else "-"
+        mm_s = f"{mm['mean_score']:.3f} ({mm.get('judged', 0)})" if mm and mm.get("mean_score") is not None else "-"
+        sg_val = (sg.get("overall") or {}).get("syllable_reward") if sg else None
+        sg_n = (sg.get("overall") or {}).get("cases", 0) if sg else 0
+        sg_s = f"{sg_val:.3f} ({sg_n})" if sg_val is not None else "-"
+        print(f"{tag:14s} | {it_s:>14s} | {mm_s:>12s} | {sg_s:>14s}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--score", default="", help="Comma-separated tags to score & tabulate.")
+    ap.add_argument("--judge-meme", default="", help="Comma-separated tags to judge MEME-1200 via TEACHER_API_BASE.")
+    ap.add_argument("--workers", type=int, default=4, help="Concurrent teacher judge workers for MEME.")
+    ap.add_argument("--meme-limit", type=int, default=1200, help="Number of MEME cases to judge (default: 1200).")
+    a = ap.parse_args()
+    rc = 0
+    if a.judge_meme:
+        for t in [x.strip() for x in a.judge_meme.split(",") if x.strip()]:
+            rc |= _judge_meme(t, workers=a.workers, limit=a.meme_limit)
+    if a.score:
+        tags = [x.strip() for x in a.score.split(",") if x.strip()]
+        rc |= _print_scorecard(tags)
+    if not a.judge_meme and not a.score:
+        ap.print_help()
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

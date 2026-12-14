@@ -1,0 +1,47 @@
+# Qwen4-35B-A3B-RefinedML — Decoupled CoT/Answer Script-Hinge Recipe
+# Validated on DGX Spark GB10 (128 GB unified memory, ~1.7h for 1 epoch).
+
+[run]
+name = "refinedml-v1"
+description = "Teacher-Guided On-Policy Refinement with light CoT script-hinge (0.15/0.0) and strong Answer script-hinge (0.85/1.00)"
+
+[paths]
+weights = "weights/Qwen4-35B-A3B"
+train_jsonl = "runs/assembled/train.jsonl"
+runs_dir = "runs"
+# Optional: set to a prior adapter checkpoint directory to continue training
+resume_adapter = ""
+eval_vals = [
+    "data/validation/val.jsonl",
+    "data/validation/val-onpolicy.jsonl",
+    "data/validation/val-w3.jsonl",
+    "data/validation/val-w45.jsonl",
+    "data/validation/val-euro6.jsonl",
+    "data/validation/val-translit.jsonl",
+]
+diag_files = []
+
+[train]
+epochs = 1
+lr = 1.5e-5
+rank = 32
+alpha = 64
+accum = 8
+batch = 12
+token_cap = 4096
+max_len = 12288
+bucket = 16
+experts = "bf16"
+ngram = "file"
+mem_cap = 0.80
+checkpoint = true
+save_every = 60
+
+# Decoupled script-hinge regularization:
+# - CoT (`script_ban`, `script_ban_english`): light non-Latin slip guard (0.15), English CoT unconstrained (0.0)
+# - Final Answer (`script_ban_answer`, `script_ban_english_answer`): strong cross-script & stray-English suppression
+script_ban = 0.15
+script_ban_english = 0.0
+script_ban_answer = 0.85
+script_ban_english_answer = 1.00
+script_ban_eps = 3e-4

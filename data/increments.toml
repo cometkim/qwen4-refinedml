@@ -1,0 +1,14 @@
+# Immutable incremental shard registry for `data/*/*.jsonl`.
+# Add a new numbered shard (e.g. `02_<round>.jsonl`) when adding targeted data;
+# never mutate historical shards in place.
+
+[shards.00_base]
+date = "2026-12-11"
+rows = 4846
+description = "Baseline cumulative synthetic dataset across all 7 structural categories (22 languages, translit/SFX, multi-turn, tool-batch, loop-exit, capability anchors)."
+
+[shards.01_p4zh]
+date = "2026-12-12"
+rows = 82
+description = "Post-p4zf audit increment: creative-writing re-draft exit (24), Japanese/multilingual list-stall exit (24), SFX oscillation pick/exit (16), Euro6 Turn-0 inertia switch (12), European Write-tool direct batch (6)."
+categories = ["loop_exit_antidotes", "euro6_multilingual", "tool_calling_batch"]

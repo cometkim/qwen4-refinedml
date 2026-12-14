@@ -1,0 +1,199 @@
+"""Unit tests for r2 infrastructure: Router LoRA, DeltaNet recurrence guard, assemble filters, DPO guards, and r2 configs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from refinedml.config import load_typed_toml
+from refinedml.data.assemble import assemble_dataset
+from refinedml.data.build_r1_dpo import _same_mode_think_ok, _verbatim_path_preserved
+from refinedml.models.config import TrainRecipeConfig
+from refinedml.models.scheduler import MultiNodeTopologyConfig
+from refinedml.train.router_lora import (
+    attach_router_lora,
+    build_target_regex,
+    disable_router_lora,
+    infer_peft_targets_from_adapter,
+    load_router_lora,
+    parse_layer_ids,
+    parse_target_list,
+    save_router_lora,
+)
+
+
+class _FakeTopKRouter(nn.Module):
+    def __init__(self, hidden_dim: int = 16, num_experts: int = 8, top_k: int = 2):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.norm_topk_prob = True
+        self.weight = nn.Parameter(torch.randn(num_experts, hidden_dim) * 0.1)
+
+    def forward(self, hidden_states: torch.Tensor):
+        hs = hidden_states.reshape(-1, self.hidden_dim)
+        logits = F.linear(hs, self.weight)
+        probs = F.softmax(logits, dtype=torch.float, dim=-1)
+        vals, idx = torch.topk(probs, self.top_k, dim=-1)
+        vals = vals / vals.sum(dim=-1, keepdim=True)
+        return logits, vals.to(logits.dtype), idx
+
+
+class _FakeInnerModel(nn.Module):
+    def __init__(self, n_layers: int = 4):
+        super().__init__()
+        layers = []
+        for _ in range(n_layers):
+            layer = nn.Module()
+            layer.mlp = nn.Module()
+            layer.mlp.gate = _FakeTopKRouter()
+            layers.append(layer)
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList(layers)
+
+
+def test_parse_target_list_allows_out_proj_and_blocks_recurrence():
+    ok = parse_target_list(
+        "self_attn.o_proj,self_attn.q_proj,linear_attn.out_proj,shared_expert.down_proj",
+        [],
+        no_lm_head=True,
+    )
+    assert "linear_attn.out_proj" in ok
+    pat = build_target_regex(ok)
+    assert "linear_attn\\.out_proj" in pat
+
+    for bad in ("linear_attn.A_log", "linear_attn.dt_bias", "linear_attn.in_proj_qkv", "linear_attn.conv1d"):
+        with pytest.raises(ValueError, match="recurrence"):
+            parse_target_list([bad], [])
+
+
+def test_router_lora_attach_disable_save_and_reload(tmp_path: Path):
+    torch.manual_seed(7)
+    m = _FakeInnerModel(n_layers=4)
+    x = torch.randn(1, 5, 16)
+    base_logits, _, _ = m.model.layers[2].mlp.gate(x)
+
+    params = attach_router_lora(m, rank=2, alpha=2.0, rslora=True, layer_ids=parse_layer_ids("2..3", 4))
+    assert len(params) == 4  # 2 layers x (lora_A, lora_B)
+    # Zero-initialized lora_B must give exact identity before optimization
+    init_logits, _, _ = m.model.layers[2].mlp.gate(x)
+    assert torch.allclose(base_logits, init_logits, atol=1e-5)
+
+    # Non-zero lora_B shifts logits, and disable_router_lora restores exact stock logits
+    with torch.no_grad():
+        m.model.layers[2].mlp.gate.lora_B.fill_(0.25)
+    shifted_logits, _, _ = m.model.layers[2].mlp.gate(x)
+    assert not torch.allclose(base_logits, shifted_logits, atol=1e-3)
+    with disable_router_lora(m):
+        ref_logits, _, _ = m.model.layers[2].mlp.gate(x)
+    assert torch.allclose(base_logits, ref_logits, atol=1e-5)
+
+    # Persist into adapter dir with dummy PEFT config & verify merge_peft_gguf rank/alpha patterns + reload
+    from safetensors.torch import save_file
+
+    (tmp_path / "adapter_config.json").write_text(
+        json.dumps({"r": 16, "lora_alpha": 16, "use_rslora": True}), encoding="utf-8"
+    )
+    save_file(
+        {
+            "base_model.model.model.layers.3.self_attn.o_proj.lora_A.weight": torch.zeros(16, 16),
+            "base_model.model.model.layers.3.self_attn.o_proj.lora_B.weight": torch.zeros(16, 16),
+            "base_model.model.model.layers.2.linear_attn.out_proj.lora_A.weight": torch.zeros(16, 16),
+            "base_model.model.model.layers.2.linear_attn.out_proj.lora_B.weight": torch.zeros(16, 16),
+        },
+        str(tmp_path / "adapter_model.safetensors"),
+    )
+    n_saved = save_router_lora(m, str(tmp_path))
+    assert n_saved == 4
+    cfg = json.loads((tmp_path / "adapter_config.json").read_text(encoding="utf-8"))
+    assert cfg["rank_pattern"]["model.layers.2.mlp.gate"] == 2
+    assert cfg["alpha_pattern"]["model.layers.2.mlp.gate"] == 2.0
+
+    # infer_peft_targets_from_adapter ignores mlp.gate and preserves exact layer-restricted patterns
+    inferred = infer_peft_targets_from_adapter(str(tmp_path))
+    assert not any("mlp.gate" in t for t in inferred)
+    assert any("linear_attn" in t for t in inferred)
+
+    # Reload into a fresh model and verify identical shifted logits
+    m2 = _FakeInnerModel(n_layers=4)
+    m2.load_state_dict(m.state_dict(), strict=False)
+    reloaded_params, meta = load_router_lora(m2, str(tmp_path), "cpu")
+    assert len(reloaded_params) == 4 and meta is not None and meta["layers"] == [2, 3]
+    reloaded_logits, _, _ = m2.model.layers[2].mlp.gate(x)
+    assert torch.allclose(shifted_logits, reloaded_logits, atol=1e-5)
+
+
+def test_assemble_exclude_and_cap_filters(tmp_path: Path):
+    cat = tmp_path / "loop_exit_antidotes"
+    cat.mkdir(parents=True)
+    rows = [
+        {"id": "tx-1", "group": "toolexit-ko", "turns": []},
+        {"id": "fx-1", "group": "fastexit-en", "turns": []},
+        {"id": "r1-anc-sub-yield-01", "group": "r1-agentic", "turns": []},
+        {"id": "tb-1", "group": "toolbatch-a", "turns": []},
+        {"id": "tb-2", "group": "toolbatch-b", "turns": []},
+        {"id": "tb-3", "group": "toolbatch-c", "turns": []},
+        {"id": "keep-1", "group": "r1-longctx-eos", "turns": []},
+    ]
+    (cat / "00_base.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out = tmp_path / "out.jsonl"
+    m = assemble_dataset(
+        tmp_path,
+        out,
+        mode="full",
+        categories=["loop_exit_antidotes"],
+        exclude_groups=["toolexit", "fastexit"],
+        exclude_ids=["r1-anc-sub-yield-"],
+        cap_groups={"toolbatch": 2},
+        seed=42,
+    )
+    kept_ids = [json.loads(ln)["id"] for ln in out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert m.total_rows == 3
+    assert "keep-1" in kept_ids
+    assert "tx-1" not in kept_ids and "fx-1" not in kept_ids and "r1-anc-sub-yield-01" not in kept_ids
+    assert sum(1 for i in kept_ids if i.startswith("tb-")) == 2
+
+
+def test_dpo_path_and_cot_health_guards():
+    # Split cd + filename must PASS (r1b dpo-agpath-01/10 fix)
+    assert _verbatim_path_preserved(
+        "projects/クロノ サーガ_1.50/data/Actors.json",
+        'cd "projects/クロノ サーガ_1.50/data" && python3 check.py Actors.json',
+    )
+    # Corrupted Hangul splice must FAIL
+    assert not _verbatim_path_preserved(
+        "projects/クロノ サーガ_1.50/data/Actors.json",
+        'cd "projects/クロノ 서가_1.50/data" && python3 check.py Actors.json',
+    )
+    # Empty think chosen vs rich think rejected must FAIL on high effort
+    assert not _same_mode_think_ok("high", "", "Let me carefully check the directory and tool schema before acting.")
+    assert _same_mode_think_ok("high", "먼저 대상 경로의 가타카나 원문을 확인한 뒤 Agent 도구로 위임하겠습니다.", "short")
+    assert _same_mode_think_ok("off", "", "")
+
+
+def test_r2_configs_validate_cleanly():
+    repo = Path(__file__).resolve().parent.parent
+    rc = load_typed_toml(repo / "configs" / "train-r2a-kl-sft.toml", TrainRecipeConfig)
+    assert rc.train.router_lora_rank == 4
+    assert rc.train.kl_anchor == pytest.approx(0.15)
+    assert any("linear_attn" in t for t in rc.train.targets)
+    topo = load_typed_toml(repo / "configs" / "topology-spark-5090-r2.toml", MultiNodeTopologyConfig)
+    ids = {t.id for t in topo.tasks}
+    assert {
+        "data-verify",
+        "train-s1",
+        "diag-loop-64k",
+        "merge-q4",
+        "gate-agentic",
+        "gate-agentic-70k",
+        "eval-ibench",
+        "eval-qe",
+        "score-summary",
+    } <= ids
+    assert any("val-agentic-r2.jsonl" in p for p in rc.paths.eval_vals)

@@ -1,0 +1,654 @@
+"""Unit & integration tests for the dynamic multi-node scheduler, placement auditor, energy meter, and live TUI."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from refinedml.dashboard import (
+    EnergyMeter,
+    _format_viewport_frame,
+    _parse_eval_diag_text,
+    overlay_live_telemetry_on_schedule,
+    parse_train_log_line,
+    parse_train_series_lines,
+    render_tui_snapshot,
+    resolve_node_transport,
+)
+from refinedml.models.scheduler import NodeProfile, NodeTelemetry, ScheduleRunState
+from refinedml.scheduler import (
+    app,
+    apply_topology_overrides,
+    audit_placement,
+    compute_schedule,
+    load_multi_topology,
+    rebalance_schedule,
+)
+
+REPO = Path(__file__).resolve().parents[1]
+TOPO_DUAL = REPO / "configs" / "topology-spark-5090.toml"
+TOPO_LEGACY = REPO / "configs" / "topology-single-spark-24h.toml"
+
+
+def test_load_dual_and_legacy_topologies() -> None:
+    dual = load_multi_topology(TOPO_DUAL)
+    assert dual.topology.mode == "multi-node-dag"
+    assert [n.id for n in dual.nodes] == ["spark", "rtx5090"]
+    assert len(dual.tasks) >= 8
+
+    legacy = load_multi_topology(TOPO_LEGACY)
+    assert legacy.topology.mode == "sequential"
+    assert [n.id for n in legacy.nodes] == ["local"]
+    assert len(legacy.tasks) >= 5
+    slots, ms = compute_schedule(legacy, optimize=True)
+    assert len(slots) == len(legacy.tasks)
+    assert ms > 0
+
+
+def test_audit_detects_suboptimal_placement_and_saves_makespan() -> None:
+    cfg = load_multi_topology(TOPO_DUAL)
+    # Deliberately force every movable eval task onto spark so 5090 sits idle
+    bad_tasks = [t.model_copy(update={"preferred_node": "spark"}) if t.role == "eval" else t for t in cfg.tasks]
+    bad_cfg = cfg.model_copy(update={"tasks": bad_tasks})
+    rep = audit_placement(bad_cfg)
+    assert rep["saved_min"] > 30.0
+    suboptimal = [f for f in rep["findings"] if f.verdict == "SUBOPTIMAL"]
+    assert len(suboptimal) >= 1
+    assert rep["optimal_makespan_min"] < rep["current_makespan_min"]
+
+
+def test_rebalance_on_faster_and_slower_drift() -> None:
+    cfg = load_multi_topology(TOPO_DUAL)
+    slots, ms = compute_schedule(cfg, optimize=True)
+    state = ScheduleRunState(
+        run_name="test-drift",
+        topology_name=cfg.topology.name,
+        tag="t0",
+        created_utc="2026-12-14T00:00:00Z",
+        updated_utc="2026-12-14T00:00:00Z",
+        node_speed_scale={n.id: 1.0 for n in cfg.nodes},
+        slots=slots,
+        makespan_min=ms,
+        status="running",
+    )
+
+    # Slower 5090 (eval-core-s0 takes 2x planned time) -> 5090 scale increases & pending tasks adapt
+    plan_map = {s.task_id: s for s in slots}
+    core_plan = plan_map["eval-core-s0"].est_min
+    spark_tid = next(s.task_id for s in slots if s.node_id == "spark" and s.role == "eval")
+    spark_plan = plan_map[spark_tid].est_min
+    st_slow, ev_slow = rebalance_schedule(
+        cfg,
+        state,
+        trigger_task="eval-core-s0",
+        actual_min=round(core_plan * 2.0, 1),
+        auto_advance_past=True,
+    )
+    assert ev_slow.drift_pct > 50.0
+    assert st_slow.node_speed_scale["rtx5090"] > 1.15
+    assert any(s.task_id == "eval-core-s0" and s.status == "done" for s in st_slow.slots)
+    # Upstream ancestors must remain causally done before eval-core-s0
+    slot_map = {s.task_id: s for s in st_slow.slots}
+    assert slot_map["train-s1"].status == "done"
+    assert slot_map["gate-agentic"].status == "done"
+    assert slot_map["score-summary"].start_min >= slot_map["eval-core-s0"].end_min
+
+    # Faster Spark (a spark eval finishes in 40% of planned time) -> Spark scale drops & makespan shrinks
+    st_fast, ev_fast = rebalance_schedule(
+        cfg,
+        state,
+        trigger_task=spark_tid,
+        actual_min=round(spark_plan * 0.4, 1),
+        auto_advance_past=True,
+    )
+    assert ev_fast.drift_pct < -50.0
+    assert st_fast.node_speed_scale["spark"] < 0.85
+
+
+def test_dynamic_topology_host_swap_drop_and_add_node(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = load_multi_topology(TOPO_DUAL)
+    monkeypatch.delenv("SPARK_SSH_HOST", raising=False)
+    monkeypatch.delenv("RTX5090_SSH_HOST", raising=False)
+    monkeypatch.delenv("REFINEDML_LOCAL_NODE", raising=False)
+
+    # 1) Controller swapped to DGX Spark with secondary GPU detached
+    spark_node = next(n for n in cfg.nodes if n.id == "spark")
+    gpu_node = next(n for n in cfg.nodes if n.id == "rtx5090")
+    s_mode, _, s_gpu = resolve_node_transport(spark_node, local_gpus=[(0, "NVIDIA GB10")])
+    e_mode, _, _ = resolve_node_transport(gpu_node, local_gpus=[(0, "NVIDIA GB10")])
+    assert s_mode == "local" and s_gpu == 0
+    assert e_mode == "offline"
+
+    # 2) Multi-GPU host (e.g. GPU 0 + GPU 1) prefers configured gpu_index=1 when matching `match_gpu`
+    e_mode_win, _, e_gpu_win = resolve_node_transport(
+        gpu_node,
+        local_gpus=[(0, "NVIDIA GeForce RTX 5090 Laptop GPU"), (1, "NVIDIA GeForce RTX 5090")],
+    )
+    assert e_mode_win == "local" and e_gpu_win == 1
+
+    # 3) Mid-run removal of rtx5090 after gate-agentic already completed on rtx5090
+    slots, ms = compute_schedule(cfg, optimize=True)
+    for s in slots:
+        if s.task_id in ("data-verify", "train-s1", "merge-q4", "gate-agentic"):
+            s.status = "done"
+            s.actual_min = s.est_min
+    state = ScheduleRunState(
+        run_name="drop-test",
+        topology_name=cfg.topology.name,
+        tag="t0",
+        created_utc="2026-12-14T00:00:00Z",
+        updated_utc="2026-12-14T00:00:00Z",
+        node_speed_scale={"spark": 1.0, "rtx5090": 1.0},
+        slots=slots,
+        makespan_min=ms,
+        status="running",
+    )
+    solo_cfg, notes = apply_topology_overrides(cfg, drop_nodes=["rtx5090"])
+    assert any("dropped node `rtx5090`" in n for n in notes)
+    st_solo, ev_solo = rebalance_schedule(solo_cfg, state, trigger_task=None, reason="topology_change")
+    assert len(ev_solo.migrations) >= 1
+    # Historical done task stays on rtx5090; all pending tasks migrate to spark cleanly
+    for s in st_solo.slots:
+        if s.status == "pending":
+            assert s.node_id == "spark"
+        elif s.task_id == "gate-agentic":
+            assert s.node_id == "rtx5090"
+
+    # 4) Mid-run addition of a 3rd high-speed GPU node reduces makespan and migrates pending tasks
+    tri_cfg, add_notes = apply_topology_overrides(
+        cfg,
+        add_nodes=["id=gpu3,mem=48,bw=1200,compute=2.5,mem_speed=1.3,transport=local"],
+    )
+    assert any("added node `gpu3`" in n for n in add_notes)
+    st_tri, ev_tri = rebalance_schedule(tri_cfg, state, trigger_task=None, reason="topology_change")
+    assert st_tri.makespan_min < state.makespan_min
+    assert any(s.node_id == "gpu3" for s in st_tri.slots if s.status == "pending")
+    assert len(ev_tri.migrations) >= 1
+
+
+def test_energy_meter_trapezoidal_integration_gap_cap_and_persistence(tmp_path: Path) -> None:
+    log_p = tmp_path / "energy.jsonl"
+    meter = EnergyMeter(log_path=log_p, max_gap_s=60.0)
+    t0 = 1_700_000_000.0
+
+    def _tel(nid: str, watts: float) -> NodeTelemetry:
+        return NodeTelemetry(
+            at_utc="2026-12-14T00:00:00Z",
+            node_id=nid,
+            label=nid,
+            online=True,
+            power_w=watts,
+            gpu_util_pct=90.0,
+        )
+
+    # Sample 1: anchor (0 Wh)
+    s1 = meter.record([_tel("spark", 100.0), _tel("rtx5090", 200.0)], run_name="r1a", now_ts=t0)
+    assert all(x.energy_wh == 0.0 for x in s1)
+
+    # Sample 2: +36s (0.01h) -> spark avg 150W * 0.01h = 1.5 Wh; rtx5090 avg 300W * 0.01h = 3.0 Wh
+    s2 = meter.record([_tel("spark", 200.0), _tel("rtx5090", 400.0)], run_name="r1a", now_ts=t0 + 36.0)
+    by_id = {x.node_id: x.energy_wh for x in s2}
+    assert by_id["spark"] == pytest.approx(1.5, abs=1e-4)
+    assert by_id["rtx5090"] == pytest.approx(3.0, abs=1e-4)
+
+    # Sample 3: after 500s gap (> max_gap_s=60s) -> anchor only (0 Wh, never fakes unmeasured hours)
+    s3 = meter.record([_tel("spark", 150.0)], run_name="r1a", now_ts=t0 + 536.0)
+    assert s3[0].energy_wh == 0.0
+
+    # Reload a fresh EnergyMeter from disk -> seamlessly preserves cumulative totals & resumes integration
+    meter2 = EnergyMeter(log_path=log_p, max_gap_s=60.0)
+    meter2.record([_tel("spark", 150.0)], run_name="r1a", now_ts=t0 + 572.0)  # +36s at 150W -> +1.5 Wh
+    summary = meter2.summarize([_tel("spark", 150.0)], kwh_rate=160.0, currency="KRW")
+    assert summary.by_node_wh["spark"] == pytest.approx(3.0, abs=1e-3)
+    assert summary.by_node_wh["rtx5090"] == pytest.approx(3.0, abs=1e-3)
+    assert summary.total_wh == pytest.approx(6.0, abs=1e-3)
+    assert summary.total_kwh == pytest.approx(0.006, abs=1e-4)
+    assert summary.by_run_wh["r1a"] == pytest.approx(6.0, abs=1e-3)
+    # Duplicate samples inside the same 5s bucket must never double-count peak cluster watts
+    meter2.record([_tel("spark", 150.0)], run_name="r1a", now_ts=t0 + 572.5)
+    summary_dup = meter2.summarize([_tel("spark", 150.0)])
+    assert summary_dup.peak_power_w == pytest.approx(600.0, abs=1e-2)
+
+
+def test_parse_train_log_line_and_render_all_tui_views() -> None:
+    parsed = parse_train_log_line(
+        "r1a",
+        '{"step": 100, "of": 627, "loss": 0.421, "kl": 0.018, "tok_per_s": 135, "min": 60.0}',
+    )
+    assert parsed["active_train_run"] == "r1a"
+    assert parsed["active_train_step"] == 100
+    assert parsed["active_train_total"] == 627
+    assert parsed["active_train_eta_min"] == pytest.approx(316.2, abs=0.2)
+
+    cfg = load_multi_topology(TOPO_DUAL)
+    slots, ms = compute_schedule(cfg, optimize=True)
+    snap = {
+        "at_utc": "2026-12-14T00:00:00Z",
+        "local_time": "2026-12-14 09:00:00",
+        "topology": cfg.topology.model_dump(),
+        "nodes_cfg": [cfg.nodes[0].model_dump()],  # simulate egpu-5090 detached while historical slot remains
+        "telemetries": [
+            NodeTelemetry(
+                at_utc="2026-12-14T00:00:00Z",
+                node_id="spark",
+                label="DGX Spark GB10",
+                online=True,
+                gpu_name="NVIDIA GB10",
+                gpu_util_pct=98.0,
+                mem_used_mib=82000.0,
+                mem_total_mib=124600.0,
+                power_w=145.0,
+                power_limit_w=170.0,
+                temp_c=68.0,
+                **parsed,
+            ).model_dump()
+        ],
+        "energy": {
+            "total_wh": 420.5,
+            "total_kwh": 0.4205,
+            "today_wh": 420.5,
+            "session_wh": 12.3,
+            "live_cluster_w": 145.0,
+            "avg_power_w": 140.0,
+            "peak_power_w": 165.0,
+            "sample_count": 20,
+            "metered_hours": 3.0,
+            "by_node_wh": {"spark": 420.5},
+            "by_node_live_w": {"spark": 145.0},
+            "by_run_wh": {"r1a": 420.5},
+            "inferred_active_wh": 0.0,
+            "kwh_rate": 160.0,
+            "currency": "KRW",
+            "meter_pid": 12345,
+            "meter_active": True,
+        },
+        "power_series": [{"at_utc": "2026-12-14T00:00:00Z", "total_w": 145.0, "nodes": {"spark": 145.0}}],
+        "schedule": {
+            "saved": True,
+            "run_name": "r1a",
+            "status": "running",
+            "makespan_min": ms,
+            "node_speed_scale": {"spark": 1.0},
+            "slots": [s.model_dump() for s in slots],
+            "rebalance_events": [],
+        },
+        "audit": {
+            "current_makespan_min": ms,
+            "optimal_makespan_min": ms,
+            "saved_min": 0.0,
+            "current_skew_min": 10.0,
+            "optimal_skew_min": 10.0,
+            "findings": [],
+        },
+        "history": [],
+    }
+    for view in ("overview", "audit", "energy", "history"):
+        txt = render_tui_snapshot(snap, view=view)
+        assert "0.4205 kWh" in txt
+        if view == "overview":
+            assert "rtx5090*" in txt  # detached node rendered safely without crashing
+            assert "100/627" in txt
+    # Verify responsive width scaling on terminal resize (wide 130 cols vs narrow 80 cols)
+    narrow = render_tui_snapshot(snap, view="overview", term_cols=80)
+    wide = render_tui_snapshot(snap, view="overview", term_cols=130)
+    assert len(wide.splitlines()[0]) > len(narrow.splitlines()[0])
+
+
+def test_plan_vs_live_progress_overlap_overrun_and_early() -> None:
+    cfg = load_multi_topology(TOPO_DUAL)
+    base_slots, base_ms = compute_schedule(cfg, optimize=True)
+    plan_train = next(s for s in base_slots if s.task_id == "train-s1")
+    plan_dur = plan_train.est_min
+
+    # Case 1: Live training running SLOWER than plan (+90m overrun!)
+    tel_over = [
+        NodeTelemetry(
+            at_utc="2026-12-14T00:00:00Z",
+            node_id="spark",
+            label="DGX Spark GB10",
+            online=True,
+            active_train_run="r1a",
+            active_train_state="running",
+            active_train_pid=4242,
+            active_train_step=251,
+            active_train_total=627,
+            active_train_elapsed_min=round((plan_dur + 90.0) * 0.4, 1),
+            active_train_eta_min=round((plan_dur + 90.0) * 0.6, 1),
+        )
+    ]
+    over_slots, plan_ms_o, live_ms_o, now_min, status = overlay_live_telemetry_on_schedule(
+        cfg, base_slots, base_ms, tel_over
+    )
+    assert status == "running"
+    assert live_ms_o > plan_ms_o + 80.0
+    assert now_min is not None and now_min > plan_train.start_min
+    o_slot = next(s for s in over_slots if s["task_id"] == "train-s1")
+    assert o_slot["status"] == "running"
+    assert o_slot["progress_pct"] == pytest.approx(40.0, abs=0.2)
+    assert o_slot["planned_end_min"] == pytest.approx(plan_train.end_min, abs=0.2)
+    assert o_slot["live_delta_min"] == pytest.approx(90.0, abs=1.0)
+
+    # Case 2: Live training running FASTER than plan (-80m saved!)
+    tel_fast = [
+        NodeTelemetry(
+            at_utc="2026-12-14T00:00:00Z",
+            node_id="spark",
+            label="DGX Spark GB10",
+            online=True,
+            active_train_run="r1a",
+            active_train_state="running",
+            active_train_pid=4242,
+            active_train_step=314,
+            active_train_total=627,
+            active_train_elapsed_min=round((plan_dur - 80.0) * 0.5, 1),
+            active_train_eta_min=round((plan_dur - 80.0) * 0.5, 1),
+        )
+    ]
+    fast_slots, plan_ms2, live_ms2, _, _ = overlay_live_telemetry_on_schedule(cfg, base_slots, base_ms, tel_fast)
+    assert live_ms2 < plan_ms2 - 70.0
+    f_slot = next(s for s in fast_slots if s["task_id"] == "train-s1")
+    assert f_slot["live_delta_min"] == pytest.approx(-80.0, abs=1.0)
+
+    # Case 3: Paused/stopped training run (no active PID) clearly transitions schedule & slot to `paused`
+    tel_paused = [
+        NodeTelemetry(
+            at_utc="2026-12-14T00:00:00Z",
+            node_id="spark",
+            label="DGX Spark GB10",
+            online=True,
+            active_train_run="r1a",
+            active_train_state="paused",
+            active_train_age_min=12.0,
+            active_train_step=60,
+            active_train_total=627,
+            active_train_elapsed_min=31.0,
+            active_train_eta_min=375.0,
+        )
+    ]
+    p_slots, _, _, _, p_status = overlay_live_telemetry_on_schedule(cfg, base_slots, base_ms, tel_paused)
+    assert p_status == "paused"
+    p_slot = next(s for s in p_slots if s["task_id"] == "train-s1")
+    assert p_slot["status"] == "paused"
+
+
+def test_cli_plan_audit_rebalance_smoke() -> None:
+    runner = CliRunner()
+    res_plan = runner.invoke(app, ["plan", "--topology", str(TOPO_DUAL), "--no-history"])
+    assert res_plan.exit_code == 0, res_plan.output
+    assert "Progress Overlap Gantt" in res_plan.output
+
+    res_audit = runner.invoke(app, ["audit", "--topology", str(TOPO_DUAL), "--no-history"])
+    assert res_audit.exit_code == 0, res_audit.output
+    assert "Placement Optimization Audit" in res_audit.output
+
+    res_drop = runner.invoke(
+        app, ["rebalance", "--topology", str(TOPO_DUAL), "--run-name", "cli-test-drop", "--drop-node", "rtx5090"]
+    )
+    assert res_drop.exit_code == 0, res_drop.output
+    assert "MOVED:" in res_drop.output
+
+    res_nodes = runner.invoke(app, ["nodes", "--topology", str(TOPO_DUAL), "--no-probe"])
+    assert res_nodes.exit_code == 0, res_nodes.output
+    assert "spark" in res_nodes.output and "rtx5090" in res_nodes.output
+
+
+def test_viewport_frame_prevents_scroll_overflow_and_wraps() -> None:
+    tall_frame = "\n".join(f"line-{i:02d} " + ("x" * 120) for i in range(40))
+    rendered, sc = _format_viewport_frame(tall_frame, cols=80, rows=20, scroll=4)
+    assert rendered.startswith("\x1b[H")
+    assert rendered.endswith("\x1b[K\x1b[J")
+    # Strip ANSI sequences and verify exact line count <= rows and line length <= cols - 1
+    body = rendered[len("\x1b[H") : -len("\x1b[K\x1b[J")].split("\x1b[K\n")
+    assert len(body) == 20
+    assert all(len(ln) <= 79 for ln in body)
+    assert sc == 4
+    assert "scroll 5-" in body[-1]
+
+
+def test_node_profile_model_validation() -> None:
+    n = NodeProfile(id="gpu-x", label="Test GPU", mem_gib=24.0, bw_gbs=500.0, transport="auto")
+    assert n.enabled is True
+    assert n.tdp_w == 300.0
+
+
+def test_parse_train_series_and_eval_diag_and_tui_train_view() -> None:
+    sft_lines = [
+        '{"step": 5, "of": 627, "loss": 0.912, "ban": 0.41, "words": 0.19, "kl": 0.08, "tok_per_s": 285.0, "lr": 1.2e-5, "peak_gib": 74.2, "min": 2.1, "oom": [0, 0, 0]}',
+        '{"step": 10, "of": 627, "loss": 0.512, "ban": 0.22, "words": 0.13, "kl": 0.31, "tok_per_s": 307.0, "lr": 2.0e-5, "peak_gib": 78.9, "min": 4.0, "oom": [0, 0, 0]}',
+        "not json",
+    ]
+    pts = parse_train_series_lines(sft_lines)
+    assert len(pts) == 2
+    assert pts[0]["step"] == 5 and pts[1]["loss"] == pytest.approx(0.512)
+    assert pts[1]["ban"] == pytest.approx(0.22) and pts[1]["kl"] == pytest.approx(0.31)
+    assert pts[1]["tok_per_s"] == pytest.approx(307.0) and pts[1]["oom"] == 0
+
+    diag_txt = "\n".join(
+        [
+            "=== val ko_val.jsonl ===",
+            "  val loss 0.3412",
+            "=== val en_val.jsonl ===",
+            "  val loss 0.2891",
+            "diag T=0.7  own_oth 0.0124  own_en 0.0041  CE 0.3910  H 0.5120",
+        ]
+    )
+    ev = _parse_eval_diag_text(diag_txt)
+    assert ev["vals"] == {"ko_val": 0.3412, "en_val": 0.2891}
+    assert ev["diag"] == {"own_oth": 0.0124, "own_en": 0.0041, "ce": 0.391, "h": 0.512}
+    ev_real = _parse_eval_diag_text(
+        "\n".join(
+            [
+                "=== val val.jsonl ===",
+                "val loss 0.5855 on 48",
+                "  answer    other n   4643 in  16 lines | slips a line 0.3653 (at 0.7: 0.1317) | CE 0.8716 H 0.560",
+                "  answer    other   English words: a line 0.4716 (at 0.7: 0.1293), mean 1.6e-03",
+            ]
+        )
+    )
+    assert ev_real["vals"] == {"val": 0.5855}
+    assert ev_real["diag"] == {"own_oth": 0.1317, "own_en": 0.1293, "ce": 0.8716, "h": 0.56}
+
+    cfg = load_multi_topology(TOPO_DUAL)
+    slots, ms = compute_schedule(cfg, optimize=True)
+    base_snap = {
+        "at_utc": "2026-12-14T00:00:00Z",
+        "local_time": "2026-12-14 09:05:00",
+        "topology": cfg.topology.model_dump(),
+        "nodes_cfg": [n.model_dump() for n in cfg.nodes],
+        "telemetries": [],
+        "energy": {
+            "live_cluster_w": 46.0,
+            "avg_power_w": 45.0,
+            "peak_power_w": 55.0,
+            "total_wh": 200.0,
+            "total_kwh": 0.2,
+            "today_wh": 200.0,
+            "session_wh": 20.0,
+            "sample_count": 10,
+            "metered_hours": 1.5,
+            "by_node_wh": {"spark": 200.0},
+            "by_node_live_w": {"spark": 46.0},
+            "by_run_wh": {"r1a": 200.0},
+            "inferred_active_wh": 0.0,
+            "kwh_rate": 160.0,
+            "currency": "KRW",
+            "meter_pid": 123,
+            "meter_active": True,
+        },
+        "power_series": [],
+        "train_metrics": {"run_name": "r1a", "node_id": "spark", "state": "running", "points": pts, "eval": ev},
+        "schedule": {
+            "saved": False,
+            "run_name": "r1a",
+            "status": "running",
+            "makespan_min": ms,
+            "node_speed_scale": {"spark": 1.0},
+            "slots": [s.model_dump() for s in slots],
+            "rebalance_events": [],
+        },
+        "audit": {"saved_min": 0.0, "findings": []},
+        "history": [],
+    }
+    txt_sft = render_tui_snapshot(base_snap, view="train", term_cols=110)
+    assert "TRAINING METRICS TREND: r1a" in txt_sft
+    assert "SFT loss" in txt_sft and "Scr ban" in txt_sft and "Fwd KL" in txt_sft
+    assert "val" in txt_sft.lower() and "ko_val=0.3412" in txt_sft
+    assert "own_oth=0.0124" in txt_sft
+
+    # Verify DPO metrics rendering as well
+    dpo_pts = parse_train_series_lines(
+        [
+            '{"step": 1, "of": 25, "loss": 0.72, "dpo": 0.65, "nll": 0.45, "margin": 0.12, "acc": 0.625, "lr": 5e-6, "peak_gib": 66.0, "min": 1.0}',
+            '{"step": 2, "of": 25, "loss": 0.54, "dpo": 0.48, "nll": 0.40, "margin": 0.58, "acc": 0.875, "lr": 4.8e-6, "peak_gib": 66.2, "min": 2.0}',
+        ]
+    )
+    base_snap["train_metrics"] = {
+        "run_name": "r1b",
+        "node_id": "spark",
+        "state": "running",
+        "points": dpo_pts,
+        "eval": {"vals": {}, "diag": {}},
+    }
+    txt_dpo = render_tui_snapshot(base_snap, view="train", term_cols=110)
+    assert "DPO loss" in txt_dpo and "Margin" in txt_dpo and "Pref acc" in txt_dpo
+
+
+def test_eval_progress_overlay_advances_slots_and_now() -> None:
+    cfg = load_multi_topology(TOPO_DUAL)
+    base_slots, base_ms = compute_schedule(cfg, optimize=True)
+    tel_done = [
+        NodeTelemetry(
+            at_utc="2026-12-14T02:00:00Z",
+            node_id="spark",
+            label="DGX Spark",
+            online=True,
+            active_train_run="r1a",
+            active_train_state="completed",
+            active_train_step=627,
+            active_train_total=627,
+            active_train_elapsed_min=235.5,
+            active_train_eta_min=0.0,
+            active_service="strata (strata-r1a0-q4)",
+        )
+    ]
+    base_by_id = {s.task_id: s for s in base_slots}
+    pf_plan = base_by_id["eval-pfgen-b"].est_min
+    core_plan = base_by_id["eval-core-s0"].est_min
+    ev_prog = {
+        "merge-q4": {
+            "status": "done",
+            "progress_pct": 100.0,
+            "done": 1,
+            "total": 1,
+            "detail": "r1a0 merged",
+            "elapsed_min": 1.0,
+        },
+        "gate-agentic": {
+            "status": "done",
+            "progress_pct": 100.0,
+            "done": 24,
+            "total": 24,
+            "detail": "24/24",
+            "elapsed_min": 1.5,
+        },
+        "eval-core-s0": {
+            "status": "done",
+            "progress_pct": 100.0,
+            "done": 1106,
+            "total": 1106,
+            "detail": "1106/1106",
+            "elapsed_min": round(core_plan * 0.5, 1),
+        },
+        "eval-pfgen-b": {
+            "status": "running",
+            "progress_pct": 40.0,
+            "done": 6,
+            "total": 15,
+            "detail": "pfgen 16..30:6/15",
+            "elapsed_min": 17.0,
+            "projected_min": round(pf_plan + 75.0, 1),
+        },
+    }
+    slots, _, _, now_min, status = overlay_live_telemetry_on_schedule(
+        cfg, base_slots, base_ms, tel_done, eval_progress=ev_prog
+    )
+    assert status == "running"
+    by_id = {s["task_id"]: s for s in slots}
+    assert by_id["train-s1"]["status"] == "done" and by_id["train-s1"]["live_delta_min"] < 0
+    assert by_id["gate-agentic"]["status"] == "done" and by_id["gate-agentic"]["progress_pct"] == 100.0
+    assert by_id["eval-core-s0"]["status"] == "done" and by_id["eval-core-s0"]["live_delta_min"] < -10.0
+    # Even though upstream train-s1 finished early, slow eval-pfgen-b (+75m over plan) MUST report positive overrun!
+    assert by_id["eval-pfgen-b"]["status"] == "running"
+    assert by_id["eval-pfgen-b"]["live_delta_min"] == pytest.approx(75.0, abs=0.5)
+    # Pending downstream task has not run yet -> own step pace delta is 0.0 (not falsely negative!)
+    assert by_id["score-summary"]["live_delta_min"] == pytest.approx(0.0, abs=0.2)
+    # Critical path must be recomputed cleanly: slow rtx5090 branch (`eval-pfgen-b`) is critical,
+    # while the shorter spark branch (`eval-extra-stress`) is NOT critical!
+    assert by_id["eval-pfgen-b"]["on_critical_path"] is True
+    assert by_id["eval-extra-stress"]["on_critical_path"] is False
+    assert now_min is not None and now_min > by_id["eval-core-s0"]["start_min"]
+
+
+def test_mid_task_node_migration_splits_timeline_segments() -> None:
+    """Mid-step migration (spark -> rtx5090) preserves historical spark segment + resumed rtx5090 segment."""
+    cfg = load_multi_topology(TOPO_DUAL)
+    base_slots, base_ms = compute_schedule(cfg, optimize=True)
+    tel_done = [
+        NodeTelemetry(
+            at_utc="2026-12-14T03:30:00Z",
+            node_id="spark",
+            label="DGX Spark",
+            online=True,
+            active_train_run="r1a",
+            active_train_state="completed",
+            active_train_step=627,
+            active_train_total=627,
+            active_train_elapsed_min=235.5,
+            active_train_eta_min=0.0,
+        )
+    ]
+    t0 = 1_700_000_000.0
+    ev_prog = {
+        "merge-q4": {"status": "done", "progress_pct": 100.0, "elapsed_min": 1.0},
+        "gate-agentic": {"status": "done", "progress_pct": 100.0, "elapsed_min": 1.2},
+        "eval-core-s0": {"status": "done", "progress_pct": 100.0, "elapsed_min": 21.0},
+        "eval-extra-stress": {"status": "done", "progress_pct": 100.0, "elapsed_min": 12.0},
+        "eval-code-mmlu": {"status": "done", "progress_pct": 100.0, "elapsed_min": 6.0},
+        "eval-jaclean-pp15": {"status": "done", "progress_pct": 100.0, "elapsed_min": 5.0},
+        "eval-jaclean-pp0": {"status": "done", "progress_pct": 100.0, "elapsed_min": 5.0},
+        "teacher-judge-eye": {"status": "done", "progress_pct": 100.0, "elapsed_min": 7.3},
+        "eval-pfgen-a": {"status": "done", "progress_pct": 100.0, "elapsed_min": 28.0},
+        "eval-pfgen-b": {
+            "status": "running",
+            "progress_pct": 65.0,
+            "elapsed_min": 38.0,
+            "projected_min": 52.0,
+            "t0_ts": t0,
+            "trial_mtimes": [t0 + i * 100.0 for i in range(1, 19)] + [t0 + 1900.0 + j * 65.0 for j in range(1, 5)],
+        },
+    }
+    slots, _, _, _, status = overlay_live_telemetry_on_schedule(
+        cfg,
+        base_slots,
+        base_ms,
+        tel_done,
+        eval_progress=ev_prog,
+        live_eval_nodes={"eval-pfgen-b": ("rtx5090", t0 + 1850.0)},
+    )
+    assert status == "running"
+    by_id = {s["task_id"]: s for s in slots}
+    migrated = by_id["eval-pfgen-b"]
+    assert migrated["planned_node_id"] == "spark"
+    assert migrated["node_id"] == "rtx5090"
+    assert len(migrated["segments"]) == 2
+    s1, s2 = migrated["segments"]
+    assert s1["node_id"] == "spark" and s1["status"] == "done"
+    assert s1["end_min"] - s1["start_min"] == pytest.approx(30.0, abs=0.2)
+    assert s2["node_id"] == "rtx5090" and s2["status"] == "running"
+    assert s2["start_min"] >= s1["end_min"]
+    # Segment 2 must NOT overlap earlier completed rtx5090 tasks!
+    assert s2["start_min"] >= by_id["teacher-judge-eye"]["end_min"]
+    # Segment 1 on spark must start after its upstream gate-agentic finishes!
+    assert s1["start_min"] >= by_id["gate-agentic"]["end_min"]

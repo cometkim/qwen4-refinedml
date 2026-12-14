@@ -1,0 +1,312 @@
+# Qwen4-35B-A3B-RefinedML
+
+Training, evaluation, dataset, scheduling, and release repository for **Qwen4-35B-A3B-RefinedML** — improving multilingual translation, localization, and conversation quality on unmodified `Qwen/Qwen4-35B-A3B` across **22 languages** via **2-Stage Teacher-Guided On-Policy Refinement** (`google/gemma-4-31b-it` + Stock `Qwen4` reference anchoring).
+
+## Methodology Overview
+
+`Qwen/Qwen4-35B-A3B` has strong coding, math, and multi-tool agentic planning, but degrades in multilingual and translation contexts (cross-script leakage, untranslated English pass-through, loanword mistransliteration, and repetition loops).
+
+Instead of engine-level token blocking, aggressive sampling penalties, or modifying `lm_head` / recurrent `linear_attn` state dynamics, **RefinedML** uses a two-stage architecture:
+
+1. **Stage 1 — Clean-Start KL-Anchored rsLoRA SFT (`train_lora.py`, `configs/train-r1-kl-sft.toml`)**:
+   - Starts fresh from unmodified `stock` `Qwen/Qwen4-35B-A3B` with **`lm_head` and Gated DeltaNet `linear_attn` 100% frozen** (`r=16, alpha=16` rsLoRA targeting only `self_attn.o_proj` + `shared_expert.{gate,up,down}_proj` → `5.9M` trainable params / `0.21%` / ~11.8 MB bf16).
+   - **Selective Forward-KL Anchor** (`--kl-anchor 0.10..0.15 --kl-mode forward --kl-exempt-focus`) via zero-extra-VRAM `disable_adapter()` anchors non-edit/CoT/agentic tokens to `stock` while letting Gemma-4 `focus`-edited spans drive multilingual fluency.
+   - **Tool-Call & Code-Fence Script-Hinge Exemption** (`--exempt-tool-calls`, default `True`): prose-only answer script-ban hinge (`0.50 / 0.50`) with **100% exemption** inside `<tool_call>...</tool_call>` and fenced ```` ```...``` ```` blocks so non-ASCII paths and code literals are never penalized.
+2. **Stage 2 — Multi-Teacher Dual-Judge On-Policy Preference Refinement (`build_r1_dpo.py` + `train_dpo.py`)**:
+   - Collects on-policy boundary rollouts from Stage 1 on strictly disjoint clean-room prompts.
+   - Scores candidates with a **3-signal committee**: deterministic **Rule Gate** + **Gemma-4-31B-IT** (fluency/transliteration) + **Stock Qwen4 Q8** (coherence/register veto), calibrated on a 30-pair slice before full pool labeling.
+   - Trains 1-epoch length-normalized preference optimization (`--avg-logp --beta 2.0 --sft-weight 0.15`) with **no artificial brevity penalty**.
+3. **Hard-Gate Evaluation (`refinedml-eval` + `agentic` Pre-Deploy Gate)**:
+   - Evaluates 13 held-out suites (`core` 1,106 tasks, `euro6`, `toolbatch`, `translit`, `rpgbatch`, `cotstress`, `pfgen-bench`, `ja-clean 300`, `MetricX-24`, `Gemma-4 Judge`, `Teacher's Eye 300`, `HumanEval`, `MMLU`) plus a clean-room synthetic **`agentic` coding-agent pre-deployment gate** before any production deployment or release.
+
+---
+
+## Repository Structure
+
+```text
+qwen4-refinedml/
+├── pyproject.toml                   # uv project definition, optional extras & CLI entrypoints
+├── .env.example                     # Portable environment configuration template
+├── configs/
+│   ├── train-r1-kl-sft.toml            # Stage 1 clean-start KL-anchored rsLoRA SFT recipe
+│   ├── train-refinedml.toml            # Legacy decoupled CoT/Answer script-hinge recipe
+│   ├── train-int8-lowmem.toml          # Low-memory recipe (~52 GiB peak, int8 experts)
+│   ├── eval-standard.toml              # Engine-neutral evaluation defaults
+│   ├── topology-spark-5090.toml        # Mutable multi-node DAG topology (4-shard eval + auto engine ensure)
+│   ├── topology-single-basalt-24h.toml # Single-node 24h loop using unified Basalt multi-model router
+│   ├── topology-single-spark-24h.toml  # Single-node 24h loop using Strata (student) + Basalt (teacher)
+│   ├── topology-two-node.toml          # Multi-node / external OpenAI-API evaluation topology
+│   └── rclone-filter.txt               # Single-directory rclone sync filter for $REFINEDML_DATA_DIR
+├── refinedml/
+│   ├── config.py                    # Workspace-relative path, .env & TOML loader
+│   ├── models/                      # Pydantic v2 domain models (`RefinedMLSettings`, scheduler & telemetry schemas)
+│   ├── client.py                    # Engine-neutral OpenAI-compatible HTTP client (Student & Teacher)
+│   ├── preflight.py                 # Memory/disk/dataset checks, bandwidth probe & ETA planner
+│   ├── train/                       # Stage 1 KL-SFT (`train_lora.py`), Stage 2 DPO (`train_dpo.py`), CLI & `--history`
+│   ├── eval/                        # Engine-neutral eval runners (`agentic`, 4-shard `pfgen`/`jaclean`, `p4_qe.py`, scorecards)
+│   ├── teacher/                     # OpenAI-API Teacher workflows (draft, review, judge, Teacher's Eye spans)
+│   ├── data/                        # Dataset partitioning, assembly, Stage 2 DPO pair builder & leakage verifier
+│   ├── scheduler.py                 # Controller-agnostic HEFT + 2-opt multi-node DAG scheduler & live rebalancer
+│   ├── dashboard.py                 # Attachable in-place TUI & scrollable 2-row Gantt Web dashboard + energy meter
+│   └── sync.py                      # Dry-run-by-default Hugging Face Hub sync helper
+├── engines/                         # Standalone server setup & zero-config lifecycle managers
+│   ├── strata/                      # GGUF LoRA merger (`merge_lora_gguf.py`), config generator & `serve_strata.py ensure`
+│   ├── basalt/                      # Standalone Basalt Gemma-4 teacher server manager (`serve_basalt.py ensure`)
+│   └── vllm/                        # Reference OpenAI-compatible vLLM launch scripts
+├── model/                           # Hugging Face model sync root (`model/base/`, `model/gguf/`)
+├── data/                            # 5,009 clean-room synthetic train rows in 7 subdirs + 6 val + 7 held-out eval suites
+├── tests/                           # Pytest suite (scheduler, trainer upgrades, DPO, data verification)
+└── space/                           # Hugging Face Space interactive experiment dashboard
+```
+
+---
+
+## Complete Pipeline Usage Guide (`uv`)
+
+### 1. Environment & Dependency Setup
+
+```bash
+# Core CLI (preflight, data verify/assemble, scheduler, dashboards, engine-neutral HTTP eval)
+uv sync
+
+# Add extras based on node role:
+uv sync --extra eval     # MetricX-24 QE, chrF, scoring, ibench dependencies
+uv sync --extra train    # PyTorch + Transformers + PEFT training node
+uv sync --extra merge    # GGUF PEFT LoRA merging (`engines/strata/merge_lora_gguf.py`)
+uv sync --extra sync     # Hugging Face Hub push (`refinedml-sync --push`)
+```
+
+> **GPU Training Acceleration (Blackwell / GB10 / Ampere+):** On Linux CUDA training nodes, installing `flash-linear-attention`, `fla-core`, `einops`, and `triton>=3.9` (with `TRITON_DEFAULT_FP_FUSION=1`) delivers ~2× higher throughput (`~310 tok/s` on GB10 UMA vs ~154 tok/s fallback) at `token_cap=8192, batch=16, checkpoint=true, mem_cap=0.85` with `0` OOMs.
+
+Copy `.env.example` to `.env` (never commit `.env`):
+```bash
+cp .env.example .env
+```
+Key `.env` variables:
+- `REFINEDML_DATA_DIR`: Single host-agnostic root for `runs/`, `model/` staging, and telemetry (defaults to repo root when unset; point to a secondary drive on split-disk hosts).
+- `STRATA_BIN`, `STRATA_BASE_GGUF`, `STRATA_PLE_GGUF`: Enables zero-config `engines/strata/serve_strata.py ensure` auto-start inside scheduled eval tasks.
+- `BASALT_BIN`, `BASALT_DIR`, `BASALT_CONFIG`, `BASALT_JUDGE_CONFIG`: Enables zero-config `engines/basalt/serve_basalt.py ensure` auto-start for Gemma-4 Teacher judging/spans.
+- `SPARK_SSH_HOST`, `RTX5090_SSH_HOST` (or custom `ssh_host_env` keys referenced by your topology TOML): Enables multi-node SSH orchestration & telemetry.
+
+```bash
+# Check unified training history, dataset integrity, tests & lint from any host
+uv run refinedml-train --history
+uv run refinedml-data verify
+uv run pytest -q
+uv run ruff check refinedml engines tests; uv run ty check
+```
+
+---
+
+### 2. Stage 1 — Dataset Verification, Assembly & Clean-Start KL-rsLoRA SFT
+
+Training data lives in 7 structural subdirectories under `data/` using immutable numbered shards (`00_base.jsonl`, `01_p4zh.jsonl`, `02_r1_redesign.jsonl`, ...):
+
+```bash
+# 1) Verify Pydantic schemas, README coverage, and 0/0 leakage against all 7 held-out eval suites
+uv run refinedml-data verify
+
+# 2) Assemble full cumulative training JSONL (writes sidecar .manifest.json with SHA-256 fingerprints)
+uv run refinedml-data assemble --mode full --out runs/sft-r1/train.jsonl
+
+# Clean r2 assembly (drops legacy CoT-truncation rows & caps narrow toolbatch without mutating shards):
+uv run refinedml-data assemble --mode full \
+  --exclude-groups toolexit,fastexit,tooldirect,writexit,listexit,cotexit \
+  --exclude-ids r1-anc-sub-yield- --cap-groups toolbatch=90 \
+  --out runs/assembled/train-r2a.jsonl
+
+# Or incremental replay when continuing from an existing adapter at lower LR:
+uv run refinedml-data assemble --mode replay --since 02_r1_redesign --replay-ratio 0.20 --out runs/sft-replay/train.jsonl
+
+# 3) Run preflight hardware/memory/leakage check & wall-clock ETA plan
+uv run refinedml-train --config configs/train-r2a-kl-sft.toml --train runs/assembled/train-r2a.jsonl --plan-only
+
+# 4) Launch Stage 1 training (CPU dry-run -> 2-step GPU smoke -> full 1-epoch SFT -> 6-val + --diag)
+#    r2a unlocks late `linear_attn.out_proj` + `self_attn.{q,o}_proj` + gentle `mlp.gate` Router LoRA (r=4)
+#    while keeping DeltaNet recurrence (`A_log/dt_bias/in_proj/conv1d`) & 256 routed experts 100% frozen.
+uv run refinedml-train --config configs/train-r2a-kl-sft.toml \
+  --train runs/assembled/train-r2a.jsonl --run-name r2a
+```
+
+`refinedml-preflight` automatically checks `trained_manifest.json` against `--resume` and blocks accidental double-exposure (`>50%` row overlap) unless `--force` is passed.
+
+---
+
+### 3. Stage 2 — Multi-Teacher Dual-Judge On-Policy Preference Refinement (`DPO`)
+
+Stage 2 collects on-policy failures from Stage 1 on strictly disjoint clean-room prompts, labels pairs via Rule Gate + Gemma-4 + Stock Qwen4 Q8 Dual-Judge, and runs 1-epoch length-normalized DPO:
+
+```bash
+# 1) Build disjoint clean-room prompt pool & sample Stage 1 rollouts via STUDENT_API_BASE
+uv run python -m refinedml.data.build_r1_dpo prompts --out runs/r1_dpo/prompts.jsonl
+uv run python -m refinedml.data.build_r1_dpo rollout --prompts runs/r1_dpo/prompts.jsonl --out runs/r1_dpo/rollouts.jsonl
+
+# 2) Collect Gemma-4 minimal-edit candidates (TEACHER_API_BASE) & run Dual-Judge calibration
+uv run python -m refinedml.data.build_r1_dpo edit --rollouts runs/r1_dpo/rollouts.jsonl --out runs/r1_dpo/gemma_edits.jsonl
+uv run python -m refinedml.data.build_r1_dpo judge --rollouts runs/r1_dpo/rollouts.jsonl --edits runs/r1_dpo/gemma_edits.jsonl --out runs/r1_dpo/dpo_pairs.jsonl
+
+# 3) Train 1-epoch length-normalized DPO + chosen-NLL anchor on training node
+uv run --extra train python -m refinedml.train.train_dpo \
+  --weights "$BASE_MODEL_DIR" \
+  --resume runs/train/r1a/final \
+  --pairs runs/r1_dpo/dpo_pairs.jsonl \
+  --out runs/train/r1b \
+  --beta 2.0 --lr 2.5e-5 --sft-weight 0.15 --avg-logp --epochs 1
+```
+
+---
+
+### 4. GGUF Merging & Zero-Config Engine Lifecycle (`Strata` / `Basalt`)
+
+`refinedml-eval` and `refinedml-teacher` are strictly engine-neutral OpenAI HTTP clients (`STUDENT_API_BASE`, `TEACHER_API_BASE`). Standalone engine helpers live in `engines/` (full details in [`engines/README.md`](engines/README.md)):
+
+```bash
+# Merge PEFT rsLoRA + optional Router LoRA adapter into stock GGUF trunk
+# (`merge_peft_gguf.py` handles 16x2 ssm_out head permutation, lossless F32 ffn_gate_inp, & exact mapping proof)
+uv run --extra merge python engines/strata/merge_peft_gguf.py \
+  --lora runs/train/r2a/final \
+  --weights "$BASE_MODEL_DIR" \
+  --src-trunk "$STRATA_BASE_GGUF" \
+  --out-trunk runs/engines/trunk40-UD-Q4_K_XL.r2a0.gguf \
+  --records runs/train/r2a/merge-q4-r2a0.json
+
+# Idempotent engine startup (`ensure` starts if offline, waits past `starting`, or reuses healthy server)
+uv run python engines/strata/serve_strata.py ensure --config "$STRATA_CONFIG" --port 8095 --parallel 6
+uv run python engines/basalt/serve_basalt.py ensure --config "$BASALT_JUDGE_CONFIG" --port 8085
+
+# Health check & clean stop
+uv run refinedml-eval --health
+uv run python engines/strata/serve_strata.py stop
+uv run python engines/basalt/serve_basalt.py stop
+```
+
+---
+
+### 5. Evaluation Suites, 4-Shard Parallel Eval & Scoring
+
+```bash
+# 1) Mandatory pre-deploy multilingual coding-agent gates
+#    Tier 1 (32K fast gate, 33 multilingual tasks: EN/KO/JA/DE·Cyrillic, RTX 5090 ~2.5m)
+uv run --extra eval refinedml-eval --suites agentic --tag r2a0 --workers 4
+#    Tier 2 (68K-70K true long-horizon gate, 6 multilingual tasks, Spark >=96K ctx ~6m)
+uv run --extra eval refinedml-eval --suites agentic-70k --tag r2a0 --workers 2
+
+# 2) Core (1,106 tasks) + Extra 5 stress suites
+uv run --extra eval refinedml-eval --suites core,euro6,toolbatch,translit,rpgbatch,cotstress --tag r1b0 --workers 6
+
+# 3) Sharded Japanese benchmarks (run across 2 nodes in parallel or single node)
+uv run --extra eval refinedml-eval --suites pfgen-a --tag r1b0 --workers 4       # trials 1..15
+uv run --extra eval refinedml-eval --suites pfgen-b --tag r1b0 --workers 4       # trials 16..30
+uv run --extra eval refinedml-eval --suites jaclean-pp15 --tag r1b0 --workers 4  # presence_penalty=1.5
+uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag r1b0 --workers 4   # presence_penalty=0.0
+
+# Or multi-endpoint work-stealing on pfgen/jaclean directly:
+uv run --extra eval refinedml-eval --suites pfgen,jaclean --tag r1b0 --workers 6 \
+  --student-api http://127.0.0.1:8095/v1,http://<secondary-node>:8095/v1
+
+# 4) Index-Translate-bench (non-thinking default recipe -nd: InstTrans 600 + MEME 1,200 + Sandglass 3,600)
+uv run --extra eval refinedml-eval --suites ibench --tag r1b0 --workers 6
+
+# 5) MetricX-24 QE (CPU), Gemma-4 Judge (146), Teacher's Eye (300) & MEME-1200 Judge
+uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate \
+  refinedml-eval --score metricx --tags r1b0
+uv run --extra eval refinedml-teacher judge --tags r1b0 --workers 4
+uv run --extra eval refinedml-teacher spans --tags r1b0 --limit 300 --workers 4
+uv run --extra eval refinedml-eval --score meme-judge --tags r1b0 --workers 4
+
+# 6) Unified v2 scorecard (incl. ibench) + paired McNemar significance test (CPU)
+uv run --extra eval refinedml-eval --score goals,agentic,euro6,toolbatch,translit,rpgbatch,cotstress,pfgen,ibench \
+  --tags stock,v21gl0,p4zeh0,p4zfh0,p4zgh0,r1a0,r1b0
+uv run --extra eval refinedml-eval --score paired --tags r1a0,r1b0
+
+# 7) Multilingual long-context loop, verbatim-path & MoE Router lock-in diagnostic
+#    Supports --ctx 11k (fast ~11K) or --ctx 64k (true ~68K-70K Spark stress) + test-time k=16 Eq. 4 check
+uv run python refinedml/eval/scripts/p4_loop_diag.py --weights "$BASE_MODEL_DIR" --adapter runs/train/r2a/final --ctx 64k --test-k16 --rollout
+```
+
+---
+
+### 6. Automated Multi-Node Scheduler, Live Dashboards (TUI & Web) & Energy Meter
+
+`refinedml-schedule` and `refinedml-dashboard` automate full multi-node train + merge + 4-shard eval + judge + scorecard pipelines across **mutable GPU topologies** (controller-agnostic, hot-reloadable TOML, automatic HEFT + 2-opt optimization, zero-config `ensure` engine lifecycle inside task commands, and primary-host `score-summary` pinning):
+
+#### A. Scheduling, Placement Audit & Unattended Execution
+
+```bash
+# Inspect auto-resolved node transports (local GPU via match_gpu vs SSH vs offline)
+uv run refinedml-schedule nodes --topology configs/topology-spark-5090.toml
+
+# Audit current placement vs HEFT + 2-opt (1-move & 2-swap) optimal schedule & preview ETA
+uv run refinedml-schedule audit --topology configs/topology-spark-5090.toml
+uv run refinedml-schedule plan --topology configs/topology-spark-5090.toml --run-name r2a
+
+# Dynamically rebalance remaining steps if a task finishes early/late or a node drops/joins
+uv run refinedml-schedule rebalance --topology configs/topology-spark-5090.toml --run-name r2a --probe-live
+uv run refinedml-schedule rebalance --topology configs/topology-spark-5090.toml --run-name r2a --drop-node rtx5090
+
+# Execute full DAG unattended (auto-ensures Strata/Basalt engines, tracks segments & energy)
+uv run refinedml-schedule run --topology configs/topology-spark-5090.toml --run-name r2a --tag r2a0
+uv run refinedml-schedule timeline --run-name r2a
+uv run refinedml-schedule history
+```
+
+#### B. Attachable Live Dashboards (Interactive TUI & Scrollable Web UI)
+
+Attach or detach anytime without touching running jobs:
+
+```bash
+# Interactive in-place Terminal TUI (alternate-screen, resize-aware, zero scroll spam)
+# Keys: [1/o]Overview  [2/a]Audit  [3/e]Energy  [4/h]History  [5/t]Train
+#       [r]Refresh  [m]Toggle Meter  [b]Live Rebalance  [p]Pause  [+/-]kWh Rate  [q]Quit
+uv run refinedml-schedule dashboard --topology configs/topology-spark-5090.toml --kwh-rate 160 --currency KRW
+# Standalone alias:
+uv run refinedml-dashboard --topology configs/topology-spark-5090.toml
+
+# Self-contained responsive Web UI (desktop & mobile, LAN-accessible via --host 0.0.0.0)
+uv run refinedml-schedule dashboard --web --host 0.0.0.0 --port 8765 --kwh-rate 160 --currency KRW
+```
+
+**Dashboard Features:**
+- **Spacious 2-Row (`Plan` + `Live`) Horizontally-Scrollable Gantt**:
+  - Dedicated `PLAN` (top ghost baseline) and `LIVE` (bottom progress/elapsed/overrun) tracks per node with sticky opaque node headers, time-axis ruler, segmented **`Zoom: Fit | 1x | 2x`** controls, distinct red **`● Jump to NOW`** button, and automatic initial scroll focus onto `NOW`.
+  - Honest per-step pace (`live_dur - plan_dur`), internal overrun hatch stripes inside `.gantt-slot` (never obscuring adjacent labels, works across migrated nodes), true recomputed `CRIT` badges, and `NOW - elapsed` running-bar alignment.
+  - Persistent ground-truth multi-segment tracking (`ExecutionSegment` in `runs/schedule/migrations.json`) when a resumable step migrates mid-run across nodes (`spark [1..18] -> rtx5090 [19..30]`).
+- **Persistent 4-Panel Training Metrics Trend + `eval-diag` + Calibration Strip**: Auto-detects `SFT` (`CE`, `Script-Ban`, `Selective KL`, `tok/s + LR`) vs `DPO` (`Total Loss`, `DPO/NLL`, `Reward Margin`, `Accuracy + LR`), preserves completed runs & prior rounds, and survives transient SSH timeouts via 30s grace fallback.
+- **Continuous Cumulative Power & Energy Metering**: Gap-capped trapezoidal Wh/kWh integration into `$REFINEDML_DATA_DIR/runs/schedule/energy.jsonl` with per-node, per-run, today, session, and electricity cost breakdown:
+
+```bash
+uv run refinedml-schedule meter start --topology configs/topology-spark-5090.toml --interval 15
+uv run refinedml-schedule meter status
+uv run refinedml-schedule meter report --kwh-rate 160 --currency KRW
+uv run refinedml-schedule meter stop
+```
+
+---
+
+### 7. Cross-Host Synchronization & Hugging Face Hub (`refinedml-sync`)
+
+Mirror all host-agnostic runtime data (`runs/`, `model/` staging) between machines in one command:
+```bash
+rclone sync --filter-from configs/rclone-filter.txt <src>:$REFINEDML_DATA_DIR <dst>:$REFINEDML_DATA_DIR
+```
+
+Hugging Face Hub sync targets (strictly dry-run unless `--push` is passed):
+- **`model/base/`** (`cometkim/Qwen4-35B-A3B-RefinedML`): canonical merged BF16 root + `lora/` + immutable `checkpoints/<name>/` archive + SHA-256 manifest.
+- **`model/gguf/`** (`cometkim/Qwen4-35B-A3B-RefinedML-GGUF`): curated 7-tier `IQ2_XS..BF16` set (PLE kept at `Q8_0`/`BF16`).
+- **`space/`** (`cometkim/qwen4-multilingual-report`): interactive experiment report (`space/index.html`).
+
+```bash
+uv run refinedml-sync verify
+uv run refinedml-sync all                                              # dry-run preview
+uv run --extra sync refinedml-sync space --push --message "Update report"
+# Model repo pushes require explicit release approval:
+# uv run --extra sync refinedml-sync base --include-weights --push --message "Promote <ckpt>"
+# uv run --extra sync refinedml-sync gguf --include-weights --prune-old-gguf --push --message "Update GGUF"
+```
+
+---
+
+## License
+
+- Recipe code & clean-room synthetic datasets: **Apache-2.0**
+- Base model weights (`Qwen/Qwen4-35B-A3B`) and Teacher model (`google/gemma-4-31b-it`): subject to their respective upstream licenses.

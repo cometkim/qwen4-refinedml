@@ -1,0 +1,43 @@
+# Two-node / External-API topology.
+# Assumes Student (STUDENT_API_BASE) and Teacher (TEACHER_API_BASE) endpoints
+# are already running independently (e.g., Strata/Basalt/vLLM on local or LAN hosts).
+
+[topology]
+name = "two-node-api"
+mode = "external-endpoints"
+description = "Engine-neutral evaluation & teacher judging against pre-started OpenAI-compatible LAN or local endpoints"
+max_hours = 8.0
+gpu_index = 0
+gpu_idle_mib = 2000
+
+[vars]
+student_workers = "6"
+teacher_workers = "4"
+
+[[stages]]
+name = "check-endpoints"
+role = "health"
+gpu_exclusive = false
+est_minutes = 1
+cmd = "uv run refinedml-eval --health"
+
+[[stages]]
+name = "eval-student-all"
+role = "eval"
+gpu_exclusive = false
+est_minutes = 120
+cmd = "uv run refinedml-eval --suites core,euro6,toolbatch,translit,rpgbatch,cotstress,mmlu,humaneval --tag {tag} --seed 0 --workers {student_workers}"
+
+[[stages]]
+name = "teacher-judge-and-spans"
+role = "teacher"
+gpu_exclusive = false
+est_minutes = 30
+cmd = "uv run refinedml-teacher judge --tags {tag} --workers {teacher_workers} && uv run refinedml-teacher spans --tags {tag} --limit 300 --workers {teacher_workers}"
+
+[[stages]]
+name = "score-all-cpu"
+role = "score"
+gpu_exclusive = false
+est_minutes = 2
+cmd = "uv run refinedml-eval --score goals,euro6,toolbatch,translit,rpgbatch,cotstress --tags {tag}"

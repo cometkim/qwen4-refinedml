@@ -1,0 +1,21 @@
+# rclone filter for mirroring $REFINEDML_DATA_DIR across training/eval hosts or backups.
+# Example:
+#   rclone sync --filter-from configs/rclone-filter.txt remote-node:/path/to/refinedml /mnt/data/refinedml
+#   rclone sync --filter-from configs/rclone-filter.txt /mnt/data/refinedml backup-remote:qwen4-refinedml
+
+# Exclude ephemeral temp & cache directories
+- **/_smoke_tmp/**
+- **/smoke.jsonl
+- **/__pycache__/**
+- **/.uv-cache/**
+- **/*.tmp
+- **/strata-*.pid
+
+# Include unified host-agnostic run timeline, checkpoints, eval outputs, records & promoted binaries
++ /runs/train/**
++ /runs/eval/**
++ /runs/records/**
++ /runs/ibench/**
++ /runs/ext/**
++ /model/**
+- *

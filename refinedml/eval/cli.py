@@ -1,0 +1,337 @@
+"""`refinedml-eval`: Engine-neutral OpenAI-API evaluation CLI powered by Typer."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from refinedml.client import student_client, teacher_client
+from refinedml.config import REPO_ROOT, RefinedMLSettings, resolve_path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent / "scripts"
+EVAL_DATA_DIR = REPO_ROOT / "data" / "eval_suites"
+
+SUITE_INFO: dict[str, tuple[str, str, str]] = {
+    "core": (
+        "student-api",
+        "1,116 tasks",
+        "Core 16-language held-out suite (trans, instr, ldoc, multi, batch, general, math, code)",
+    ),
+    "euro6": ("student-api", "162 tasks", "6 European languages (nl, pl, cs, sv, el, uk) single-turn & multi-turn"),
+    "toolbatch": ("student-api", "24 tasks", "Large-batch & multi-tool Write/Read/Bash stress suite"),
+    "translit": ("student-api", "48 tasks", "Proper-noun transliteration, trap terms & 20-language SFX/onomatopoeia"),
+    "rpgbatch": ("student-api", "12 tasks", "Synthetic RPG-Maker batch localization & control-code fidelity"),
+    "cotstress": ("student-api", "6 tasks", "Dense katakana / rare-vocab / TSV CoT hesitation stress suite"),
+    "agentic": (
+        "student-api",
+        "33 tasks",
+        "Fast pre-deploy multilingual coding-agent gate (<=32K): non-ASCII paths, Agent batching, dup-Bash escape, medR>=45",
+    ),
+    "agentic-70k": (
+        "student-api",
+        "6 tasks",
+        "True 65K-72K long-horizon multilingual stress gate (Spark 128GB / >=96K ctx): 35-turn dup-Bash, 66K paths, 70K EOS",
+    ),
+    "mmlu": ("student-api", "300 tasks", "MMLU 300 letter-only capability check"),
+    "humaneval": ("student-api", "164 tasks", "HumanEval pass@1 (effort=high) coding regression check"),
+    "pfgen": ("student-api", "50x30", "Japanese pfgen-bench (Preferred Networks official N-gram score)"),
+    "jaclean": ("student-api", "300x2", "qwen4-ja-clean 300 JA dev prompts (pp=1.5 & pp=0.0, charmix.py)"),
+    "insttrans": ("student-api", "600 tasks", "Index-Translate-bench InstTrans IF (600 subset, effort=off default recipe)"),
+    "meme": ("student-api", "1,200 tasks", "Index-Translate-bench MEME translation (1,200 slice, effort=off default recipe)"),
+    "sandglass": ("student-api", "3,600 tasks", "Index-Translate-bench Sandglass syllable reward (effort=off default recipe)"),
+    "ibench": ("student-api", "5,400 tasks", "All 3 Index-Translate-bench suites (insttrans + meme + sandglass)"),
+    "metricx": ("cpu-only", "264 pairs", "MetricX-24 hybrid-large QE on trans/instr/ldoc (CPU by default)"),
+    "meme-judge": ("teacher-api", "1,200 tasks", "Gemma-4 Teacher judge scoring on MEME 1,200 predictions"),
+    "goals": ("cpu-only", "table", "Unified v2 goals scorecard across tags"),
+    "paired": ("cpu-only", "mcnemar", "Exact McNemar paired statistical comparison between two tags"),
+}
+
+app = typer.Typer(add_completion=False, help="Engine-neutral OpenAI-API evaluation runner and CPU scorer.")
+
+
+def _run_script(script_name: str, script_args: list[str], env_extra: dict[str, str] | None = None) -> int:
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    repo_root_str = str(REPO_ROOT)
+    env["PYTHONPATH"] = repo_root_str + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        [sys.executable, "-u", str(SCRIPTS_DIR / script_name), *script_args], cwd=str(REPO_ROOT), env=env
+    ).returncode
+
+
+@app.command()
+def run(
+    list_suites: Annotated[
+        bool, typer.Option("--list-suites", help="List available evaluation suites and exit.")
+    ] = False,
+    health: Annotated[
+        bool, typer.Option("--health", help="Probe STUDENT_API_BASE and TEACHER_API_BASE health.")
+    ] = False,
+    suites: Annotated[
+        str, typer.Option("--suites", help="Comma-separated suites to run against STUDENT_API_BASE.")
+    ] = "",
+    score: Annotated[str, typer.Option("--score", help="Comma-separated suites to score on CPU.")] = "",
+    tag: Annotated[str, typer.Option("--tag", help="Model tag when generating runs.")] = "refinedml",
+    tags: Annotated[str, typer.Option("--tags", help="Comma-separated tags when scoring (e.g. stock,refinedml).")] = "",
+    workers: Annotated[int, typer.Option("--workers", min=1, help="Concurrent HTTP requests.")] = 6,
+    seed: Annotated[int, typer.Option("--seed", help="Base sampling seed.")] = 0,
+    student_api: Annotated[str | None, typer.Option("--student-api", help="Override STUDENT_API_BASE.")] = None,
+    student_model: Annotated[str | None, typer.Option("--student-model", help="Override STUDENT_MODEL.")] = None,
+    out_dir: Annotated[Path | None, typer.Option("--out-dir", help="Override EVAL_OUTPUT_DIR.")] = None,
+) -> None:
+    """Run held-out suites against OpenAI-compatible STUDENT_API_BASE or compute CPU scorecards."""
+    if list_suites:
+        typer.echo(f"{'suite':12s} | {'requires':12s} | {'size':11s} | description")
+        typer.echo("-" * 96)
+        for name, (req, sz, desc) in SUITE_INFO.items():
+            typer.echo(f"{name:12s} | {req:12s} | {sz:11s} | {desc}")
+        return
+
+    settings = RefinedMLSettings()
+    env_extra: dict[str, str] = {}
+    api_list: list[str] = []
+    if student_api:
+        api_list = [u.strip() for u in student_api.split(",") if u.strip()]
+        env_extra["STUDENT_API_BASE"] = api_list[0]
+        if len(api_list) > 1:
+            env_extra["STUDENT_URLS"] = ",".join(api_list)
+    if student_model:
+        env_extra["STUDENT_MODEL"] = student_model
+    resolved_out = resolve_path(out_dir) if out_dir else settings.resolve(settings.eval_output_dir)
+    resolved_out.mkdir(parents=True, exist_ok=True)
+    env_extra["EVAL_OUTPUT_DIR"] = str(resolved_out)
+
+    if health:
+        sc = student_client(api_base=student_api, model=student_model)
+        tc = teacher_client()
+        s_ok, s_info = sc.health()
+        t_ok, t_info = tc.health()
+        typer.echo(
+            f"STUDENT ({sc.endpoint.api_base}, model={sc.endpoint.model}): {'OK' if s_ok else 'DOWN'} | {s_info}"
+        )
+        typer.echo(
+            f"TEACHER ({tc.endpoint.api_base}, model={tc.endpoint.model}): {'OK' if t_ok else 'DOWN'} | {t_info}"
+        )
+        raise typer.Exit(code=0 if s_ok else 1)
+
+    if not suites and not score:
+        typer.echo("Pass --list-suites, --health, --suites ..., or --score .... Use --help for details.")
+        raise typer.Exit(code=0)
+
+    rc = 0
+    if suites:
+        check_apis = api_list or [student_api]
+        sc = student_client(api_base=check_apis[0], model=student_model)
+        for ep_url in check_apis:
+            ep_c = student_client(api_base=ep_url, model=student_model)
+            ok, info = ep_c.health()
+            if not ok:
+                typer.echo(f"[eval] Student API is not reachable at {ep_c.endpoint.api_base}: {info}", err=True)
+                typer.echo(
+                    "[eval] Start an inference server first (see `engines/README.md`) or set STUDENT_API_BASE.", err=True
+                )
+                raise typer.Exit(code=1)
+        for suite in [s.strip() for s in suites.split(",") if s.strip()]:
+            t0 = time.time()
+            typer.echo(f"\n=== [eval] START {suite} (tag={tag}, workers={workers}, api={sc.endpoint.api_base}) ===")
+            if suite == "core":
+                rc |= _run_script(
+                    "p4_draft.py",
+                    [
+                        str(EVAL_DATA_DIR / "tasks_eval.jsonl"),
+                        str(resolved_out / "runs.jsonl"),
+                        "--tag",
+                        tag,
+                        "--split",
+                        "eval",
+                        "--workers",
+                        str(workers),
+                        "--seed-base",
+                        str(seed),
+                    ],
+                    env_extra,
+                )
+            elif suite == "euro6":
+                rc |= _run_script(
+                    "p4_draft.py",
+                    [
+                        str(EVAL_DATA_DIR / "tasks_euro6_eval.jsonl"),
+                        str(resolved_out / "runs_euro6.jsonl"),
+                        "--tag",
+                        tag,
+                        "--split",
+                        "eval",
+                        "--workers",
+                        str(workers),
+                        "--seed-base",
+                        str(seed),
+                    ],
+                    env_extra,
+                )
+            elif suite == "toolbatch":
+                rc |= _run_script("p4_toolbatch_eval.py", ["--run", tag, "--workers", str(workers)], env_extra)
+            elif suite == "translit":
+                rc |= _run_script(
+                    "p4_translit_eval.py",
+                    [
+                        "--run",
+                        tag,
+                        "--workers",
+                        str(workers),
+                        "--tasks",
+                        str(EVAL_DATA_DIR / "tasks_translit_eval.jsonl"),
+                        "--runs",
+                        str(resolved_out / "runs_translit.jsonl"),
+                    ],
+                    env_extra,
+                )
+            elif suite == "rpgbatch":
+                rc |= _run_script("p4_rpgbatch_eval.py", ["--run", tag, "--workers", str(workers)], env_extra)
+            elif suite == "cotstress":
+                rc |= _run_script("p4_cotstress_eval.py", ["--run", tag, "--workers", str(workers)], env_extra)
+            elif suite == "agentic":
+                rc |= _run_script("p4_agentic_eval.py", ["--run", tag, "--workers", str(workers)], env_extra)
+            elif suite == "agentic-70k":
+                rc |= _run_script(
+                    "p4_agentic_eval.py", ["--suite", "70k", "--run", tag, "--workers", str(min(workers, 2))], env_extra
+                )
+            elif suite == "mmlu":
+                rc |= _run_script("mmlu2.py", [tag], env_extra)
+            elif suite == "humaneval":
+                rc |= _run_script("humaneval.py", [tag], env_extra)
+            elif suite == "pfgen":
+                rc |= _run_script("p4_pfgen_eval.py", ["--run", tag, "--pfgen", "--workers", str(workers)], env_extra)
+            elif suite == "pfgen-a":
+                rc |= _run_script(
+                    "p4_pfgen_eval.py",
+                    ["--run", tag, "--pfgen", "--trial-start", "1", "--trial-end", "15", "--workers", str(workers)],
+                    env_extra,
+                )
+            elif suite == "pfgen-b":
+                rc |= _run_script(
+                    "p4_pfgen_eval.py",
+                    ["--run", tag, "--pfgen", "--trial-start", "16", "--trial-end", "30", "--workers", str(workers)],
+                    env_extra,
+                )
+            elif suite == "jaclean":
+                rc |= _run_script(
+                    "p4_pfgen_eval.py", ["--run", tag, "--jaclean-dev", "--workers", str(workers)], env_extra
+                )
+            elif suite == "jaclean-pp15":
+                rc |= _run_script(
+                    "p4_pfgen_eval.py",
+                    ["--run", tag, "--jaclean-dev", "--jaclean-config", "pp15", "--workers", str(workers)],
+                    env_extra,
+                )
+            elif suite == "jaclean-pp0":
+                rc |= _run_script(
+                    "p4_pfgen_eval.py",
+                    ["--run", tag, "--jaclean-dev", "--jaclean-config", "pp0", "--workers", str(workers)],
+                    env_extra,
+                )
+            elif suite in ("insttrans", "meme", "sandglass", "ibench"):
+                ib_root = resolved_out.parent / "ibench"
+                sub_benches = ["insttrans", "meme", "sandglass"] if suite == "ibench" else [suite]
+                for sb in sub_benches:
+                    ib_args = [sb, tag, "--effort", "off", "--recipe", "default", "--workers", str(workers)]
+                    if sb == "insttrans":
+                        sub_in = ib_root / "insttrans" / "inputs.sub.jsonl"
+                        if sub_in.is_file():
+                            ib_args += ["--inputs", str(sub_in)]
+                    elif sb == "meme":
+                        ib_args += ["--limit", "1200"]
+                    rc |= _run_script("ib_predict.py", ib_args, env_extra)
+            else:
+                typer.echo(f"[eval] Unknown suite: {suite}", err=True)
+                rc = 1
+            typer.echo(f"=== [eval] DONE {suite} in {(time.time() - t0) / 60:.1f} min ===")
+
+    if score:
+        tag_list = tags or tag
+        for s in [x.strip() for x in score.split(",") if x.strip()]:
+            if s == "goals":
+                rc |= _run_script("p4_goals_table.py", ["--tags", tag_list], env_extra)
+            elif s == "euro6":
+                rc |= _run_script(
+                    "p4_euro6_eval.py",
+                    [
+                        "--tags",
+                        tag_list,
+                        "--tasks",
+                        str(EVAL_DATA_DIR / "tasks_euro6_eval.jsonl"),
+                        "--runs",
+                        str(resolved_out / "runs_euro6.jsonl"),
+                    ],
+                    env_extra,
+                )
+            elif s == "toolbatch":
+                rc |= _run_script("p4_toolbatch_eval.py", ["--score", tag_list], env_extra)
+            elif s == "translit":
+                rc |= _run_script(
+                    "p4_translit_eval.py",
+                    [
+                        "--score",
+                        tag_list,
+                        "--tasks",
+                        str(EVAL_DATA_DIR / "tasks_translit_eval.jsonl"),
+                        "--runs",
+                        str(resolved_out / "runs_translit.jsonl"),
+                    ],
+                    env_extra,
+                )
+            elif s == "rpgbatch":
+                rc |= _run_script("p4_rpgbatch_eval.py", ["--score", tag_list], env_extra)
+            elif s == "cotstress":
+                rc |= _run_script("p4_cotstress_eval.py", ["--score", tag_list], env_extra)
+            elif s == "agentic":
+                rc |= _run_script("p4_agentic_eval.py", ["--score", tag_list], env_extra)
+            elif s == "agentic-70k":
+                rc |= _run_script("p4_agentic_eval.py", ["--suite", "70k", "--score", tag_list], env_extra)
+            elif s in ("pfgen", "jaclean"):
+                rc |= _run_script("p4_pfgen_eval.py", ["--score", tag_list], env_extra)
+            elif s == "ibench":
+                rc |= _run_script("p4_ibench_score.py", ["--score", tag_list], env_extra)
+            elif s == "meme-judge":
+                rc |= _run_script(
+                    "p4_ibench_score.py",
+                    ["--judge-meme", tag_list, "--workers", str(workers)],
+                    env_extra,
+                )
+            elif s == "metricx":
+                t_args = [t.strip() for t in tag_list.split(",") if t.strip()]
+                rc |= _run_script("p4_qe.py", [*t_args, "--device", "cpu"], env_extra)
+            elif s == "paired":
+                pair = [t.strip() for t in tag_list.split(",") if t.strip()]
+                if len(pair) != 2:
+                    typer.echo("[eval] `paired` requires exactly 2 tags in --tags A,B", err=True)
+                    rc = 1
+                else:
+                    rc |= _run_script("p4_paired.py", pair, env_extra)
+            else:
+                typer.echo(f"[eval] Unknown score suite: {s}", err=True)
+                rc = 1
+        if rc == 0:
+            for tname in [x.strip() for x in tag_list.split(",") if x.strip()]:
+                if tname != "stock":
+                    marker = resolved_out / f"scorecard-{tname}.done"
+                    with contextlib.suppress(OSError):
+                        marker.write_text(f"scored={score}\ntags={tag_list}\n", encoding="utf-8")
+
+    raise typer.Exit(code=rc)
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()

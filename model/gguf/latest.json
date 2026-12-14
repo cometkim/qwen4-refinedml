@@ -1,0 +1,8 @@
+{
+  "policy": "latest-only",
+  "quant_range": "2-bit to BF16",
+  "source_checkpoint": null,
+  "updated_at": null,
+  "notes": "",
+  "files": {}
+}
