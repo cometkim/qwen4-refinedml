@@ -144,6 +144,39 @@ def _utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def apply_skip_tasks(state: ScheduleRunState, skip_tasks: list[str] | set[str] | None) -> set[str]:
+    """Mark requested task ids skipped (treated as satisfied dependencies) without executing them.
+
+    This is used for the r2b evaluation DAG: ``train-s1`` is already satisfied by the Stage-2
+    DPO adapter produced outside the scheduler, so the same evaluation graph can be reused with
+    ``--skip-tasks train-s1``. Unknown ids are rejected so typos cannot silently run unwanted work.
+    """
+    requested = set(skip_tasks or [])
+    if not requested:
+        return set()
+    known = {s.task_id for s in state.slots}
+    unknown = sorted(requested - known)
+    if unknown:
+        raise ValueError(f"unknown task id(s) for --skip-tasks: {', '.join(unknown)}")
+    now = _utc_now()
+    skipped: set[str] = set()
+    for slot in state.slots:
+        if slot.task_id in requested and slot.status in ("pending", "failed"):
+            slot.status = "skipped"
+            slot.exit_code = 0
+            slot.actual_min = 0.0
+            slot.start_min = 0.0
+            slot.end_min = 0.0
+            slot.planned_start_min = 0.0
+            slot.planned_end_min = 0.0
+            slot.planned_node_id = slot.node_id
+            slot.on_critical_path = False
+            slot.started_at = slot.started_at or now
+            slot.finished_at = now
+            skipped.add(slot.task_id)
+    return skipped
+
+
 def _format_cmd(template: str, variables: dict[str, str]) -> str:
     out = template
     for _ in range(3):
@@ -1480,6 +1513,13 @@ def run(
         list[str] | None,
         typer.Option("--node-var", help="Override node var(s), e.g. `rtx5090:vram_reserve_mib=256` (repeatable)."),
     ] = None,
+    skip_tasks: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--skip-tasks",
+            help="Task id(s) to mark as already satisfied without executing (repeatable), e.g. `--skip-tasks train-s1`.",
+        ),
+    ] = None,
     resume: Annotated[bool, typer.Option("--resume", help="Resume from saved state file.")] = False,
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Simulate concurrent multi-node DAG execution without running commands.")
@@ -1502,12 +1542,19 @@ def run(
     variables = {"repo_root": str(REPO_ROOT), "python": sys.executable, "run_name": run_name, "tag": tag, **cfg.vars}
 
     sp = _state_path(run_name)
+    skipped_ids: set[str] = set()
     if resume and sp.is_file():
         state = ScheduleRunState.model_validate_json(sp.read_text(encoding="utf-8"))
+        if skip_tasks:
+            try:
+                skipped_ids = apply_skip_tasks(state, skip_tasks)
+            except ValueError as exc:
+                typer.echo(f"[schedule] {exc}", err=True)
+                raise typer.Exit(code=2) from exc
         combined = {**emp_scales, **state.node_speed_scale, **state.node_workload_scale}
-        # Re-optimize pending tasks on resume
+        # Re-optimize pending tasks on resume; skipped slots are pinned at t=0 and stay fixed.
         if optimize:
-            fixed = {s.task_id: s for s in state.slots if s.status == "done"}
+            fixed = {s.task_id: s for s in state.slots if s.status in ("done", "skipped")}
             slots, ms = compute_schedule(
                 cfg, optimize=True, speed_scale=combined, history_medians=hist, fixed_slots=fixed
             )
@@ -1527,6 +1574,27 @@ def run(
             makespan_min=ms,
             status="running",
         )
+        if skip_tasks:
+            try:
+                skipped_ids = apply_skip_tasks(state, skip_tasks)
+            except ValueError as exc:
+                typer.echo(f"[schedule] {exc}", err=True)
+                raise typer.Exit(code=2) from exc
+            if skipped_ids:
+                # Recompute the HEFT placement with skipped slots pinned at t=0 so downstream tasks start
+                # immediately instead of inheriting the skipped step's 145m window.
+                fixed_skip = {s.task_id: s for s in state.slots if s.task_id in skipped_ids}
+                slots, ms = compute_schedule(
+                    cfg, optimize=optimize, speed_scale=emp_scales, history_medians=hist, fixed_slots=fixed_skip
+                )
+                state.slots = slots
+                state.makespan_min = ms
+
+    if skip_tasks:
+        if skipped_ids:
+            typer.echo(f"[schedule] SKIP (already satisfied, not executed): {', '.join(sorted(skipped_ids))}")
+        else:
+            typer.echo(f"[schedule] --skip-tasks {skip_tasks}: no pending/failed slots matched (already done?)")
 
     _print_schedule_view(
         cfg,
@@ -1604,7 +1672,7 @@ def run(
                                 typer.echo(f"[topology-reload] Ignoring invalid edit: {exc}", err=True)
 
                     slot_map = {s.task_id: s for s in state.slots}
-                    done_ids = {s.task_id for s in state.slots if s.status == "done"}
+                    done_ids = {s.task_id for s in state.slots if s.status in ("done", "skipped")}
                     pending = [
                         s for s in sorted(state.slots, key=lambda x: (x.start_min, x.task_id)) if s.status == "pending"
                     ]

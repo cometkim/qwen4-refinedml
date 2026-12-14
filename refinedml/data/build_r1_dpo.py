@@ -1179,15 +1179,15 @@ def _verbatim_path_preserved(must_path: str, path_blob: str) -> bool:
 
 
 def _same_mode_think_ok(effort: str, chosen_think: str, rejected_think: str, *, min_think_chars: int = 40) -> bool:
-    """Prevent CoT lobotomy in Stage 2 DPO: NEVER pair empty think (chosen) against non-empty think (rejected)."""
+    """Prevent CoT lobotomy in Stage 2 DPO: a reasoning-effort chosen side MUST carry real thinking.
+
+    The r1b0 collapse happened even when the rejected side was also empty/short: ``--avg-logp`` then rewards
+    closing ``</think>`` immediately. Any chosen ``<think>`` below ``min_think_chars`` at medium/high/xhigh
+    effort is therefore rejected regardless of the rejected side's length. (An explicit non-thinking ``off``
+    mode is not constrained here.)
+    """
     c_len = len((chosen_think or "").strip())
-    r_len = len((rejected_think or "").strip())
-    if effort in ("medium", "high", "xhigh"):
-        if c_len == 0 and r_len > 0:
-            return False
-        if r_len >= min_think_chars and c_len < min_think_chars:
-            return False
-    return True
+    return not (effort in ("medium", "high", "xhigh") and c_len < min_think_chars)
 
 
 def rule_gate_check(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> tuple[bool, list[str]]:
@@ -1201,6 +1201,7 @@ def rule_gate_check(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> tupl
     think = rollout.get("think") or ""
     ans = rollout.get("answer") or ""
     tcs = rollout.get("tool_calls") or []
+    names = [c.get("name") for c in tcs]
 
     if detect_cot_loop(think)[0]:
         reasons.append("cot_loop")
@@ -1209,19 +1210,41 @@ def rule_gate_check(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> tupl
 
     # Tool-calling path checks
     if prompt_rec.get("expect_tool"):
-        names = [c.get("name") for c in tcs]
         if prompt_rec["expect_tool"] not in names:
             reasons.append(f"missing_tool:{prompt_rec['expect_tool']}")
         path_blob = "\n".join(
             str((c.get("arguments") or {}).get(k, ""))
             for c in tcs
-            for k in ("path", "command", "pattern", "batch")
+            for k in ("path", "command", "pattern", "batch", "prompt", "description")
             if isinstance(c.get("arguments"), dict) and k in c["arguments"]
         )
         if prompt_rec.get("must_path") and not _verbatim_path_preserved(str(prompt_rec["must_path"]), path_blob):
             reasons.append("missing_verbatim_path")
+        for mp in prompt_rec.get("must_paths") or []:
+            if not _verbatim_path_preserved(str(mp), path_blob):
+                reasons.append(f"missing_verbatim_path:{mp}")
         if prompt_rec.get("bad_path") and prompt_rec["bad_path"] in path_blob:
             reasons.append("translated_path")
+        for bp in prompt_rec.get("bad_paths") or []:
+            if bp and bp in path_blob:
+                reasons.append(f"translated_path:{bp}")
+            elif bp and prompt_rec.get("check_think_paths") and bp in think:
+                reasons.append(f"think_bad_path:{bp}")
+        for ft in prompt_rec.get("forbid_tools") or []:
+            if ft in names:
+                reasons.append(f"forbidden_tool:{ft}")
+        for tname, lim in (prompt_rec.get("max_tool_calls_of") or {}).items():
+            cnt = names.count(tname)
+            if cnt > int(lim):
+                reasons.append(f"micro_dispatch:{tname}={cnt}>{lim}")
+        if prompt_rec.get("max_tool_calls") is not None and len(tcs) > int(prompt_rec["max_tool_calls"]):
+            reasons.append(f"too_many_tool_calls:{len(tcs)}>{prompt_rec['max_tool_calls']}")
+        if prompt_rec.get("forbid_repeat_cmd"):
+            needle_cmd = str(prompt_rec["forbid_repeat_cmd"])
+            for c in tcs:
+                if c.get("name") == "Bash" and needle_cmd in str((c.get("arguments") or {}).get("command", "")):
+                    reasons.append(f"dup_bash:{needle_cmd}")
+                    break
         # Also block transliteration traps inside <think> for Write-translit prompts (prevents r1b dpo-wtrans-01 typo!)
         if prompt_rec.get("expect_tool") == "Write" and prompt_rec.get("must_terms") and think:
             for trap, rx in TRAPS_KO_RX:
@@ -1244,9 +1267,22 @@ def rule_gate_check(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> tupl
                 for term in prompt_rec["must_terms"]:
                     if term not in content_blob:
                         reasons.append(f"write_missing:{term}")
+            if prompt_rec.get("require_valid_python") and content_blob.strip():
+                import ast
+
+                try:
+                    ast.parse(content_blob)
+                except SyntaxError:
+                    reasons.append("invalid_python_write")
     else:
         if not ans.strip():
             reasons.append("empty_answer")
+        if prompt_rec.get("expect_no_tool") and tcs:
+            reasons.append(f"unexpected_tool:{names}")
+        if prompt_rec.get("max_answer_lines") is not None:
+            n_lines = len([ln for ln in ans.splitlines() if ln.strip()])
+            if n_lines > int(prompt_rec["max_answer_lines"]):
+                reasons.append(f"answer_lines:{n_lines}>{prompt_rec['max_answer_lines']}")
         tgt = prompt_rec.get("tgt") or ""
         # Include ALL prior turns (both user and assistant) so multi-turn explanations quoting Turn 1 words don't false-fail!
         ctx_txt = "\n".join(
@@ -1402,9 +1438,25 @@ def main() -> None:
     ap.add_argument("--build-prompts", action="store_true")
     ap.add_argument("--sample-rollouts", action="store_true")
     ap.add_argument(
+        "--prompt-set",
+        choices=("r1", "r2b"),
+        default="r1",
+        help="Strict-disjoint prompt pool: r1 (legacy multilingual/agentic) or r2b (clean-room agentic hard negatives).",
+    )
+    ap.add_argument(
         "--gemma-edits", action="store_true", help="Precompute & cache Judge 2 (Gemma-4) minimal edits in parallel"
     )
     ap.add_argument("--judge", action="store_true")
+    ap.add_argument(
+        "--accept-rule-split",
+        action="store_true",
+        help="r2b: accept every on-policy good/bad rule-gate boundary pair directly (skip Stock Qwen4 veto).",
+    )
+    ap.add_argument(
+        "--skip-teacher-rescue",
+        action="store_true",
+        help="r2b: only emit on-policy boundary pairs; skip Gemma-4 minimal-edit and non-tool teacher-rescue cases.",
+    )
     ap.add_argument("--passk-report", action="store_true", help="Print unbiased pass@k + Bernoulli p(1-p) variance difficulty report over cached rollouts")
     ap.add_argument("--variance-filter", action="store_true", help="Drop zero-gradient all-pass (k/k) & >max_median_tokens straggler prompts before judging; weight frontier pairs by Bernoulli variance")
     ap.add_argument("--max-median-tokens", type=int, default=24000, help="Drop rollout stragglers whose median completion length exceeds this threshold")
@@ -1424,6 +1476,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--out-dir", type=Path, default=DPO_DIR)
     a = ap.parse_args()
+    a.out_dir = resolve_path(a.out_dir)
 
     a.out_dir.mkdir(parents=True, exist_ok=True)
     prompts_path = a.out_dir / "prompts.jsonl"
@@ -1433,7 +1486,12 @@ def main() -> None:
     cal_path = a.out_dir / "dual_judge_calibration.json"
 
     if a.build_prompts or not prompts_path.is_file():
-        ps = build_disjoint_prompts()
+        if a.prompt_set == "r2b":
+            from refinedml.data.build_r2_dpo import build_r2b_prompts
+
+            ps = build_r2b_prompts()
+        else:
+            ps = build_disjoint_prompts()
         prompts_path.write_text(
             "\n".join(json.dumps(x, ensure_ascii=False) for x in ps) + "\n", encoding="utf-8", newline="\n"
         )
@@ -1457,9 +1515,12 @@ def main() -> None:
         write_lock = threading.Lock()
 
         def _sample_one(p: dict[str, Any], api_url: str) -> dict[str, Any]:
-            api_msgs = [
-                {"role": t["role"], "content": t.get("content") or t.get("answer") or ""} for t in p["prompt_turns"]
-            ]
+            # Preserve tool_call/tool_call_id history for multi-turn agentic prompts (r2b hard negatives).
+            from refinedml.eval.scripts.p4_lib import messages_of
+
+            # Keep prior assistant reasoning too: blank past ``<think>`` blocks are imitated by Qwen4 and
+            # would collapse this turn's CoT to empty at sampling time (the r1b0 failure mode).
+            api_msgs = messages_of(p["prompt_turns"], with_reasoning=True)
             rls = []
             for k in range(a.rollouts_k):
                 rep = _http_chat(
@@ -1651,6 +1712,12 @@ def main() -> None:
                     stats["skipped_think_mode_mismatch"] += 1
                     continue
                 ch_r, rj_r = matched
+                split_meta = {
+                    "chosen_finish": ch_r.get("finish"),
+                    "rejected_finish": rj_r.get("finish"),
+                    "rule_reasons_chosen": list(ch_r.get("rule_reasons") or []),
+                    "rule_reasons_rejected": list(rj_r.get("rule_reasons") or []),
+                }
                 if p.get("expect_tool"):
                     pair = {
                         "id": f"{p['id']}-onpolicy",
@@ -1664,8 +1731,11 @@ def main() -> None:
                             "tool_calls": ch_r.get("tool_calls") or [],
                         },
                         "rejected": (
-                            {"raw_gen": ch_r["think"] if not rj_r["think"] else rj_r["think"]}
-                            if rj_r.get("finish") == "length" and not rj_r["answer"] and not rj_r.get("tool_calls")
+                            {"raw_gen": rj_r["think"]}
+                            if rj_r.get("finish") == "length"
+                            and not rj_r["answer"]
+                            and not rj_r.get("tool_calls")
+                            and rj_r["think"]
                             else {
                                 "think": rj_r["think"],
                                 "answer": rj_r["answer"],
@@ -1673,8 +1743,27 @@ def main() -> None:
                             }
                         ),
                     }
+                    pair["meta"] = split_meta
                     accepted.append(pair)
                     stats["onpolicy_tool_pair"] += 1
+                    continue
+                if a.accept_rule_split:
+                    direct_pair = {
+                        "id": f"{p['id']}-rulesplit",
+                        "group": p["group"],
+                        "effort": p["effort"],
+                        "tools": False,
+                        "prompt_turns": p["prompt_turns"],
+                        "chosen": {"think": ch_r["think"], "answer": ch_r["answer"]},
+                        "rejected": (
+                            {"raw_gen": rj_r["think"]}
+                            if rj_r.get("finish") == "length" and not rj_r["answer"] and rj_r["think"]
+                            else {"think": rj_r["think"], "answer": rj_r["answer"]}
+                        ),
+                        "meta": split_meta,
+                    }
+                    accepted.append(direct_pair)
+                    stats["onpolicy_rulesplit_direct"] += 1
                     continue
                 pending_veto.append(
                     {
@@ -1693,13 +1782,16 @@ def main() -> None:
                             "chosen": {"think": ch_r["think"], "answer": ch_r["answer"]},
                             "rejected": (
                                 {"raw_gen": rj_r["think"]}
-                                if rj_r.get("finish") == "length" and not rj_r["answer"]
+                                if rj_r.get("finish") == "length" and not rj_r["answer"] and rj_r["think"]
                                 else {"think": rj_r["think"], "answer": rj_r["answer"]}
                             ),
                         },
                         "stat_key": "accepted_rulesplit",
                     }
                 )
+                continue
+
+            if a.skip_teacher_rescue:
                 continue
 
             # Case 2: 0/4 Write translit -> Gemma-4 minimal-edit + Rule Gate + Stock Qwen4 veto
