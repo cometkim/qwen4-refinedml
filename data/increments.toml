@@ -21,6 +21,6 @@ categories = ["tool_calling_batch", "loop_exit_antidotes", "multiturn_conversati
 
 [shards.03_r2_agentic]
 date = "2026-12-14"
-rows = 54
-description = "r2 clean-room multilingual agentic SFT (drafted from the 70K Q8 field-test audit): 18 consolidated Agent-delegation rows, 16 duplicate-Bash <system-reminder>/No-such-file escape rows (history=drop), 20 long-context (8.8K–11.1K rendered tok) verbatim non-ASCII path Write rows. Language mix KO 19 / EN 16 / JA 11 / DE 3 / FR 2 / ZH 2 / RU 1. Builder: refinedml/data/build_r2_agentic.py."
+rows = 56
+description = "r2 clean-room on-policy stock Qwen4-35B-A3B multilingual agentic SFT (100% disjoint from eval/val paths): 18 consolidated Agent-delegation rows (incl. 5 long-context 6K–9K + Glob/Read chains), 18 duplicate-Bash <system-reminder>/No-such-file escape rows (history=drop, 5–8 prior Bash turns, 6 long-context 6K–9K, clean assistant termination), 20 long-context (8K–11K tok, 4 log styles, 6 Read->Write chains, 4 concise-EOS) verbatim non-ASCII path Write rows. Language mix KO 20 / EN 16 / JA 11 / DE 3 / FR 3 / ZH 2 / RU 1. Builder/auditor: refinedml/data/build_r2_agentic.py."
 categories = ["tool_calling_batch"]

@@ -23,6 +23,7 @@ rebalance_min_delta_min = 2.0
 [vars]
 train_config = "configs/train-r2a-kl-sft.toml"
 teacher_workers = "4"
+sync_shard_args = ""
 ensure_student = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -{node_id} --ctx 32768 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {max_running} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
 ensure_student_96k = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -{node_id}-96k --ctx 98304 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running 2 --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
 
@@ -52,6 +53,7 @@ enabled = true
 optional = true
 [nodes.vars]
 sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
+sync_shard_args = "--sync-to-env SPARK_SSH_HOST"
 
 # Optional 2nd GPU on the same workstation (flip `enabled = true` to run both local GPUs in parallel):
 # [[nodes]]
@@ -69,15 +71,27 @@ sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
 # ---------------- Capability-Constrained Stages (no machine-name hardcoding) ----------------
 
 [[tasks]]
+id = "ensure-r2-shard"
+name = "Ensure Verified On-Policy 03_r2_agentic Shard"
+role = "data"
+workload = "io_cpu"
+work_units = 0.5
+requires = ["eval-short"]
+movable = true
+priority = 105
+cmd = "uv run python -m refinedml.data.build_r2_agentic --ensure --out data/tool_calling_batch/03_r2_agentic.jsonl --cache runs/r2_draft/03_r2_agentic_cache.jsonl {sync_shard_args}"
+
+[[tasks]]
 id = "data-verify"
 name = "Verify & Assemble Clean r2 Dataset"
 role = "data"
 workload = "io_cpu"
 work_units = 1.0
+depends_on = ["ensure-r2-shard"]
 requires = ["train"]
 movable = false
 priority = 100
-cmd = "uv run refinedml-data verify && uv run refinedml-data assemble --mode full --exclude-groups toolexit,fastexit,tooldirect,writexit,listexit,cotexit --exclude-ids r1-anc-sub-yield- --cap-groups toolbatch=90 --out runs/assembled/train-{run_name}.jsonl"
+cmd = "uv run refinedml-data verify && uv run python -m refinedml.data.build_r2_agentic --audit-only && uv run refinedml-data assemble --mode full --exclude-groups toolexit,fastexit,tooldirect,writexit,listexit,cotexit --exclude-ids r1-anc-sub-yield- --cap-groups toolbatch-write=30,toolbatch-rpg=30,toolbatch-chain=15,toolbatch-script=15 --out runs/assembled/train-{run_name}.jsonl"
 
 [[tasks]]
 id = "train-s1"

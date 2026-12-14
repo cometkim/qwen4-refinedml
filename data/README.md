@@ -2,7 +2,7 @@
 
 All datasets in `data/` are 100% clean-room synthetic or curated from self-observed structural failure patterns and refined via **Teacher-Guided On-Policy Refinement** (`google/gemma-4-31b-it` + Stock `Qwen4` reference anchoring).
 
-The `5,063` training examples are partitioned losslessly by **structural schema and training intent** into seven subdirectories, alongside seven held-out validation splits (`validation/`, `222` rows) and eight held-out evaluation suites (`eval_suites/`, `1,407` IDs, including the 33-task multilingual `agentic` pre-deployment gate and the 6-task `67.4K–70.0K` `agentic-70k` long-horizon stress gate).
+The `5,065` training examples are partitioned losslessly by **structural schema and training intent** into seven subdirectories, alongside seven held-out validation splits (`validation/`, `222` rows) and eight held-out evaluation suites (`eval_suites/`, `1,407` IDs, including the 33-task multilingual `agentic` pre-deployment gate and the 6-task `67.4K–70.0K` `agentic-70k` long-horizon stress gate).
 
 ## Directory Overview
 
@@ -12,7 +12,7 @@ The `5,063` training examples are partitioned losslessly by **structural schema 
 | [`euro6_multilingual/`](euro6_multilingual/) | Train | 295 | `00_base`: 283 · `01_p4zh`: 12 | 2-turn & 6-turn (`turns`) | 6 European languages (`nl, pl, cs, sv, el, uk`) translation, everyday Q&A, language switching |
 | [`transliteration_sfx/`](transliteration_sfx/) | Train | 938 | `00_base`: 938 | 2-turn (`turns`) | Proper nouns, loanword transliteration conventions, game/tech terminology, 20-language SFX |
 | [`multiturn_conversation/`](multiturn_conversation/) | Train | 256 | `00_base`: 242 · `02_r1_redesign`: 14 | 4–10 turns (`turns`) | Multi-turn language switching + distractor-shuffled `8K–12K` long-context EOS anchors |
-| [`tool_calling_batch/`](tool_calling_batch/) | Train | 556 | `00_base`: 461 · `01_p4zh`: 6 · `02_r1_redesign`: 35 · `03_r2_agentic`: 54 | 2–10 turns + `tools=true` | Batch localization via `Write`/`Read`/`Edit`/`Bash`/`Glob`/`Agent`, verbatim non-ASCII paths, control codes |
+| [`tool_calling_batch/`](tool_calling_batch/) | Train | 558 | `00_base`: 461 · `01_p4zh`: 6 · `02_r1_redesign`: 35 · `03_r2_agentic`: 56 | 2–17 turns + `tools=true` | Batch localization via `Write`/`Read`/`Edit`/`Bash`/`Glob`/`Agent`, verbatim non-ASCII paths, control codes |
 | [`loop_exit_antidotes/`](loop_exit_antidotes/) | Train | 356 | `00_base`: 272 · `01_p4zh`: 64 · `02_r1_redesign`: 20 | `prefix`/`learn` (298) + direct (58) | Recovery from CoT cycling, Chinese `<think>` newline loops, glossary cycles, pre-tool stalls |
 | [`capability_anchors/`](capability_anchors/) | Train | 721 | `00_base`: 721 | 2-turn (`turns`) | Base coding, reasoning, writing, formatting, and non-Latin clean-answer preservation |
 | [`validation/`](validation/) | Val | 222 | 7 splits (`val*.jsonl`) | Held-out val | Single-load post-training cross-entropy & logit diagnostics across core/on-policy/euro6/translit/agentic-r2 |
@@ -25,7 +25,7 @@ Each category stores **immutable numbered shards** (`00_base.jsonl`, `01_p4zh.js
 - **`00_base`**: `4,846` baseline rows across all 7 categories.
 - **`01_p4zh`**: `82` post-audit increment rows (`loop_exit_antidotes` +64, `euro6_multilingual` +12, `tool_calling_batch` +6).
 - **`02_r1_redesign`**: `81` clean-room redesign rows (`tool_calling_batch` +35, `loop_exit_antidotes` +20, `multiturn_conversation` +14, `core_translation` +12).
-- **`03_r2_agentic`**: `54` clean-room multilingual agentic SFT rows for the 70K field-test defects (`tool_calling_batch` +54: 18 `Agent` bulk delegation, 16 duplicate-Bash / `No such file` escapes with `history: drop`, 20 long-context verbatim non-ASCII path `Write` rows; KO 19 · EN 16 · JA 11 · DE 3 · FR 2 · ZH 2 · RU 1). Build/audit: `uv run python -m refinedml.data.build_r2_agentic`.
+- **`03_r2_agentic`**: `56` clean-room on-policy (`stock` Qwen4-35B-A3B) multilingual agentic SFT rows (`tool_calling_batch` +56, 100% disjoint from all eval/val project paths: 18 `Agent` bulk delegation incl. 5 long-context, 18 duplicate-Bash escapes with `history: drop` & 5–8 prior Bash turns incl. 6 long-context, 20 `8K–11K` verbatim non-ASCII path `Write` rows across 4 log styles; KO 20 · EN 16 · JA 11 · DE 3 · FR 3 · ZH 2 · RU 1). Build/audit: `uv run python -m refinedml.data.build_r2_agentic --audit-only`.
 
 > **Note for Next Redesign (`r2`):** Real-world 70K coding-agent rollout audits showed that legacy `00_base` CoT-truncation rows (`toolexit`/`fastexit`/`tooldirect`/`writexit`/`listexit`/`cotexit`, 410 rows total) and narrow `Write`/`Bash`-only tool priors (`0` `Agent` subagent tool calls) over-compressed agentic reasoning depth (`medR 85 -> 22 -> 4`). See `HANDOFF.md` for the `r2` clean exclusion/rebalancing filter plan.
 

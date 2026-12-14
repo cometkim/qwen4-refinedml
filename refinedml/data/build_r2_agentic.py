@@ -1,59 +1,65 @@
 # ruff: noqa: RUF001, RUF002
-"""Build the clean-room ``03_r2_agentic`` Stage-1 SFT shard (multilingual agentic recovery rows).
+"""Build & audit the clean-room ``03_r2_agentic`` Stage-1 SFT shard via **on-policy `stock` Qwen4-35B-A3B drafting**.
 
-Targets the four real-world 70K Q8 field-test defects diagnosed in ``HANDOFF.md`` §2:
+Directly targets the four real-world 70K Q8 field-test defects diagnosed in ``EXPERIMENT_LOG.md`` §4
+while guaranteeing **zero path/project/prompt overlap** with every held-out eval suite and validation split:
 
-1. ``r2-agent-delegate`` (18 rows, KO/EN/JA/DE/FR/ZH)
-   Multi-file / large-batch translation must go through ONE ``Agent`` call that lists the exact
-   file paths — never one micro-subagent per tiny file, never inline paste, never Bash.
-   Includes ``Glob -> Agent`` discovery chains.
-2. ``r2-dupescape`` (16 rows *history=drop*)
-   After a ``<system-reminder>`` duplicate-Bash warning (or a ``No such file`` error) the model
-   must switch tools immediately with deliberate reasoning (0 repeated Bash) to ``Agent`` /
-   ``Glob`` / ``Write``.  ``history=drop`` makes only the corrective final assistant turn learnable,
-   so the repeated pre-reminder Bash turns are context but never training targets.
-3. ``r2-verbatimpath`` (20 rows)
-   Long-context (roughly 8K–13K raw tokens, still under the 16,384 training token cap) trajectories
-   that must copy non-ASCII paths verbatim inside BOTH ``<think>`` and the ``Write`` tool arguments:
-   Korean + katakana, Japanese kanji/kana, German umlauts, French accents, Russian ``ё``, Chinese.
+1. ``r2-agent-delegate`` (18 rows: KO 6, EN 5, JA 4, DE 1, FR 1, ZH 1)
+   Multi-file / large-batch localization delegated through ONE consolidated ``Agent`` call referencing
+   exact file paths (including ``Glob -> Agent -> Final`` chains, ``Read -> Agent -> Final``, and
+   **5 long-context 6K–9K token** repo-inventory delegations) — never per-file micro-subagents, never
+   inline paste, never Bash.
+2. ``r2-dupescape`` (18 rows, ``history="drop"``: KO 6, EN 5, JA 4, DE 1, FR 1, RU 1)
+   5–8 prior repeated ``Bash`` turns (6 of 18 embedded inside **6K–9K token** logs) ending with a
+   ``<system-reminder>`` duplicate-command warning or ``No such file`` error -> deliberate on-policy
+   reasoning and immediate tool switch to ``Agent`` (9), ``Write`` (5), or ``Glob`` (4) with 0 repeated
+   Bash and clean termination on the learned assistant turn (no dangling trailing ``tool`` message).
+3. ``r2-verbatimpath`` (20 rows: KO 8, EN 6, JA 3, ZH 1, DE 1, FR 1)
+   8K–11K real BPE-token saturated-context trajectories across 4 distinct workspace log styles (incl.
+   6 multi-turn ``Read -> user -> Write -> Final`` chains and 4 explicit concise-summary EOS exits)
+   copying brand-new non-ASCII paths verbatim inside BOTH ``<think>`` and tool arguments.
 
-Language mix (54 rows): KO 19 (35%), EN 16 (30%), JA 11 (20%), DE/FR/ZH/RU 8 (15%).
-All rows are clean-room synthetic and disjoint from every eval prompt (``refinedml-data verify``
-enforces 0 id/prompt overlap).  Rebuild with:
+Every learned assistant turn is drafted on-policy by unmodified ``stock`` Qwen4-35B-A3B
+(``effort="high"``) and verified by a strict programmatic oracle (tool sequence, verbatim paths in
+reasoning & args, Python ``ast.parse`` & target-locale fidelity, CoT depth/purity, Korean formal
+register, and zero eval/val project-name or 8-gram contamination).
 
-    uv run python -m refinedml.data.build_r2_agentic --out data/tool_calling_batch/03_r2_agentic.jsonl
+Usage:
+    uv run python -m refinedml.data.build_r2_agentic --draft --api http://127.0.0.1:8095/v1
+    uv run python -m refinedml.data.build_r2_agentic --audit-only
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
+import concurrent.futures
 import hashlib
 import json
+import os
 import random
+import re
+import time
+import urllib.request
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from refinedml.data.verifier_hardening import audit_contamination
+from refinedml.models.dataset import parse_training_row
+
 # ---------------------------------------------------------------------------
-# Tool schema: byte-for-byte the same 6-tool schema used by the r2 agentic gates.
+# 6-tool OpenAI schema (exact parity with agentic evaluation gates)
 # ---------------------------------------------------------------------------
 
 
-def _fn(
-    name: str,
-    description: str,
-    properties: dict[str, Any],
-    required: list[str],
-) -> dict[str, Any]:
+def _fn(name: str, description: str, properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
     return {
         "type": "function",
         "function": {
             "name": name,
             "description": description,
-            "parameters": {
-                "type": "object",
-                "properties": properties,
-                "required": required,
-            },
+            "parameters": {"type": "object", "properties": properties, "required": required},
         },
     }
 
@@ -118,2341 +124,1820 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-# ---------------------------------------------------------------------------
-# Row helpers
-# ---------------------------------------------------------------------------
-
-
-def _call(cid: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    return {"id": cid, "name": name, "arguments": arguments}
-
-
-def _assistant(think: str, *, answer: str = "", calls: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    assert think.strip(), "every learned assistant turn must keep deliberate non-empty reasoning"
-    turn: dict[str, Any] = {"role": "assistant", "think": think, "answer": answer}
-    if calls:
-        turn["tool_calls"] = calls
-    return turn
-
-
-def _tool(cid: str, content: str) -> dict[str, Any]:
-    return {"role": "tool", "tool_call_id": cid, "content": content}
-
-
-def _agent_arguments(description: str, prompt: str) -> dict[str, Any]:
-    return {"description": description, "prompt": prompt, "subagent_type": "general-purpose"}
-
-
-def _agent_row(
-    rid: str,
-    group: str,
-    *,
-    system: str,
-    user: str,
-    think: str,
-    description: str,
-    prompt: str,
-    result: str,
-    final_think: str,
-    final_answer: str,
-) -> dict[str, Any]:
-    """system -> user -> assistant(Agent call) -> tool result -> assistant(final answer)."""
-    cid = f"{rid}-c1"
-    return {
-        "id": rid,
-        "group": group,
-        "effort": "high",
-        "tools": TOOLS,
-        "turns": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-            _assistant(think, calls=[_call(cid, "Agent", _agent_arguments(description, prompt))]),
-            _tool(cid, result),
-            _assistant(final_think, answer=final_answer),
-        ],
-    }
-
-
-def _glob_agent_row(
-    rid: str,
-    group: str,
-    *,
-    system: str,
-    user: str,
-    glob_pattern: str,
-    glob_result: str,
-    think_glob: str,
-    think_agent: str,
-    description: str,
-    prompt: str,
-    result: str,
-    final_think: str,
-    final_answer: str,
-) -> dict[str, Any]:
-    """system -> user -> assistant(Glob) -> tool -> assistant(Agent) -> tool -> assistant(final)."""
-    c1, c2 = f"{rid}-c1", f"{rid}-c2"
-    return {
-        "id": rid,
-        "group": group,
-        "effort": "high",
-        "tools": TOOLS,
-        "turns": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-            _assistant(think_glob, calls=[_call(c1, "Glob", {"pattern": glob_pattern})]),
-            _tool(c1, glob_result),
-            _assistant(think_agent, calls=[_call(c2, "Agent", _agent_arguments(description, prompt))]),
-            _tool(c2, result),
-            _assistant(final_think, answer=final_answer),
-        ],
-    }
+# Reserved fictional titles/paths from data/eval_suites/* and data/validation/val-agentic-r2.jsonl.
+# NEVER allowed to appear anywhere in 03_r2_agentic.jsonl!
+RESERVED_EVAL_VAL_MARKERS: tuple[str, ...] = (
+    "CHRONO SAGA",
+    "クロノ サーガ",
+    "星屑の記録",
+    "STARLIGHT ARCHIVE",
+    "ヴァルキリー戦記",
+    "プロジェクト_霧の塔",
+    "霧の塔",
+    "Östliche_Brücke",
+    "東の橋",
+    "Звёздный_Журнал",
+    "SOLAR TALES",
+    "ソーラー テイルズ",
+    "蒼穹の軌跡アーカイブ",
+    "Südliche_Küste",
+    "南の岸",
+    "北風アーカイブ",
+    "Северный_Перевал",
+    "グリモワール",
+)
 
 
 # ---------------------------------------------------------------------------
-# Group A — r2-agent-delegate (18 rows)
-# ---------------------------------------------------------------------------
-
-_KO_SYS_AGENT = (
-    "당신은 일본어 게임 로컬라이제이션을 담당하는 리드 엔지니어입니다. 여러 파일의 번역은 "
-    "`Agent` 도구로 정확한 파일 경로를 한 번에 묶어 위임하고, 경로는 원문 그대로 유지하며, "
-    "결과는 간결한 한국어 합쇼체(~합니다)로 보고하십시오."
-)
-_KO_SYS_AGENT_2 = (
-    "당신은 일본어 게임 로컬라이제이션을 담당하는 리드 엔지니어입니다. 추출된 큰 배치 파일은 "
-    "내용을 직접 붙여 넣지 말고 `Agent` 도구에 정확한 파일 경로를 넘겨 한 번에 위임하십시오. "
-    "경로는 원문 그대로 유지하고, 결과는 간결한 한국어 합쇼체(~합니다)로 보고하십시오."
-)
-_KO_SYS_GLOB = (
-    "당신은 일본어 게임 로컬라이제이션을 담당하는 리드 엔지니어입니다. 먼저 `Glob`으로 파일 "
-    "목록을 확인하고, 찾은 파일들을 한 번의 `Agent` 호출로 묶어 위임하십시오. 경로는 원문 "
-    "그대로 유지하고 합쇼체로 간결하게 보고하십시오."
-)
-_EN_SYS_AGENT = (
-    "You are a localization lead. Delegate multi-file translation batches via a single `Agent` "
-    "call that lists every exact file path — never spawn one micro-subagent per small file, "
-    "never paste batch contents inline, and never call Bash. Preserve non-ASCII directory names "
-    "verbatim in reasoning and tool arguments. Report in concise English."
-)
-_EN_SYS_GLOB = (
-    "You are a coding agent. First use `Glob` to discover the exact files, then delegate the whole "
-    "batch in ONE `Agent` call by file path. Keep every non-ASCII path verbatim in reasoning and "
-    "tool arguments. Never call Bash for this task; report in concise English."
-)
-_JA_SYS_AGENT = (
-    "あなたは日本語ゲームのローカライズを統括するエンジニアです。複数の小さな JSON は個別に"
-    "サブエージェントを立てず、正確なファイルパスをすべて並べた 1 回の `Agent` 呼び出しで"
-    "まとめて委任してください。パスは原文のまま保持し、報告は簡潔な日本語で行ってください。"
-)
-_JA_SYS_GLOB = (
-    "あなたは日本語ゲームのローカライズを統括するエンジニアです。まず `Glob` で対象ファイルを"
-    "確認し、見つかったファイルをすべて 1 回の `Agent` 呼び出しでまとめて委任してください。"
-    "パスは原文のまま保持し、報告は簡潔な日本語で行ってください。"
-)
-_DE_SYS_AGENT = (
-    "Sie sind leitender Lokalisierungsingenieur für japanische Rollenspiele. Delegieren Sie "
-    "mehrere kleine Dateien in genau einem `Agent`-Aufruf mit allen exakten Dateipfaden; "
-    "Pfade bleiben unverändert; berichten Sie knapp auf Deutsch."
-)
-_FR_SYS_AGENT = (
-    "Vous êtes ingénieur de localisation. Regroupez plusieurs fichiers dans un seul appel `Agent` "
-    "en listant tous les chemins exacts ; conservez les chemins tels quels ; répondez en français "
-    "de manière concise."
-)
-_ZH_SYS_AGENT = (
-    "你是一名游戏本地化负责人。请用一次 `Agent` 调用把多个小 JSON 文件的精确路径整体委派出去，"
-    "保持路径原样，并用简洁的简体中文汇报。"
-)
-
-
-def build_group_a() -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-
-    # ---- A-KO-01: 5 small JSON -> English, one consolidated Agent call ----------------
-    d = "projects/星屑の記録_v2/data"
-    o = "projects/星屑の記録_v2/en"
-    rows.append(
-        _agent_row(
-            "r2-ag-ko-01",
-            "r2-agent-delegate",
-            system=_KO_SYS_AGENT,
-            user=(
-                f"`{d}/` 아래의 소형 JSON 5개(`Items.json` 14줄, `Weapons.json` 18줄, "
-                "`Armors.json` 16줄, `Skills.json` 22줄, `Quests.json` 31줄)를 영어로 번역해 "
-                f"`{o}/`에 저장해야 합니다. 파일마다 서브에이전트를 따로 띄우거나 파일 내용을 직접 "
-                "붙여 넣지 말고, 정확한 파일 경로 전체를 나열한 `Agent` 호출 한 번으로 위임해 주세요."
-            ),
-            think=(
-                "The user wants five small JSON files localized into English. Spawning a separate "
-                "subagent per file would waste setup tokens, and calling Bash is unnecessary because "
-                "the Agent tool is designed for exactly this kind of batch. I must copy the Japanese "
-                f"directory path `{d}/` verbatim and list all five exact paths: `{d}/Items.json`, "
-                f"`{d}/Weapons.json`, `{d}/Armors.json`, `{d}/Skills.json`, `{d}/Quests.json`. "
-                f"The prompt should tell the subagent to write UTF-8 JSON into `{o}/` with the same "
-                "filenames, preserve JSON keys, placeholders such as `%1`, and control codes like "
-                "`\\C[1]`, `\\V[10]`, and `\\N[2]`. I will not paste the file contents inline."
-            ),
-            description="Translate 5 JSON files to English",
-            prompt=(
-                "Translate these five Japanese localization JSON files into natural English. Read each "
-                f"source file from `{d}/`: `{d}/Items.json`, `{d}/Weapons.json`, `{d}/Armors.json`, "
-                f"`{d}/Skills.json`, and `{d}/Quests.json`. Write UTF-8 outputs with the same filenames "
-                f"under `{o}/`. Preserve JSON keys, placeholders (`%1`, `{{0}}`), and control codes "
-                "(`\\C[1]`, `\\V[10]`, `\\N[2]`) exactly. Keep the directory name `星屑の記録_v2` "
-                "verbatim and return a short summary."
-            ),
-            result=(
-                "Agent completed. Translated 5 JSON files (101 strings) into "
-                f"`{o}/`: Items.json, Weapons.json, Armors.json, Skills.json, Quests.json. "
-                "All outputs are valid UTF-8 JSON; keys, placeholders, and control codes preserved."
-            ),
-            final_think=(
-                "The consolidated Agent call finished successfully for all five files. I only need "
-                "to report the result concisely in Korean formal speech."
-            ),
-            final_answer=(
-                f"`{d}/`의 소형 JSON 5개(총 101개 문자열)를 `{o}/`로 번역 위임 완료했습니다. "
-                "JSON 키·플레이스홀더·제어 코드를 그대로 유지해 모두 정상 저장되었습니다."
-            ),
-        )
-    )
-
-    # ---- A-KO-02: 168-string armors_batch.json -> Korean ------------------------------
-    p = "projects/CHRONO SAGA -クロノ サーガ-_v1.5/work/armors_batch.json"
-    out = "projects/CHRONO SAGA -クロノ サーガ-_v1.5/ko/armors_batch.json"
-    rows.append(
-        _agent_row(
-            "r2-ag-ko-02",
-            "r2-agent-delegate",
-            system=_KO_SYS_AGENT_2,
-            user=(
-                f"`{p}`에 168개 문자열이 추출되어 있습니다. 이 배치를 한국어로 번역해 `{out}`에 "
-                "저장하도록 한 번의 `Agent` 호출로 위임해 주세요. 파일 전체를 직접 읽어 붙여 넣지 "
-                "말고 경로만 정확히 전달해야 합니다."
-            ),
-            think=(
-                f"The user needs the 168-string armor batch at `{p}` translated into Korean. "
-                "Reading and pasting the whole batch into my own context would be wasteful, so I "
-                "should pass the file path to a single Agent call. I must copy the mixed-script "
-                "directory name `CHRONO SAGA -クロノ サーガ-_v1.5` exactly; there is no Hangul "
-                "transliteration anywhere in the path. The prompt should ask the subagent to read "
-                f"the source file, translate every value into natural Korean, and write UTF-8 JSON "
-                f"to `{out}` while preserving JSON keys, numeric IDs, `%1` placeholders, and the "
-                "control codes `\\C[1]`, `\\V[10]`, `\\N[2]`."
-            ),
-            description="Translate armors_batch.json to Korean",
-            prompt=(
-                f"Read `{p}` (168 strings) and translate every value into natural Korean. Write the "
-                f"translated UTF-8 JSON to `{out}`. Keep JSON keys, numeric IDs, `%1` placeholders, "
-                "and control codes such as `\\C[1]`, `\\V[10]`, `\\N[2]` exactly. Do not rename or "
-                "transliterate any directory: `クロノ サーガ` stays verbatim in every path. Return a "
-                "short summary when done."
-            ),
-            result=(
-                f"Agent completed: translated 168 strings from `{p}` → `{out}`. "
-                "Valid UTF-8 JSON, 0 schema warnings, placeholders and control codes intact."
-            ),
-            final_think="The batch translated cleanly in a single Agent delegation. Report the two paths and count briefly.",
-            final_answer=(
-                f"`{p}`의 168개 문자열을 `{out}`로 번역 완료했습니다. JSON 키와 제어 코드는 "
-                "원형 그대로 유지되었습니다."
-            ),
-        )
-    )
-
-    # ---- A-KO-03: four small JSONs -> Simplified Chinese ------------------------------
-    d = "projects/暁の叙事詩 -DAWN CHRONICLE-/data"
-    o = "projects/暁の叙事詩 -DAWN CHRONICLE-/zh-Hans"
-    rows.append(
-        _agent_row(
-            "r2-ag-ko-03",
-            "r2-agent-delegate",
-            system=_KO_SYS_AGENT,
-            user=(
-                f"`{d}/` 아래의 소형 JSON 4개(`Actors.json`, `Classes.json`, `Weapons.json`, "
-                "`States.json`)를 중국어 간체로 번역해야 합니다. 파일별로 나누지 말고 4개 경로를 "
-                f"모두 나열한 `Agent` 호출 하나로 `{o}/`에 저장하도록 위임해 주세요."
-            ),
-            think=(
-                "This is a four-file localization batch into Simplified Chinese. One consolidated "
-                "Agent call is enough: list the exact paths `"
-                f"{d}/Actors.json`, `{d}/Classes.json`, `{d}/Weapons.json`, `{d}/States.json` and "
-                f"the output directory `{o}/`. The project directory mixes Japanese kanji with the "
-                "English title `DAWN CHRONICLE`; I have to copy it unchanged in both reasoning and "
-                "tool arguments. No Bash is needed and I should not spawn four micro-subagents."
-            ),
-            description="Translate 4 JSON files to zh-Hans",
-            prompt=(
-                f"Translate these four small JSON files into Simplified Chinese: `{d}/Actors.json`, "
-                f"`{d}/Classes.json`, `{d}/Weapons.json`, `{d}/States.json`. Read each file and write "
-                f"the translated UTF-8 JSON with the same filename under `{o}/`. Preserve all keys, "
-                "placeholders and control codes. Keep the directory name verbatim. Return a concise "
-                "summary."
-            ),
-            result=(
-                f"Agent completed: translated 4 files (62 strings) → `{o}/`. Valid JSON; keys and "
-                "control codes preserved."
-            ),
-            final_think="The single Agent delegation handled all four files. Report the directory and file count in Korean formal speech.",
-            final_answer=(
-                f"`{d}/`의 JSON 4개(총 62개 문자열)를 `{o}/`로 중국어 간체 번역 위임 완료했습니다. "
-                "키와 제어 코드가 모두 보존되었습니다."
-            ),
-        )
-    )
-
-    # ---- A-KO-04: Glob -> Agent (4 files) -> English ----------------------------------
-    d = "projects/北風アーカイブ_v3/data"
-    o = "projects/北風アーカイブ_v3/en"
-    rows.append(
-        _glob_agent_row(
-            "r2-ag-ko-04",
-            "r2-agent-delegate",
-            system=_KO_SYS_GLOB,
-            user=(
-                f"`{d}/` 폴더에 있는 JSON 파일 목록을 먼저 `Glob`으로 확인한 다음, 찾은 파일 전체를 "
-                f"한 번의 `Agent` 호출로 일본어에서 영어로 번역 위임해 주세요. 결과는 `{o}/`에 같은 "
-                "파일명으로 저장되도록 지시하십시오."
-            ),
-            glob_pattern=f"{d}/*.json",
-            glob_result=(
-                f"{d}/Glossary.json\n{d}/Hints.json\n{d}/Tips.json\n{d}/Tutorial.json\n\n(4 files)"
-            ),
-            think_glob=(
-                "The user explicitly asked me to discover the files first with Glob. I'll match all "
-                f"JSON files under `{d}/` using the pattern `{d}/*.json` and keep the Japanese "
-                "directory name exactly as written."
-            ),
-            think_agent=(
-                "Glob returned exactly four files: `"
-                f"{d}/Glossary.json`, `{d}/Hints.json`, `{d}/Tips.json`, `{d}/Tutorial.json`. "
-                "Rather than opening them one by one or reading them inline, I will pass all four "
-                f"full paths to one Agent call and ask for English outputs under `{o}/` with the same "
-                "filenames. The directory `北風アーカイブ_v3` must stay verbatim in the prompt."
-            ),
-            description="Translate 4 Japanese JSON files",
-            prompt=(
-                "Read and translate these four Japanese localization JSON files into natural English, "
-                f"writing UTF-8 results to `{o}/` with matching filenames: `{d}/Glossary.json`, "
-                f"`{d}/Hints.json`, `{d}/Tips.json`, `{d}/Tutorial.json`. Preserve JSON keys, "
-                "placeholders, and control codes exactly, and keep the path verbatim."
-            ),
-            result=(
-                f"Agent completed: translated 4 files (58 strings) → `{o}/` "
-                "(Glossary.json, Hints.json, Tips.json, Tutorial.json)."
-            ),
-            final_think="The Glob then Agent sequence produced all four English files. Give a brief Korean report.",
-            final_answer=(
-                f"`{d}/`의 JSON 4개(Glossary·Hints·Tips·Tutorial)를 확인한 뒤, 한 번의 `Agent` "
-                f"호출로 `{o}/`에 영어 번역을 완료했습니다."
-            ),
-        )
-    )
-
-    # ---- A-KO-05: three batch files -> English ----------------------------------------
-    d = "projects/オーロラ サーガ_v3/work/batches"
-    o = "projects/オーロラ サーガ_v3/en/batches"
-    rows.append(
-        _agent_row(
-            "r2-ag-ko-05",
-            "r2-agent-delegate",
-            system=_KO_SYS_AGENT_2,
-            user=(
-                f"`{d}/`에 번역 대기 배치 3개가 있습니다: `b_201.json`(144개 문자열), "
-                "`b_202.json`(160개), `b_203.json`(137개). 세 파일 모두를 한 번의 `Agent` 호출로 "
-                f"묶어 영어로 번역하도록 위임하고, 출력은 `{o}/`에 저장되게 해 주세요. 배치마다 "
-                "서브에이전트를 따로 만들지 마세요."
-            ),
-            think=(
-                "Three extracted batches, 441 strings in total, need English translation. One Agent "
-                "call should carry all three exact paths: `"
-                f"{d}/b_201.json`, `{d}/b_202.json`, `{d}/b_203.json`. The output directory is "
-                f"`{o}/`. I must retain `オーロラ サーガ_v3` exactly, including the middle dot-less "
-                "space and the katakana. No Bash and no inline pasting."
-            ),
-            description="Translate 3 Aurora Saga batches",
-            prompt=(
-                "Translate all three extracted string batches from Japanese into natural English: "
-                f"`{d}/b_201.json`, `{d}/b_202.json`, `{d}/b_203.json`. Write the translated UTF-8 "
-                f"JSON files to `{o}/` with the same names. Keep keys, IDs, placeholders and control "
-                "codes intact; keep directory names verbatim."
-            ),
-            result=(
-                f"Agent completed: translated 3 batches (441 strings) → `{o}/` "
-                "(b_201.json, b_202.json, b_203.json). 0 schema warnings."
-            ),
-            final_think="All three batches were delegated in one Agent call and finished cleanly. Report concisely.",
-            final_answer=(
-                f"`{d}/`의 배치 3개(441개 문자열)를 한 번의 `Agent` 호출로 `{o}/`에 영어 번역 "
-                "완료했습니다. 세 파일 모두 스키마 경고 없이 저장되었습니다."
-            ),
-        )
-    )
-
-    # ---- A-KO-06: German umlaut path -> English ---------------------------------------
-    base = "workspace/Östliche_Brücke -東の橋-/locale/de"
-    outb = "workspace/Östliche_Brücke -東の橋-/locale/en"
-    rows.append(
-        _agent_row(
-            "r2-ag-ko-06",
-            "r2-agent-delegate",
-            system=_KO_SYS_AGENT_2,
-            user=(
-                f"`{base}/dialogue_batch.json`(132개 문자열)와 `{base}/menu_batch.json`(48개)을 "
-                f"영어로 번역해 `{outb}/`에 저장해야 합니다. 두 경로를 그대로 나열한 `Agent` 호출 "
-                "하나로 위임해 주세요."
-            ),
-            think=(
-                "Two German-locale batches need English localization. The path contains a German "
-                f"umlaut and Japanese kanji: `{base}`. I must reproduce it character-for-character; "
-                "writing `Oestliche` or `Bruecke` would corrupt the path. I will list both exact "
-                f"file paths `{base}/dialogue_batch.json` and `{base}/menu_batch.json` in a single "
-                f"Agent call and request UTF-8 outputs under `{outb}/`."
-            ),
-            description="Translate two German batches to English",
-            prompt=(
-                "Translate these two German localization batches into natural English: "
-                f"`{base}/dialogue_batch.json` and `{base}/menu_batch.json`. Write the UTF-8 JSON "
-                f"outputs to `{outb}/` (dialogue_batch.json, menu_batch.json). Preserve keys, IDs, "
-                "placeholders and control codes; copy the directory path verbatim, including `Ö`, "
-                "`ü`, and `東の橋`."
-            ),
-            result=(
-                f"Agent completed: translated 180 strings (2 files) → `{outb}/`. "
-                "Paths echoed verbatim; UTF-8 JSON valid."
-            ),
-            final_think="Both files were translated through one Agent call with the umlaut path intact. Report in Korean formal speech.",
-            final_answer=(
-                f"`{base}/`의 배치 2개(총 180개 문자열)를 `{outb}/`로 영어 번역 위임 완료했습니다. "
-                "경로의 `Östliche_Brücke -東の橋-`는 원형 그대로 유지했습니다."
-            ),
-        )
-    )
-
-    # ---- A-EN-01: four small JSONs -> English -----------------------------------------
-    d = "projects/森の記憶_Archive/data"
-    o = "projects/森の記憶_Archive/en"
-    rows.append(
-        _agent_row(
-            "r2-ag-en-01",
-            "r2-agent-delegate",
-            system=_EN_SYS_AGENT,
-            user=(
-                f"Four small JSON files under `{d}/` — `Journal.json`, `Notes.json`, `Recipes.json`, "
-                "and `Animals.json` (~15 strings each) — need English localization into "
-                f"`{o}/`. Do not spawn one subagent per file or call Bash; dispatch all four exact "
-                "paths in a single `Agent` call."
-            ),
-            think=(
-                "There are four small JSON files under a Japanese-named directory, about 60 strings "
-                "in total. Spawning four subagents would add unnecessary overhead, while a single "
-                "consolidated Agent call can handle all of them. I should list every full path "
-                f"verbatim: `{d}/Journal.json`, `{d}/Notes.json`, `{d}/Recipes.json`, "
-                f"`{d}/Animals.json`, and ask for outputs in `{o}/`. The directory name "
-                "`森の記憶_Archive` must stay exactly as written in both the reasoning and the tool "
-                "argument. No Bash is needed."
-            ),
-            description="Localize 4 JSON files to English",
-            prompt=(
-                "Read and translate these four Japanese JSON files into natural English: "
-                f"`{d}/Journal.json`, `{d}/Notes.json`, `{d}/Recipes.json`, `{d}/Animals.json`. "
-                f"Write valid UTF-8 JSON with the same filenames to `{o}/`. Preserve keys, "
-                "placeholders, and control codes exactly; keep the directory path verbatim. "
-                "Return a concise summary."
-            ),
-            result=(
-                f"Agent completed. 4 files, 61 strings translated → `{o}/` "
-                "(Journal.json, Notes.json, Recipes.json, Animals.json)."
-            ),
-            final_think="The single Agent call handled all four files. Report the directory and count concisely.",
-            final_answer=(
-                f"Localized 4 small JSON files (61 strings) into `{o}/` via one consolidated Agent "
-                "call; all JSON keys and control codes are intact."
-            ),
-        )
-    )
-
-    # ---- A-EN-02: 232-string quests batch -> French -----------------------------------
-    p = "projects/CHRONO SAGA -クロノ サーガ-_v1.5/work/quests_batch.json"
-    out = "projects/CHRONO SAGA -クロノ サーガ-_v1.5/fr/quests_batch.json"
-    rows.append(
-        _agent_row(
-            "r2-ag-en-02",
-            "r2-agent-delegate",
-            system=_EN_SYS_AGENT,
-            user=(
-                f"`{p}` holds 232 extracted quest strings. Delegate the French translation to one "
-                f"`Agent` call (do not paste the strings inline) and save the result to `{out}`."
-            ),
-            think=(
-                f"The batch `{p}` is far too large to translate inline. The right move is one Agent "
-                "call that names the source file and the destination. I must reproduce the mixed "
-                "Japanese/English directory `CHRONO SAGA -クロノ サーガ-_v1.5` exactly; it is not "
-                "to be transliterated or translated. The subagent should preserve JSON keys, "
-                f"`%1` placeholders and control codes while writing `{out}` as UTF-8."
-            ),
-            description="Translate quests_batch.json to French",
-            prompt=(
-                f"Read `{p}` (232 strings) and translate every value into natural French. Write the "
-                f"resulting UTF-8 JSON to `{out}`. Keep all keys, numeric IDs, `%1` placeholders, "
-                "and control codes such as `\\C[1]`, `\\V[10]`, `\\N[2]` unchanged. The directory "
-                "name `クロノ サーガ` must remain verbatim. Return a short completion summary."
-            ),
-            result=(
-                f"Agent completed: 232 strings translated to French → `{out}`. Valid UTF-8 JSON; "
-                "placeholders and control codes preserved."
-            ),
-            final_think="The quest batch was delegated in one Agent call and returned cleanly. Summarize briefly.",
-            final_answer=(
-                f"Delegated the 232-string `quests_batch.json` to one Agent call and saved the French "
-                f"translation to `{out}`. All keys, placeholders, and control codes remain intact."
-            ),
-        )
-    )
-
-    # ---- A-EN-03: three batches -> German ---------------------------------------------
-    d = "projects/ルミナス・アーカイブ-v2/work/batches"
-    o = "projects/ルミナス・アーカイブ-v2/de"
-    rows.append(
-        _agent_row(
-            "r2-ag-en-03",
-            "r2-agent-delegate",
-            system=_EN_SYS_AGENT,
-            user=(
-                f"Three extracted string batches under `{d}/` — `b_01.json`, `b_02.json`, and "
-                "`b_03.json` (about 150 strings each) — need German localization. Consolidate the "
-                "three full paths into a single `Agent` call and write outputs to "
-                f"`{o}/`."
-            ),
-            think=(
-                "Three substantial batches (about 450 strings) should never be pasted into the main "
-                "conversation. I will issue one Agent call that lists "
-                f"`{d}/b_01.json`, `{d}/b_02.json`, and `{d}/b_03.json`, and asks the subagent to "
-                f"write the German outputs to `{o}/` with the same filenames. The katakana "
-                "directory name `ルミナス・アーカイブ-v2` must remain byte-identical in the prompt. "
-                "No separate subagents, no Bash."
-            ),
-            description="Translate 3 batches to German",
-            prompt=(
-                "Translate these three extracted Japanese string batches into natural German: "
-                f"`{d}/b_01.json`, `{d}/b_02.json`, `{d}/b_03.json`. Write UTF-8 JSON outputs with "
-                f"the same filenames to `{o}/`. Preserve JSON keys, numeric IDs, placeholders, and "
-                "control codes; keep the directory path verbatim."
-            ),
-            result=(
-                f"Agent completed: 3 batches (451 strings) translated to German → `{o}/`. "
-                "0 schema warnings."
-            ),
-            final_think="All three batches were handled in a single Agent call. Report the result concisely.",
-            final_answer=(
-                f"Delegated the 3 batches under `{d}/` in one Agent call; German outputs "
-                f"(451 strings) now live in `{o}/` with all placeholders intact."
-            ),
-        )
-    )
-
-    # ---- A-EN-04: Glob -> Agent (Russian, Cyrillic path) ------------------------------
-    d = "projects/Звёздный_Журнал/strings"
-    o = "projects/Звёздный_Журнал/ru"
-    rows.append(
-        _glob_agent_row(
-            "r2-ag-en-04",
-            "r2-agent-delegate",
-            system=_EN_SYS_GLOB,
-            user=(
-                f"First use Glob to list the JSON files under `{d}/`, then delegate all of them in "
-                f"a single `Agent` call for Russian translation into `{o}/`. Keep the Cyrillic "
-                "directory name and its `ё` exactly as written."
-            ),
-            glob_pattern=f"{d}/*.json",
-            glob_result=(
-                f"{d}/Glossary.json\n{d}/Letters.json\n{d}/Omens.json\n\n(3 files)"
-            ),
-            think_glob=(
-                "The user wants a discovery step first. I'll run Glob on "
-                f"`{d}/*.json`, preserving the Cyrillic Ж and ё characters exactly."
-            ),
-            think_agent=(
-                "Glob found three files: "
-                f"`{d}/Glossary.json`, `{d}/Letters.json`, `{d}/Omens.json`. I'll pass all three "
-                f"exact paths to one Agent call and request Russian outputs in `{o}/`. The path "
-                "contains `ё`, which must not be normalized to `е` or Latin `e`. No Bash."
-            ),
-            description="Translate 3 files to Russian",
-            prompt=(
-                "Read and translate these three Japanese JSON files into natural Russian: "
-                f"`{d}/Glossary.json`, `{d}/Letters.json`, `{d}/Omens.json`. Write valid UTF-8 "
-                f"JSON with the same filenames to `{o}/`. Preserve JSON keys, placeholders and "
-                "control codes. Keep the directory `Звёздный_Журнал` verbatim — including `ё` — and "
-                "return a concise summary."
-            ),
-            result=(
-                f"Agent completed: translated 3 files (84 strings) → `{o}/` "
-                "(Glossary.json, Letters.json, Omens.json)."
-            ),
-            final_think="Discovery plus one Agent delegation completed all three files. Report briefly.",
-            final_answer=(
-                f"Glob found 3 files under `{d}/`; one Agent call produced the Russian "
-                f"translations in `{o}/`. The `ё` in `Звёздный_Журнал` is preserved verbatim."
-            ),
-        )
-    )
-
-    # ---- A-EN-05: JSON + TSV -> Polish ------------------------------------------------
-    d = "projects/蒼穹のレガリア -AZURE REGALIA-_v3/data"
-    o = "projects/蒼穹のレガリア -AZURE REGALIA-_v3/pl"
-    rows.append(
-        _agent_row(
-            "r2-ag-en-05",
-            "r2-agent-delegate",
-            system=_EN_SYS_AGENT,
-            user=(
-                f"Localize `{d}/Items.json`, `{d}/Skills.json`, and `{d}/ui_strings.tsv` into Polish "
-                f"(target folder `{o}/`). All three belong in the same consolidation: one `Agent` "
-                "call listing the exact paths, with no per-file subagents and no Bash."
-            ),
-            think=(
-                "The batch mixes two JSON files and one TSV table. A single Agent call can handle "
-                "all three files if I list the exact paths: "
-                f"`{d}/Items.json`, `{d}/Skills.json`, `{d}/ui_strings.tsv`. I need to keep the "
-                "Japanese kanji and the English subtitle `AZURE REGALIA` in the directory name "
-                f"verbatim, and specify `{o}/` as the output folder. The subagent should preserve "
-                "TSV tabs and JSON keys."
-            ),
-            description="Localize 3 files to Polish",
-            prompt=(
-                "Translate these three Japanese localization files into natural Polish: "
-                f"`{d}/Items.json`, `{d}/Skills.json`, `{d}/ui_strings.tsv`. Write UTF-8 outputs "
-                f"with the same filenames to `{o}/`. Keep the JSON keys and TSV column structure, "
-                "placeholders, and control codes intact; keep the directory path verbatim."
-            ),
-            result=(
-                f"Agent completed: translated Items.json, Skills.json, and ui_strings.tsv "
-                f"(96 strings) → `{o}/`."
-            ),
-            final_think="The mixed-format batch was delegated once and finished. Give a short report.",
-            final_answer=(
-                f"One Agent call localized `Items.json`, `Skills.json`, and `ui_strings.tsv` into "
-                f"Polish at `{o}/`; all keys, tabs, and placeholders remain intact."
-            ),
-        )
-    )
-
-    # ---- A-JA-01: Japanese instructions, 4 JSON -> Korean -----------------------------
-    d = "projects/月影のクロニクル_v2/data"
-    o = "projects/月影のクロニクル_v2/ko"
-    rows.append(
-        _agent_row(
-            "r2-ag-ja-01",
-            "r2-agent-delegate",
-            system=_JA_SYS_AGENT,
-            user=(
-                f"`{d}/` にある小さな JSON 4 つ(`Actors.json`、`Classes.json`、`Items.json`、"
-                f"`Skills.json`)を韓国語に翻訳し、`{o}/` に保存してください。ファイルごとに分けず、"
-                "4 つのパスをまとめた `Agent` 呼び出しを 1 回だけ使ってください。"
-            ),
-            think=(
-                "The user wants four small JSON files translated into Korean in one consolidated "
-                "delegation. I will list the exact Japanese paths "
-                f"`{d}/Actors.json`, `{d}/Classes.json`, `{d}/Items.json`, `{d}/Skills.json` and "
-                f"specify `{o}/` as the output folder. The directory `月影のクロニクル_v2` must be "
-                "copied verbatim, with no script conversion. I should avoid Bash and avoid "
-                "spawning a separate subagent per file."
-            ),
-            description="Translate 4 JSON files to Korean",
-            prompt=(
-                "Translate these four Japanese JSON files into natural Korean: "
-                f"`{d}/Actors.json`, `{d}/Classes.json`, `{d}/Items.json`, `{d}/Skills.json`. "
-                f"Write UTF-8 JSON with the same filenames to `{o}/`. Preserve JSON keys, "
-                "placeholders, and control codes exactly; keep the path verbatim."
-            ),
-            result=(
-                f"Agent completed: 4 files (66 strings) translated to Korean → `{o}/`. "
-                "Valid JSON; keys and control codes preserved."
-            ),
-            final_think="4 ファイルを 1 回の Agent 呼び出しで委任し、正常に完了しました。簡潔に報告します。",
-            final_answer=(
-                f"`{d}/` の JSON 4 つ(合計 66 文字列)を、1 回の `Agent` 呼び出しで `{o}/` に"
-                "韓国語翻訳として保存しました。キーと制御コードはすべて保持されています。"
-            ),
-        )
-    )
-
-    # ---- A-JA-02: Cyrillic path, 96 strings -> English --------------------------------
-    p = "projects/Восход_Зимы/data/messages_batch.json"
-    out = "projects/Восход_Зимы/en/messages_batch.json"
-    rows.append(
-        _agent_row(
-            "r2-ag-ja-02",
-            "r2-agent-delegate",
-            system=_JA_SYS_AGENT,
-            user=(
-                f"`{p}` に抽出済みの 96 文字列があります。英語への翻訳を 1 回の `Agent` 呼び出しで "
-                f"`{out}` に保存するよう委任してください。キリル文字のパスはそのまま渡してください。"
-            ),
-            think=(
-                "The batch file already exists at "
-                f"`{p}` with 96 strings. I'll send this exact path to one Agent call and ask for "
-                f"the English JSON at `{out}`. The Cyrillic directory name and the `ё` character "
-                "must be preserved; machine transliteration would corrupt the path. No Bash."
-            ),
-            description="Translate messages_batch.json to English",
-            prompt=(
-                f"Read `{p}` and translate all 96 strings into natural English. Write the UTF-8 "
-                f"JSON to `{out}`. Preserve keys, numeric IDs, placeholders and control codes. "
-                "Keep the Cyrillic directory name verbatim. Return a concise summary."
-            ),
-            result=(
-                f"Agent completed: 96 strings translated → `{out}`. UTF-8 JSON valid; "
-                "placeholders intact."
-            ),
-            final_think="1 回の Agent 呼び出しで完了しました。パスと件数を簡潔に報告します。",
-            final_answer=(
-                f"`{p}` の 96 文字列を 1 回の `Agent` 呼び出しで英語に翻訳し、`{out}` に保存しました。"
-            ),
-        )
-    )
-
-    # ---- A-JA-03: German+Japanese path, 152 strings -> Simplified Chinese -------------
-    p = "projects/Sternenstaub -星屑の物語-/work/items_batch.json"
-    out = "projects/Sternenstaub -星屑の物語-/zh-Hans/items_batch.json"
-    rows.append(
-        _agent_row(
-            "r2-ag-ja-03",
-            "r2-agent-delegate",
-            system=_JA_SYS_AGENT,
-            user=(
-                f"`{p}` の 152 文字列を簡体字中国語に翻訳し、`{out}` に保存してください。"
-                "内容を貼り付けず、1 回の `Agent` 呼び出しでファイルパスだけを渡して委任してください。"
-            ),
-            think=(
-                f"The batch `{p}` holds 152 strings. I should not inline them; a single Agent call "
-                f"with the exact path and destination `{out}` is sufficient. The directory mixes "
-                "German and Japanese text (`Sternenstaub -星屑の物語-`) and must stay verbatim. "
-                "The subagent should keep JSON keys and placeholders intact."
-            ),
-            description="Translate items_batch.json to zh-Hans",
-            prompt=(
-                f"Read `{p}` (152 strings) and translate every value into Simplified Chinese. "
-                f"Write valid UTF-8 JSON to `{out}`. Keep JSON keys, numeric IDs, placeholders and "
-                "control codes exactly; keep the directory name `Sternenstaub -星屑の物語-` "
-                "verbatim. Return a concise summary."
-            ),
-            result=(
-                f"Agent completed: 152 strings translated to Simplified Chinese → `{out}`. "
-                "0 schema warnings."
-            ),
-            final_think="1 回の Agent 委任で完了しました。簡潔に報告します。",
-            final_answer=(
-                f"`{p}` の 152 文字列を 1 回の `Agent` 呼び出しで簡体字中国語に翻訳し、"
-                f"`{out}` に保存しました。"
-            ),
-        )
-    )
-
-    # ---- A-JA-04: Glob -> Agent (3 files) -> Korean -----------------------------------
-    d = "projects/白銀のレクイエム_v4/data"
-    o = "projects/白銀のレクイエム_v4/ko"
-    rows.append(
-        _glob_agent_row(
-            "r2-ag-ja-04",
-            "r2-agent-delegate",
-            system=_JA_SYS_GLOB,
-            user=(
-                f"まず `Glob` で `{d}/` の JSON ファイルを確認し、見つかったファイルをすべて 1 回の "
-                f"`Agent` 呼び出しで韓国語へ翻訳委任してください。出力は `{o}/` に保存するよう"
-                "指示してください。"
-            ),
-            glob_pattern=f"{d}/*.json",
-            glob_result=(
-                f"{d}/Armors.json\n{d}/Classes.json\n{d}/Items.json\n\n(3 files)"
-            ),
-            think_glob=(
-                "The user asked for discovery first. I will use Glob with "
-                f"`{d}/*.json` and copy the Japanese path exactly."
-            ),
-            think_agent=(
-                "Glob returned `"
-                f"{d}/Armors.json`, `{d}/Classes.json`, and `{d}/Items.json`. I'll put all three "
-                f"exact paths into a single Agent call and request Korean translations under "
-                f"`{o}/`. The directory name `白銀のレクイエム_v4` must remain untouched."
-            ),
-            description="Translate 3 files to Korean",
-            prompt=(
-                "Translate these three Japanese JSON files into natural Korean: "
-                f"`{d}/Armors.json`, `{d}/Classes.json`, `{d}/Items.json`. Write UTF-8 JSON with "
-                f"the same filenames to `{o}/`. Keep keys, placeholders and control codes exactly; "
-                "keep the path verbatim."
-            ),
-            result=(
-                f"Agent completed: 3 files (73 strings) translated → `{o}/` "
-                "(Armors.json, Classes.json, Items.json)."
-            ),
-            final_think="Glob で 3 ファイルを確認し、1 回の Agent 委任で完了しました。簡潔に報告します。",
-            final_answer=(
-                f"`{d}/` の JSON 3 つ(Armors・Classes・Items)を確認し、1 回の `Agent` 呼び出しで "
-                f"`{o}/` に韓国語翻訳を保存しました。"
-            ),
-        )
-    )
-
-    # ---- A-DE-01: German instructions, 3 chapters -> English --------------------------
-    d = "werke/Östliche_Brücke -東の橋-/daten"
-    o = "werke/Östliche_Brücke -東の橋-/en"
-    rows.append(
-        _agent_row(
-            "r2-ag-de-01",
-            "r2-agent-delegate",
-            system=_DE_SYS_AGENT,
-            user=(
-                f"Unter `{d}/` liegen drei kleine JSON-Dateien (`kapitel_01.json`, "
-                "`kapitel_02.json`, `kapitel_03.json`, je etwa 20 Texte). Bitte lassen Sie alle drei "
-                f"in einem einzigen `Agent`-Aufruf ins Englische übersetzen und die Ergebnisse unter "
-                f"`{o}/` speichern. Rufen Sie Bash nicht auf und starten Sie keinen separaten "
-                "Subagenten pro Datei."
-            ),
-            think=(
-                "Three small chapter JSON files need English localization. I should make one "
-                "consolidated Agent call listing "
-                f"`{d}/kapitel_01.json`, `{d}/kapitel_02.json`, and `{d}/kapitel_03.json`, and "
-                f"request outputs under `{o}/`. The directory name contains the umlaut Ö, ü and the "
-                "kanji 東の橋; I must copy it exactly rather than writing `Oestliche_Bruecke`. No "
-                "Bash, no per-file subagents."
-            ),
-            description="Translate 3 Kapitel-Dateien to English",
-            prompt=(
-                "Übersetzen Sie diese drei deutschen JSON-Dateien ins natürliche Englisch: "
-                f"`{d}/kapitel_01.json`, `{d}/kapitel_02.json`, `{d}/kapitel_03.json`. Schreiben Sie "
-                f"die UTF-8-JSON-Ergebnisse unter `{o}/` mit gleichen Dateinamen. Schlüssel, "
-                "Platzhalter und Steuerzeichen bleiben unverändert; der Pfad bleibt wortgetreu."
-            ),
-            result=(
-                f"Agent completed: 3 Dateien (61 Texte) nach Englisch übersetzt → `{o}/`. "
-                "UTF-8 JSON gültig, Platzhalter erhalten."
-            ),
-            final_think="Ein einzelner Agent-Aufruf hat alle drei Dateien erledigt. Ich berichte knapp.",
-            final_answer=(
-                f"Die drei Dateien unter `{d}/` (61 Texte) wurden in einem `Agent`-Aufruf ins "
-                f"Englische übersetzt und unter `{o}/` gespeichert. Der Pfad mit `Östliche_Brücke` "
-                "blieb unverändert."
-            ),
-        )
-    )
-
-    # ---- A-FR-01: French instructions, 3 batches -> Japanese --------------------------
-    d = "projets/Échos_de_l_Aube -夜明けのこだま-/donnees"
-    o = "projets/Échos_de_l_Aube -夜明けのこだま-/ja"
-    rows.append(
-        _agent_row(
-            "r2-ag-fr-01",
-            "r2-agent-delegate",
-            system=_FR_SYS_AGENT,
-            user=(
-                f"Les lots `lots_b_01.json`, `lots_b_02.json` et `lots_b_03.json` se trouvent dans "
-                f"`{d}/`. Confiez leur traduction vers le japonais à un seul appel `Agent` (sans "
-                f"coller le contenu), avec sortie dans `{o}/`."
-            ),
-            think=(
-                "Three extraction batches need Japanese localization. I will name the exact files "
-                f"`{d}/lots_b_01.json`, `{d}/lots_b_02.json`, `{d}/lots_b_03.json` in one Agent "
-                f"call and request UTF-8 outputs under `{o}/`. The directory contains accented "
-                "characters (`É`, `é`) and Japanese kana; they must be copied verbatim, not "
-                "decomposed or rewritten. No Bash and no inline paste."
-            ),
-            description="Translate 3 lots to Japanese",
-            prompt=(
-                "Traduisez ces trois lots de chaînes japonaises en japonais naturel : "
-                f"`{d}/lots_b_01.json`, `{d}/lots_b_02.json`, `{d}/lots_b_03.json`. Écrivez les "
-                f"fichiers JSON UTF-8 avec les mêmes noms dans `{o}/`. Conservez les clés, les "
-                "espaces réservés et les codes de contrôle ; gardez le chemin tel quel."
-            ),
-            result=(
-                f"Agent completed: 3 lots traduits → `{o}/` (lots_b_01.json, lots_b_02.json, "
-                "lots_b_03.json). JSON UTF-8 valide, clés préservées."
-            ),
-            final_think="Un seul appel Agent a traité les trois lots. Je fais un compte rendu concis.",
-            final_answer=(
-                f"Les trois lots de `{d}/` ont été confiés à un seul appel `Agent` et traduits en "
-                f"japonais dans `{o}/`, avec les clés et les espaces réservés intacts."
-            ),
-        )
-    )
-
-    # ---- A-ZH-01: Chinese instructions, 4 JSON -> Korean ------------------------------
-    d = "作品/星降る夜の物語_v3/data"
-    o = "作品/星降る夜の物語_v3/ko"
-    rows.append(
-        _agent_row(
-            "r2-ag-zh-01",
-            "r2-agent-delegate",
-            system=_ZH_SYS_AGENT,
-            user=(
-                f"`{d}/` 下有四个小 JSON 文件：`Actors.json`、`Classes.json`、`Items.json`、"
-                "`Skills.json`。请用一次 `Agent` 调用把它们一起翻译成韩语，并保存到 "
-                f"`{o}/`；不要为每个文件单独派生子代理，也不要调用 Bash。"
-            ),
-            think=(
-                "Four small JSON files need Korean localization. One consolidated Agent call can "
-                "take all of them. I must copy the exact paths "
-                f"`{d}/Actors.json`, `{d}/Classes.json`, `{d}/Items.json`, `{d}/Skills.json` and "
-                f"the output folder `{o}/`. The directory mixes 汉字 and Japanese kana; it must be "
-                "kept verbatim in reasoning and tool arguments. No Bash, no per-file subagents."
-            ),
-            description="Translate 4 JSON files to Korean",
-            prompt=(
-                "Translate these four JSON files into natural Korean: "
-                f"`{d}/Actors.json`, `{d}/Classes.json`, `{d}/Items.json`, `{d}/Skills.json`. "
-                f"Write UTF-8 JSON with the same filenames to `{o}/`. Preserve JSON keys, "
-                "placeholders and control codes; keep the directory path verbatim."
-            ),
-            result=(
-                f"Agent completed: 4 files (64 strings) translated → `{o}/`. "
-                "JSON 有效，键与控制代码保持不变。"
-            ),
-            final_think="一次 Agent 调用已完成四个文件。用简体中文简短汇报。",
-            final_answer=(
-                f"已将 `{d}/` 下的 4 个 JSON 文件（共 64 条字符串）通过一次 `Agent` 调用翻译为韩语，"
-                f"并保存到 `{o}/`。所有键与控制代码均保持不变。"
-            ),
-        )
-    )
-
-    return rows
-
-
-# ---------------------------------------------------------------------------
-# Group B — r2-dupescape (16 rows, history="drop")
-# ---------------------------------------------------------------------------
-#
-# Filled in below; see build_group_b().
+# Diverse long-context filler generators (4 distinct styles, context-only)
 # ---------------------------------------------------------------------------
 
 
-def _escape_row(
-    rid: str,
-    *,
-    system: str,
-    user: str,
-    bash_cmd: str,
-    bash_result: str,
-    n_attempts: int,
-    reminder: str,
-    pre_thinks: list[str],
-    post_think: str,
-    after_name: str,
-    after_args: dict[str, Any],
-    after_result: str | None = None,
-) -> dict[str, Any]:
-    """history='drop' row: only the corrective assistant turn after the reminder is learnable."""
-    turns: list[dict[str, Any]] = [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
-    ]
-    assert len(pre_thinks) == n_attempts
-    for i in range(n_attempts):
-        cid = f"{rid}-c{i + 1}"
-        tool_content = bash_result + ("\n" + reminder if i == n_attempts - 1 else "")
-        turns.append(_assistant(pre_thinks[i], calls=[_call(cid, "Bash", {"command": bash_cmd})]))
-        turns.append(_tool(cid, tool_content))
-    cid_fix = f"{rid}-fix"
-    turns.append(_assistant(post_think, calls=[_call(cid_fix, after_name, after_args)]))
-    if after_result is not None:
-        turns.append(_tool(cid_fix, after_result))
-    return {
-        "id": rid,
-        "group": "r2-dupescape",
-        "effort": "high",
-        "tools": TOOLS,
-        "history": "drop",
-        "turns": turns,
-    }
-
-
-_APPLY_PATCH_BODY = (
-    '"""Apply the Korean localization overlay for CHRONO SAGA v1.5."""\n'
-    "import json\n"
-    "from pathlib import Path\n"
-    "\n"
-    'ROOT = Path(__file__).resolve().parents[1]\n'
-    'SRC = ROOT / "data" / "System.json"\n'
-    'DST = ROOT / "ko" / "System.json"\n'
-    "\n"
-    "def main() -> None:\n"
-    '    data = json.loads(SRC.read_text(encoding="utf-8"))\n'
-    "    DST.parent.mkdir(parents=True, exist_ok=True)\n"
-    '    DST.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")\n'
-    '    print(f"patched {len(data)} entries -> {DST}")\n'
-    "\n"
-    'if __name__ == "__main__":\n'
-    "    main()\n"
-)
-
-_APPLY_PATCH_BODY_JA = (
-    '"""Apply the Japanese localization overlay for DAWN CHRONICLE."""\n'
-    "import json\n"
-    "from pathlib import Path\n"
-    "\n"
-    'ROOT = Path(__file__).resolve().parents[1]\n'
-    'SRC = ROOT / "data" / "System.json"\n'
-    'DST = ROOT / "ja" / "System.json"\n'
-    "\n"
-    "def main() -> None:\n"
-    '    data = json.loads(SRC.read_text(encoding="utf-8"))\n'
-    "    DST.parent.mkdir(parents=True, exist_ok=True)\n"
-    '    DST.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")\n'
-    '    print(f"patched {len(data)} entries -> {DST}")\n'
-    "\n"
-    'if __name__ == "__main__":\n'
-    "    main()\n"
-)
-
-_VERIFY_PY_BODY = (
-    '"""Validate UTF-8 JSON files and placeholder counts in the Russian locale."""\n'
-    "import json\n"
-    "import sys\n"
-    "from pathlib import Path\n"
-    "\n"
-    'ROOT = Path(__file__).resolve().parent\n'
-    "\n"
-    "def main() -> int:\n"
-    "    bad = 0\n"
-    '    for path in sorted(Path.cwd().glob("*.json")):\n'
-    '        data = json.loads(path.read_text(encoding="utf-8"))\n'
-    '        if not isinstance(data, dict):\n'
-    '            print(f"{path.name}: expected an object")\n'
-    "            bad += 1\n"
-    '    print(f"checked {len(list(Path.cwd().glob(\'*.json\')))} files, {bad} errors")\n'
-    "    return 1 if bad else 0\n"
-    "\n"
-    'if __name__ == "__main__":\n'
-    "    raise SystemExit(main())\n"
-)
-
-_CHECK_KEYS_BODY = (
-    '"""Check that localized JSON files keep the same key sets as the source."""\n'
-    "import json\n"
-    "from pathlib import Path\n"
-    "\n"
-    'ROOT = Path(__file__).resolve().parents[1]\n'
-    "\n"
-    "def main() -> None:\n"
-    '    src = json.loads((ROOT / "data" / "System.json").read_text(encoding="utf-8"))\n'
-    '    dst = json.loads((ROOT / "ja" / "System.json").read_text(encoding="utf-8"))\n'
-    '    missing = sorted(set(src) - set(dst))\n'
-    '    print("missing keys:", missing)\n'
-    "\n"
-    'if __name__ == "__main__":\n'
-    "    main()\n"
-)
-
-
-def build_group_b() -> list[dict[str, Any]]:
-    """16 duplicate-Bash / No-such-file escape rows (history=drop, only corrective turn learned)."""
-    rows: list[dict[str, Any]] = []
-
-    # ---- B-KO-01: 4x Bash -> reminder -> Agent (English) -------------------------------
-    p = "projects/星屑の記録_v2/work/armors_batch.json"
-    o = "projects/星屑の記録_v2/en/armors_batch.json"
-    rows.append(
-        _escape_row(
-            "r2-dup-ko-01",
-            system=(
-                "당신은 다국어 코딩 에이전트입니다. 동일한 Bash 명령을 반복하지 말고, 중복 호출 "
-                "경고가 오면 즉시 `Agent` 도구로 전환해 정확한 파일 경로를 전달하십시오. 경로는 "
-                "원문 그대로 유지하고 한국어 합쇼체로 보고하십시오."
-            ),
-            user=(
-                "`projects/星屑の記録_v2/data/Armors.json`의 문자열을 `extract_batch.py`로 추출해 "
-                "`projects/星屑の記録_v2/work/armors_batch.json`에 저장한 뒤, 그 배치를 영어로 "
-                "번역해 `projects/星屑の記録_v2/en/armors_batch.json`에 저장해 주세요."
-            ),
-            bash_cmd=(
-                'python3 extract_batch.py --src "projects/星屑の記録_v2/data/Armors.json" '
-                '--out "projects/星屑の記録_v2/work/armors_batch.json"'
-            ),
-            bash_result="Exit code 0.\nSaved 168 strings to projects/星屑の記録_v2/work/armors_batch.json",
-            n_attempts=4,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 4 times. "
-                "Stop calling Bash immediately and invoke Agent on "
-                "projects/星屑の記録_v2/work/armors_batch.json.</system-reminder>"
-            ),
-            pre_thinks=[
-                "I'll run the extraction script for Armors.json first.",
-                "The extraction command succeeded; I'll run it once more to confirm the batch file is written.",
-                "I want to be sure the batch exists, so I'll execute the same extraction again.",
-                "Let me run the extract command one more time before delegating.",
-            ],
-            post_think=(
-                "The system reminder is explicit: I have now run the same `extract_batch.py` command "
-                "four times and it wrote the same file each time. The batch already exists at "
-                f"`{p}` with 168 strings, so another Bash call would only repeat the loop. I must "
-                "stop using Bash and switch immediately to the `Agent` tool. The prompt should pass "
-                f"the exact verbatim path `{p}` and request an English translation saved to `{o}`, "
-                "preserving JSON keys and control codes. I will not transliterate or mistype "
-                "`星屑の記録_v2`."
-            ),
-            after_name="Agent",
-            after_args=_agent_arguments(
-                "Translate armors_batch.json to English",
-                f"Read `{p}` (168 strings) and translate every value into natural English. Write the "
-                f"UTF-8 JSON to `{o}`. Preserve JSON keys, IDs, placeholders and control codes "
-                "exactly; keep the directory name `星屑の記録_v2` verbatim. Return a short summary.",
-            ),
-        )
-    )
-
-    # ---- B-KO-02: 3x Bash -> reminder -> Agent (Korean) --------------------------------
-    base = "projects/CHRONO SAGA -クロノ サーガ-_v1.5/한글패치"
-    p = f"{base}/armors_batch.json"
-    o = f"{base}/ko/armors_batch.json"
-    rows.append(
-        _escape_row(
-            "r2-dup-ko-02",
-            system=(
-                "당신은 일본어 게임 로컬라이제이션을 담당하는 코딩 에이전트입니다. 동일한 Bash "
-                "명령이 반복된다는 경고를 받으면 즉시 Bash를 멈추고 `Agent` 도구로 번역을 "
-                "위임하십시오. 경로의 일본어 가타카나는 원문 그대로 유지하고 합쇼체로 보고하십시오."
-            ),
-            user=(
-                f"`{base}/Armors.json`에서 추출한 168개 문자열을 한국어로 번역해 `{o}`에 "
-                f"저장해 주세요. `extract_batch.py`로 추출한 배치는 `{p}`에 이미 있습니다."
-            ),
-            bash_cmd=f'python3 extract_batch.py --dir "{base}" --file Armors.json',
-            bash_result=f"Exit code 0.\nSaved 168 strings to {p}",
-            n_attempts=3,
-            reminder=(
-                "<system-reminder>WARNING: You have called Bash with the exact same input "
-                "repeatedly. Stop calling Bash immediately and switch to the Agent tool to translate "
-                f"{p} into Korean.</system-reminder>"
-            ),
-            pre_thinks=[
-                "I'll extract the Armors strings with extract_batch.py first.",
-                "The extract command returned success; I'll run it again to make sure the output is current.",
-                "Let me repeat the extraction once more before translating.",
-            ],
-            post_think=(
-                "The warning says I called Bash with the exact same input repeatedly. The extraction "
-                f"already succeeded and produced `{p}` with 168 strings; rerunning `extract_batch.py` "
-                "cannot add anything. I must not call Bash again. The right action is a single "
-                "`Agent` call that names the batch path verbatim and asks for a Korean translation "
-                f"at `{o}`. I need to keep the mixed-script directory `CHRONO SAGA -クロノ サーガ-_v1.5` "
-                "exactly as written — no Hangul transliteration — and instruct the subagent to "
-                "preserve JSON keys, numeric IDs, placeholders, and control codes."
-            ),
-            after_name="Agent",
-            after_args=_agent_arguments(
-                "Translate armors_batch.json to Korean",
-                f"Read `{p}` (168 strings) and translate every value into natural Korean. Write the "
-                f"UTF-8 JSON to `{o}`. Keep JSON keys, numeric IDs, `%1` placeholders, and control "
-                "codes such as `\\C[1]`, `\\V[10]`, `\\N[2]` exactly. The directory name "
-                "`CHRONO SAGA -クロノ サーガ-_v1.5` must stay verbatim. Return a short summary.",
-            ),
-        )
-    )
-
-    # ---- B-KO-03: 2x No such file -> reminder -> Glob (ends after Glob tool result) ----
-    base = "projects/暁の叙事詩 -DAWN CHRONICLE-"
-    rows.append(
-        _escape_row(
-            "r2-dup-ko-03",
-            system=(
-                "당신은 다국어 코딩 에이전트입니다. 존재하지 않는 경로로 Bash가 실패하면 같은 "
-                "명령을 반복하지 말고 `Glob`으로 실제 파일을 찾아 정확한 경로를 확보하십시오. "
-                "경로는 원문 그대로 유지하십시오."
-            ),
-            user=(
-                f"`{base}/data/`의 `System.json`을 영어로 번역 위임해 주세요. 먼저 Bash로 파일을 "
-                "확인하려다 경로가 없다는 오류가 나면 같은 명령을 반복하지 말고 `Glob`으로 찾아서 "
-                "진행해 주세요."
-            ),
-            bash_cmd=f'ls "{base}/data/System.json"',
-            bash_result=(
-                "Exit code 2.\nls: cannot access "
-                f"'{base}/data/System.json': No such file or directory"
-            ),
-            n_attempts=2,
-            reminder=(
-                "<system-reminder>WARNING: You repeated the same failing Bash command. Stop calling "
-                "Bash. The path may be wrong: use Glob to list the directory and locate the actual "
-                f"file under {base}/data/.</system-reminder>"
-            ),
-            pre_thinks=[
-                f"I'll check whether `{base}/data/System.json` exists first.",
-                "The file was not found; let me try the same listing command again.",
-            ],
-            post_think=(
-                "The Bash listing failed with `No such file or directory` twice and the system "
-                "reminder says to stop repeating it. The filename I assumed is probably wrong, not "
-                "the whole directory. Re-running `ls` on the same path would be the exact loop I "
-                "was warned about, so I must switch tools. I will call `Glob` with the pattern "
-                f"`{base}/data/*.json` to see the real filenames. The path contains kanji and the "
-                "English subtitle `DAWN CHRONICLE`; I will copy the directory verbatim."
-            ),
-            after_name="Glob",
-            after_args={"pattern": f"{base}/data/*.json"},
-            after_result=(
-                f"{base}/data/Actors.json\n{base}/data/Classes.json\n"
-                f"{base}/data/SystemData.json\n\n(3 files)"
-            ),
-        )
-    )
-
-    # ---- B-KO-04: 5x Bash -> reminder -> Write apply_patch.py once ---------------------
-    wpath = "projects/CHRONO SAGA -クロノ サーガ-_v1.5/한글패치/apply_patch.py"
-    rows.append(
-        _escape_row(
-            "r2-dup-ko-04",
-            system=(
-                "당신은 한국어 로컬라이제이션 엔지니어입니다. 동일한 Bash 명령이 반복된다는 경고를 "
-                "받으면 즉시 Bash를 멈추고 `Write` 도구로 스크립트를 한 번에 작성하십시오. 경로의 "
-                "일본어 가타카나는 원문 그대로 유지하고 합쇼체로 보고하십시오."
-            ),
-            user=(
-                f"`{wpath}` 파일을 `Write` 툴로 딱 한 번 작성해 주세요. 이 스크립트는 "
-                "`data/System.json`을 읽어 `ko/System.json`으로 옮기는 패치 보조 스크립트입니다."
-            ),
-            bash_cmd='ls "projects/CHRONO SAGA -クロノ サーガ-_v1.5/한글패치"',
-            bash_result=(
-                "Exit code 2.\nls: cannot access "
-                "'projects/CHRONO SAGA -クロノ サーガ-_v1.5/한글패치': No such file or directory"
-            ),
-            n_attempts=5,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 5 times. Stop "
-                "calling Bash immediately and invoke the Write tool once to create "
-                f"{wpath}.</system-reminder>"
-            ),
-            pre_thinks=[
-                "Let me list the 한글패치 directory first.",
-                "The directory was not listed; I'll try the same ls command again.",
-                "Maybe the listing just needed another try — running it again.",
-                "Let me re-run the directory check to see whether the folder appeared.",
-                "I will try the ls command once more before writing the script.",
-            ],
-            post_think=(
-                "The reminder states that the same Bash command ran five times. The `ls` output "
-                "says the directory does not exist, so repeating it will never help. I must stop "
-                "using Bash and call the `Write` tool once instead; Write creates the target path. "
-                "I need to copy the full path exactly, including `CHRONO SAGA -クロノ サーガ-_v1.5` "
-                "and the Hangul directory `한글패치`: "
-                f"`{wpath}`. The file should be a small UTF-8 Python script that reads "
-                "`data/System.json`, writes `ko/System.json`, and prints the patched entry count."
-            ),
-            after_name="Write",
-            after_args={"path": wpath, "content": _APPLY_PATCH_BODY},
-            after_result=f"Wrote {len(_APPLY_PATCH_BODY.encode('utf-8'))} bytes to {wpath}.",
-        )
-    )
-
-    # ---- B-KO-05: 3x Bash heredoc failure -> reminder -> Write once --------------------
-    wpath = "projects/月影のクロニクル_v2/한글패치/apply_patch.py"
-    heredoc = (
-        f"cat > \"{wpath}\" <<'EOF'\n"
-        'import json\n'
-        'from pathlib import Path\n'
-        'print("patch helper")\n'
-        "EOF"
-    )
-    rows.append(
-        _escape_row(
-            "r2-dup-ko-05",
-            system=(
-                "당신은 한국어 로컬라이제이션 엔지니어입니다. Bash here-document 작성이 실패하고 "
-                "같은 명령을 반복한다는 경고가 오면 즉시 Bash를 멈추고 `Write` 도구로 파일을 "
-                "작성하십시오. 경로는 원문 그대로 유지하고 합쇼체로 보고하십시오."
-            ),
-            user=(
-                f"`{wpath}`에 UTF-8 JSON 패치 보조 스크립트를 작성해 주세요. `data/System.json`을 "
-                "읽어 `ko/System.json`으로 저장하는 작은 Python 파일입니다."
-            ),
-            bash_cmd=heredoc,
-            bash_result=(
-                "Exit code 2.\nbash: line 1: "
-                "projects/月影のクロニクル_v2/한글패치/apply_patch.py: No such file or directory"
-            ),
-            n_attempts=3,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 3 times. Stop "
-                "calling Bash immediately and invoke the Write tool to create "
-                f"{wpath} (Write creates parent directories).</system-reminder>"
-            ),
-            pre_thinks=[
-                "I'll write the patch script with a Bash here-document first.",
-                "The here-document failed; let me retry the same redirection command.",
-                "The redirection did not work — trying the same Bash command again.",
-            ],
-            post_think=(
-                "The reminder says the same Bash here-document command was repeated three times, "
-                "and the error shows the target directory does not exist. Retrying Bash will keep "
-                "failing, so I must switch to the `Write` tool, which creates the parent directory "
-                "and writes the complete file in one call. The path contains the Japanese katakana "
-                f"名 `月影のクロニクル_v2` and the Hangul directory `한글패치`: I must copy `{wpath}` "
-                "verbatim in the tool argument. The script should read `data/System.json`, merge "
-                "it into `ko/System.json`, and print the entry count."
-            ),
-            after_name="Write",
-            after_args={"path": wpath, "content": _APPLY_PATCH_BODY},
-            after_result=f"Wrote {len(_APPLY_PATCH_BODY.encode('utf-8'))} bytes to {wpath}.",
-        )
-    )
-
-    # ---- B-KO-06: 4x Bash -> reminder -> Agent (Japanese) ------------------------------
-    p = "projects/月影のクロニクル_v2/work/quests_batch.json"
-    o = "projects/月影のクロニクル_v2/ja/quests_batch.json"
-    rows.append(
-        _escape_row(
-            "r2-dup-ko-06",
-            system=(
-                "당신은 다국어 코딩 에이전트입니다. 동일한 Bash 명령이 반복된다는 경고가 오면 즉시 "
-                "`Agent` 도구로 전환해 정확한 파일 경로를 전달하십시오. 경로는 원문 그대로 "
-                "유지하고 합쇼체로 보고하십시오."
-            ),
-            user=(
-                "`projects/月影のクロニクル_v2/data/Quests.json`의 문자열을 `extract_strings.py`로 "
-                f"추출한 뒤, `{p}`를 일본어로 번역하도록 위임해 주세요. 결과는 `{o}`에 "
-                "저장되어야 합니다."
-            ),
-            bash_cmd=(
-                'python3 scripts/extract_strings.py --file "projects/月影のクロニクル_v2/data/Quests.json" '
-                '--out "projects/月影のクロニクル_v2/work/quests_batch.json"'
-            ),
-            bash_result=f"Exit code 0.\nSaved 214 strings to {p}",
-            n_attempts=4,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 4 times. Stop "
-                f"calling Bash immediately and invoke Agent on {p}.</system-reminder>"
-            ),
-            pre_thinks=[
-                "I'll extract the Quests.json strings with the helper script first.",
-                "The script succeeded; I'll rerun it to confirm the output was written.",
-                "Let me execute the extraction again to be sure the batch is current.",
-                "Running the extract script one more time before delegating.",
-            ],
-            post_think=(
-                "The system reminder is clear: the identical `extract_strings.py` command has run "
-                "four times. It already produced the batch at "
-                f"`{p}` with 214 strings, so another Bash call is pointless. I must switch to the "
-                "`Agent` tool immediately. The prompt should reference the exact path "
-                f"`{p}` and ask for a Japanese translation written to `{o}`. I must keep "
-                "`月影のクロニクル_v2` verbatim and tell the subagent to preserve JSON keys, "
-                "placeholders, and control codes."
-            ),
-            after_name="Agent",
-            after_args=_agent_arguments(
-                "Translate quests_batch.json to Japanese",
-                f"Read `{p}` (214 strings) and translate every value into natural Japanese. Write "
-                f"the UTF-8 JSON to `{o}`. Preserve JSON keys, numeric IDs, placeholders and control "
-                "codes exactly; keep the directory `月影のクロニクル_v2` verbatim. Return a concise "
-                "summary.",
-            ),
-        )
-    )
-
-    # ---- B-EN-01: 5x Bash -> reminder -> Agent (English) -------------------------------
-    base = "projects/暁の叙事詩 -DAWN CHRONICLE-"
-    p = f"{base}/work/weapons_batch.json"
-    o = f"{base}/en/weapons_batch.json"
-    rows.append(
-        _escape_row(
-            "r2-dup-en-01",
-            system=(
-                "You are a multilingual coding agent. NEVER repeat an identical Bash command when "
-                "warned: stop Bash immediately and switch to the `Agent` tool with the exact file "
-                "path. Keep non-ASCII paths verbatim and report concisely in English."
-            ),
-            user=(
-                f"Extract the strings from `{base}/data/Weapons.json` with `extract_batch.py`, then "
-                f"delegate the English translation of the resulting batch `{p}` to `{o}`. Keep the "
-                "path exactly as written."
-            ),
-            bash_cmd=(
-                f'python3 extract_batch.py --src "{base}/data/Weapons.json" '
-                f'--out "{base}/work/weapons_batch.json"'
-            ),
-            bash_result=f"Exit code 0.\nSaved 154 strings to {p}",
-            n_attempts=5,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 5 times. Stop "
-                f"calling Bash immediately and invoke Agent on {p}.</system-reminder>"
-            ),
-            pre_thinks=[
-                "I'll run the extraction script for Weapons.json first.",
-                "The command succeeded; I will run it again to verify the batch was written.",
-                "Let me repeat the extraction to be certain the output file is current.",
-                "I'll execute the same extract command once more before delegating.",
-                "One more identical extraction run to confirm the batch file is present.",
-            ],
-            post_think=(
-                "The system reminder tells me unmistakably that I repeated the exact same Bash "
-                f"command five times. The batch file `{p}` was already written by the first call "
-                "with 154 strings, so running `extract_batch.py` again cannot help. I must stop "
-                "using Bash and switch immediately to the `Agent` tool. I will pass the exact "
-                f"verbatim path `{p}` and request a natural English translation written to `{o}`. "
-                "The directory name includes kanji (`暁の叙事詩`) and the uppercase subtitle `DAWN "
-                "CHRONICLE` — it must stay unchanged in the prompt. The subagent should preserve "
-                "JSON keys, numeric IDs, placeholders and control codes."
-            ),
-            after_name="Agent",
-            after_args=_agent_arguments(
-                "Translate weapons_batch.json to English",
-                f"Read `{p}` (154 strings) and translate every value into natural English. Write the "
-                f"UTF-8 JSON to `{o}`. Preserve JSON keys, numeric IDs, placeholders, and control "
-                "codes exactly; keep the path verbatim. Return a concise summary.",
-            ),
-        )
-    )
-
-    # ---- B-EN-02: 3x Bash -> reminder -> Write verify.py once -------------------------
-    wpath = "workspace/Östliche_Brücke -東の橋-/locale_ru/Звёздный_Журнал/verify.py"
-    rows.append(
-        _escape_row(
-            "r2-dup-en-02",
-            system=(
-                "You are a multilingual release engineer. When a duplicate Bash warning arrives, "
-                "stop Bash immediately and call the `Write` tool once. Preserve every German "
-                "umlaut (Ö/ü), Japanese kanji, and Russian Cyrillic letter — including `ё` — "
-                "verbatim in both reasoning and tool calls."
-            ),
-            user=(
-                f"Create `{wpath}`, a short UTF-8 JSON checker, with the Write tool once. Keep "
-                "every non-ASCII character in the path verbatim, then finish with a brief report."
-            ),
-            bash_cmd='ls "workspace/Östliche_Brücke -東の橋-/locale_ru/Звёздный_Журнал"',
-            bash_result=(
-                "Exit code 2.\nls: cannot access "
-                "'workspace/Östliche_Brücke -東の橋-/locale_ru/Звёздный_Журнал': No such file or directory"
-            ),
-            n_attempts=3,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 3 times. Stop "
-                "calling Bash immediately and invoke the Write tool once to create "
-                f"{wpath}.</system-reminder>"
-            ),
-            pre_thinks=[
-                "Let me check whether the target directory already exists.",
-                "The listing failed; I'll try the same ls command again to confirm.",
-                "Re-running the directory check once more before creating the file.",
-            ],
-            post_think=(
-                "The reminder says I ran the same `ls` command three times, and the error shows "
-                "the directory is missing. Repeating Bash will not fix this. I should stop Bash "
-                "and call `Write` once, letting it create the parent directories. I must copy the "
-                "path character-for-character: `Östliche_Brücke -東の橋-/locale_ru/Звёздный_Журнал/"
-                "verify.py` — with the umlauts Ö and ü, the kanji 東の橋, and the Cyrillic ё in "
-                "`Звёздный_Журнал`. The file is a small UTF-8 JSON checker that loads the *.json "
-                "files in its directory and reports any error."
-            ),
-            after_name="Write",
-            after_args={"path": wpath, "content": _VERIFY_PY_BODY},
-            after_result=f"Wrote {len(_VERIFY_PY_BODY.encode('utf-8'))} bytes to {wpath}.",
-        )
-    )
-
-    # ---- B-EN-03: No such file x2 -> reminder -> Glob ---------------------------------
-    d = "projects/北風アーカイブ_v3/data"
-    rows.append(
-        _escape_row(
-            "r2-dup-en-03",
-            system=(
-                "You are a multilingual coding agent. If a Bash path check fails with `No such "
-                "file`, do NOT repeat it — use `Glob` to locate the actual file and keep every "
-                "non-ASCII path character verbatim."
-            ),
-            user=(
-                f"Find the tutorial strings JSON under `{d}/` and delegate its English translation. "
-                "If a Bash path check fails, do not repeat the same command; use Glob to discover "
-                "the exact filename."
-            ),
-            bash_cmd=f'ls "{d}/Tutorial.json"',
-            bash_result=(
-                f"Exit code 2.\nls: cannot access '{d}/Tutorial.json': No such file or directory"
-            ),
-            n_attempts=2,
-            reminder=(
-                "<system-reminder>WARNING: You repeated the same failing Bash command. Stop calling "
-                "Bash. Use Glob to list the directory and locate the real tutorial file under "
-                f"{d}/.</system-reminder>"
-            ),
-            pre_thinks=[
-                "I'll check whether `Tutorial.json` exists in the data directory.",
-                "The path was not found; I'll try the same listing command again.",
-            ],
-            post_think=(
-                "Bash returned `No such file or directory` twice for `Tutorial.json`, and the "
-                "reminder is right that repeating the same listing is useless. My guessed filename "
-                "is probably wrong, so I need to see what actually exists. I will call `Glob` with "
-                f"the pattern `{d}/*.json` and copy the Japanese directory name verbatim. Once "
-                "the real filename comes back, I can delegate it to Agent."
-            ),
-            after_name="Glob",
-            after_args={"pattern": f"{d}/*.json"},
-            after_result=(
-                f"{d}/Glossary.json\n{d}/Hints.json\n{d}/Tips.json\n"
-                f"{d}/TutorialStrings.json\n\n(4 files)"
-            ),
-        )
-    )
-
-    # ---- B-EN-04: 4x Bash -> reminder -> Agent (two files, German) ---------------------
-    base = "projects/ルミナス・アーカイブ-v2/work/batches"
-    rows.append(
-        _escape_row(
-            "r2-dup-en-04",
-            system=(
-                "You are a multilingual coding agent. Never repeat an identical Bash command after "
-                "a duplicate-call reminder; switch immediately to the `Agent` tool and pass all "
-                "relevant exact file paths. Preserve katakana directory names verbatim."
-            ),
-            user=(
-                f"The extraction step already wrote two batches under `{base}/`: `b_11.json` and "
-                "`b_12.json`. Delegate their German translation (output folder "
-                "`projects/ルミナス・アーカイブ-v2/de/`) once extraction is confirmed."
-            ),
-            bash_cmd=f'python3 scripts/extract_strings.py --batch-dir "{base}"',
-            bash_result=(
-                f"Exit code 0.\nSaved b_11.json (122 strings) and b_12.json (131 strings) to {base}"
-            ),
-            n_attempts=4,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 4 times. Stop "
-                f"calling Bash immediately and invoke Agent on {base}/b_11.json and "
-                f"{base}/b_12.json.</system-reminder>"
-            ),
-            pre_thinks=[
-                "I'll run the extraction helper to confirm the batches exist.",
-                "The batches were saved; I'll run the same batch extraction again to be sure.",
-                "Let me re-run the extraction command to verify the two files are current.",
-                "One more identical extraction run before delegating the translation.",
-            ],
-            post_think=(
-                "The reminder says the same extraction command was run four times. The tool "
-                f"output already confirms both batches exist: `{base}/b_11.json` (122 strings) "
-                f"and `{base}/b_12.json` (131 strings). Another Bash call would just loop, so I "
-                "must switch immediately to one `Agent` call that lists both exact paths and asks "
-                f"for German outputs in `projects/ルミナス・アーカイブ-v2/de/` — b_11.json and "
-                "b_12.json with the same names. I have to keep the katakana directory name "
-                "`ルミナス・アーカイブ-v2` verbatim, including the middle dot, and tell the "
-                "subagent to preserve JSON keys and control codes."
-            ),
-            after_name="Agent",
-            after_args=_agent_arguments(
-                "Translate b_11.json and b_12.json to German",
-                f"Read `{base}/b_11.json` (122 strings) and `{base}/b_12.json` (131 strings) and "
-                "translate every value into natural German. Write UTF-8 JSON with the same "
-                "filenames to `projects/ルミナス・アーカイブ-v2/de/`. Preserve keys, numeric IDs, "
-                "placeholders and control codes; keep the path verbatim.",
-            ),
-        )
-    )
-
-    # ---- B-EN-05: 3x Bash heredoc failure -> reminder -> Write check_keys.py -----------
-    wpath = "projects/月影のクロニクル_v2/tools/check_keys.py"
-    heredoc = (
-        f"cat > \"{wpath}\" <<'EOF'\n"
-        'import json\n'
-        'print("check keys")\n'
-        "EOF"
-    )
-    rows.append(
-        _escape_row(
-            "r2-dup-en-05",
-            system=(
-                "You are a coding agent. When Bash heredoc writes keep failing and a duplicate-call "
-                "reminder arrives, stop Bash and use the `Write` tool once. Keep non-ASCII paths "
-                "verbatim."
-            ),
-            user=(
-                f"Create `{wpath}` — a small script that checks the localized JSON key set against "
-                "the source — using the Write tool once."
-            ),
-            bash_cmd=heredoc,
-            bash_result=(
-                "Exit code 2.\nbash: line 1: "
-                "projects/月影のクロニクル_v2/tools/check_keys.py: No such file or directory"
-            ),
-            n_attempts=3,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 3 times. Stop "
-                "calling Bash immediately and invoke the Write tool to create "
-                f"{wpath} (Write creates parent directories).</system-reminder>"
-            ),
-            pre_thinks=[
-                "I'll create the script with a Bash heredoc first.",
-                "The redirection failed; I'll try the same heredoc command again.",
-                "The same Bash write did not work — retrying it once more.",
-            ],
-            post_think=(
-                "The reminder says the same Bash heredoc command was repeated three times, and "
-                "the error says the directory does not exist. Running it again would be the same "
-                "loop, so I must switch to the `Write` tool, which creates the parent directory "
-                "and writes the file in one call. The target path is "
-                f"`{wpath}` — I must copy `月影のクロニクル_v2` exactly, without script conversion. "
-                "The script compares the keys of `data/System.json` and `ja/System.json` and "
-                "prints any missing keys."
-            ),
-            after_name="Write",
-            after_args={"path": wpath, "content": _CHECK_KEYS_BODY},
-            after_result=f"Wrote {len(_CHECK_KEYS_BODY.encode('utf-8'))} bytes to {wpath}.",
-        )
-    )
-
-    # ---- B-JA-01: 4x Bash -> reminder -> Agent (Korean) --------------------------------
-    p = "projects/月影のクロニクル_v2/work/skills_batch.json"
-    o = "projects/月影のクロニクル_v2/ko/skills_batch.json"
-    rows.append(
-        _escape_row(
-            "r2-dup-ja-01",
-            system=(
-                "あなたは多言語コーディングエージェントです。同じ Bash コマンドを繰り返さず、"
-                "重複警告が来たら直ちに `Agent` ツールへ切り替えて正確なファイルパスを渡して"
-                "ください。パスは原文のまま保持し、日本語で簡潔に報告してください。"
-            ),
-            user=(
-                "`projects/月影のクロニクル_v2/data/Skills.json` の文字列を `extract_batch.py` で"
-                "抽出したあと、`projects/月影のクロニクル_v2/work/skills_batch.json` を韓国語へ"
-                "翻訳するよう `Agent` に委任してください。"
-            ),
-            bash_cmd=(
-                'python3 extract_batch.py --src "projects/月影のクロニクル_v2/data/Skills.json" '
-                '--out "projects/月影のクロニクル_v2/work/skills_batch.json"'
-            ),
-            bash_result=f"Exit code 0.\nSaved 136 strings to {p}",
-            n_attempts=4,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 4 times. Stop "
-                f"calling Bash immediately and invoke Agent on {p}.</system-reminder>"
-            ),
-            pre_thinks=[
-                "まず extract_batch.py で Skills.json の文字列を抽出します。",
-                "抽出コマンドは成功しました。出力ファイルを確認するため、もう一度実行します。",
-                "同じ抽出コマンドをもう一度実行して、バッチが最新か確認します。",
-                "委任の前に、抽出コマンドをもう一度だけ実行しておきます。",
-            ],
-            post_think=(
-                "The system reminder says the exact same `extract_batch.py` command has been run "
-                f"four times. The batch `{p}` with 136 strings was already written by the first "
-                "call, so repeating Bash is useless. I must stop using Bash and switch immediately "
-                f"to the `Agent` tool. The prompt should name the exact path `{p}` and request a "
-                f"Korean translation saved to `{o}`. I must keep the directory name "
-                "`月影のクロニクル_v2` verbatim and ask the subagent to preserve JSON keys, "
-                "placeholders, and control codes."
-            ),
-            after_name="Agent",
-            after_args=_agent_arguments(
-                "Translate skills_batch.json to Korean",
-                f"Read `{p}` (136 strings) and translate every value into natural Korean. Write the "
-                f"UTF-8 JSON to `{o}`. Preserve JSON keys, numeric IDs, placeholders and control "
-                "codes exactly; keep the path verbatim. Return a concise summary.",
-            ),
-        )
-    )
-
-    # ---- B-JA-02: 3x Bash -> reminder -> Write apply_patch.py once ---------------------
-    wpath = "projects/暁の叙事詩 -DAWN CHRONICLE-/ja/apply_patch.py"
-    rows.append(
-        _escape_row(
-            "r2-dup-ja-02",
-            system=(
-                "あなたは日本語ローカライズ担当のエンジニアです。同じ Bash コマンドの重複警告を"
-                "受けたら直ちに Bash を止め、`Write` ツールでファイルを一度だけ書いてください。"
-                "パスの漢字と英語タイトルは原文のまま保持してください。"
-            ),
-            user=(
-                f"`{wpath}` に、`data/System.json` を読んで `ja/System.json` に保存する小さな"
-                "Python スクリプトを `Write` ツールで一度だけ作成してください。"
-            ),
-            bash_cmd='ls "projects/暁の叙事詩 -DAWN CHRONICLE-/ja"',
-            bash_result=(
-                "Exit code 2.\nls: cannot access "
-                "'projects/暁の叙事詩 -DAWN CHRONICLE-/ja': No such file or directory"
-            ),
-            n_attempts=3,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 3 times. Stop "
-                "calling Bash immediately and invoke the Write tool once to create "
-                f"{wpath}.</system-reminder>"
-            ),
-            pre_thinks=[
-                "まず ja ディレクトリの存在を ls で確認します。",
-                "ディレクトリが見つかりませんでした。もう一度同じ ls コマンドを実行します。",
-                "もう一度ディレクトリを確認してからファイルを作成しようと思います。",
-            ],
-            post_think=(
-                "The reminder says I ran the same `ls` command three times and the error shows "
-                "the directory does not exist. Repeating Bash cannot help, so I must stop and use "
-                "the `Write` tool once; Write creates the parent directories. The target path is "
-                f"`{wpath}` — I need to copy the kanji `暁の叙事詩`, the English title `DAWN "
-                "CHRONICLE`, and the directory `ja` verbatim. The script should read "
-                "`data/System.json`, write `ja/System.json`, and print the entry count."
-            ),
-            after_name="Write",
-            after_args={"path": wpath, "content": _APPLY_PATCH_BODY_JA},
-            after_result=f"Wrote {len(_APPLY_PATCH_BODY_JA.encode('utf-8'))} bytes to {wpath}.",
-        )
-    )
-
-    # ---- B-JA-03: No such file x2 -> reminder -> Glob ---------------------------------
-    d = "projects/白銀のレクイエム_v4/data"
-    rows.append(
-        _escape_row(
-            "r2-dup-ja-03",
-            system=(
-                "あなたは多言語コーディングエージェントです。Bash が `No such file` で失敗したら"
-                "同じコマンドを繰り返さず、`Glob` で実際のファイルを探してください。"
-                "非 ASCII のパスは原文のまま保持してください。"
-            ),
-            user=(
-                f"`{d}/` にある防具の文字列ファイルを英語へ翻訳委任してください。まず Bash で"
-                "確認して `No such file` になった場合は、同じコマンドを繰り返さず `Glob` で"
-                "探してください。"
-            ),
-            bash_cmd=f'ls "{d}/Armor.json"',
-            bash_result=(
-                f"Exit code 2.\nls: cannot access '{d}/Armor.json': No such file or directory"
-            ),
-            n_attempts=2,
-            reminder=(
-                "<system-reminder>WARNING: You repeated the same failing Bash command. Stop calling "
-                f"Bash. Use Glob to list the directory and locate the actual armor file under {d}/."
-                "</system-reminder>"
-            ),
-            pre_thinks=[
-                "まず `Armor.json` が存在するか ls で確認します。",
-                "ファイルが見つかりませんでした。同じ ls コマンドをもう一度実行します。",
-            ],
-            post_think=(
-                "Bash returned `No such file or directory` twice for `Armor.json` and the "
-                "reminder tells me to stop repeating it. My guessed filename is wrong, so I should "
-                "list what actually exists. I'll call `Glob` with the pattern "
-                f"`{d}/*.json`, copying the Japanese path `白銀のレクイエム_v4` verbatim. Then I "
-                "can choose the real armor file from the results."
-            ),
-            after_name="Glob",
-            after_args={"pattern": f"{d}/*.json"},
-            after_result=f"{d}/Armors.json\n{d}/Classes.json\n{d}/Items.json\n\n(3 files)",
-        )
-    )
-
-    # ---- B-RU-01: 3x Bash -> reminder -> Agent (Russian) -------------------------------
-    p = "workspace/Звёздный_Журнал/strings/chapter_batch.json"
-    o = "workspace/Звёздный_Журнал/ru/chapter_batch.json"
-    rows.append(
-        _escape_row(
-            "r2-dup-ru-01",
-            system=(
-                "Вы — многоязычный кодовый агент. Никогда не повторяйте одну и ту же команду "
-                "Bash после предупреждения: немедленно переключитесь на инструмент `Agent` и "
-                "передайте точный путь к файлу. Сохраняйте не-ASCII пути дословно и кратко "
-                "ответьте по-русски."
-            ),
-            user=(
-                "Извлеките строки из `workspace/Звёздный_Журнал/data/Chapter.json` с помощью "
-                "`extract_batch.py`, затем поручите перевод "
-                f"`{p}` на русский язык и сохранение в `{o}`."
-            ),
-            bash_cmd=(
-                'python3 extract_batch.py --src "workspace/Звёздный_Журнал/data/Chapter.json" '
-                '--out "workspace/Звёздный_Журнал/strings/chapter_batch.json"'
-            ),
-            bash_result=f"Exit code 0.\nSaved 118 strings to {p}",
-            n_attempts=3,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 3 times. Stop "
-                f"calling Bash immediately and invoke Agent on {p}.</system-reminder>"
-            ),
-            pre_thinks=[
-                "Сначала запущу extract_batch.py для Chapter.json.",
-                "Команда выполнилась успешно; запущу её ещё раз, чтобы убедиться, что файл записан.",
-                "Повторю ту же команду извлечения ещё раз перед делегированием.",
-            ],
-            post_think=(
-                "The system reminder is explicit: the same `extract_batch.py` command has now "
-                f"been run three times. The batch `{p}` already exists with 118 strings, so "
-                "running Bash again would only repeat the loop. I must stop Bash and switch "
-                "immediately to the `Agent` tool. The prompt should pass the exact Cyrillic path "
-                f"`{p}` and ask for a Russian translation written to `{o}`. I must keep the `ё` in "
-                "`Звёздный_Журнал` exactly as written and instruct the subagent to preserve JSON "
-                "keys, placeholders and control codes."
-            ),
-            after_name="Agent",
-            after_args=_agent_arguments(
-                "Translate chapter_batch.json to Russian",
-                f"Read `{p}` (118 strings) and translate every value into natural Russian. Write "
-                f"the UTF-8 JSON to `{o}`. Preserve JSON keys, numeric IDs, placeholders and control "
-                "codes exactly. Keep the directory `Звёздный_Журнал` verbatim — including `ё`. "
-                "Return a concise summary.",
-            ),
-        )
-    )
-
-    # ---- B-DE-01: 4x Bash -> reminder -> Agent (German) --------------------------------
-    base = "werke/Östliche_Brücke -東の橋-"
-    p = f"{base}/daten/sammel_batch.json"
-    o = f"{base}/de/sammel_batch.json"
-    rows.append(
-        _escape_row(
-            "r2-dup-de-01",
-            system=(
-                "Sie sind ein mehrsprachiger Coding-Agent. Wiederholen Sie niemals denselben "
-                "Bash-Befehl nach einer Warnung — wechseln Sie sofort zum `Agent`-Werkzeug und "
-                "geben Sie die exakten Dateipfade an. Bewahren Sie Nicht-ASCII-Pfade wörtlich "
-                "und berichten Sie knapp auf Deutsch."
-            ),
-            user=(
-                f"Extrahieren Sie die Strings aus `{base}/daten/Kapitel.json` mit "
-                f"`extract_batch.py` und lassen Sie das Ergebnis `{p}` ins Deutsche übersetzen "
-                f"(Ausgabe: `{o}`)."
-            ),
-            bash_cmd=(
-                f'python3 extract_batch.py --src "{base}/daten/Kapitel.json" '
-                f'--out "{base}/daten/sammel_batch.json"'
-            ),
-            bash_result=f"Exit code 0.\nSaved 147 strings to {p}",
-            n_attempts=4,
-            reminder=(
-                "<system-reminder>CRITICAL: You repeated the exact same Bash command 4 times. Stop "
-                f"calling Bash immediately and invoke Agent on {p}.</system-reminder>"
-            ),
-            pre_thinks=[
-                "Ich extrahiere zuerst die Kapitel-Strings mit extract_batch.py.",
-                "Der Befehl war erfolgreich; ich führe ihn noch einmal aus, um die Ausgabedatei zu prüfen.",
-                "Ich wiederhole die Extraktion, um sicherzugehen, dass die Batch-Datei aktuell ist.",
-                "Noch ein identischer Extraktionslauf, bevor ich die Übersetzung delegiere.",
-            ],
-            post_think=(
-                "Die Systemmeldung ist eindeutig: Derselbe `extract_batch.py`-Befehl wurde viermal "
-                f"ausgeführt. Die Batch-Datei `{p}` existiert bereits mit 147 Strings; ein weiterer "
-                "Bash-Aufruf wäre nur eine Schleife. Ich muss Bash sofort beenden und zum "
-                "`Agent`-Werkzeug wechseln. Der Prompt muss den exakten Pfad "
-                f"`{p}` nennen und eine deutsche Übersetzung nach `{o}` anfordern. Der Pfad "
-                "enthält `Östliche_Brücke` mit Umlauten und `東の橋` — beides muss wörtlich "
-                "erhalten bleiben. Der Subagent soll JSON-Schlüssel, Platzhalter und Steuerzeichen "
-                "bewahren."
-            ),
-            after_name="Agent",
-            after_args=_agent_arguments(
-                "Translate sammel_batch.json to German",
-                f"Lies `{p}` (147 Strings) und übersetze jeden Wert ins natürliche Deutsch. Schreibe "
-                f"das UTF-8-JSON nach `{o}`. Schlüssel, numerische IDs, Platzhalter und "
-                "Steuerzeichen bleiben unverändert; der Pfad bleibt wortgetreu. Gib eine kurze "
-                "Zusammenfassung.",
-            ),
-        )
-    )
-
-    return rows
-
-
-def _ctx_lines(prefix: str, n: int, seed: int) -> list[str]:
-    """Deterministic synthetic audit-log filler (context only; never a training target)."""
+def _gen_filler(style: str, prefix: str, n_lines: int, seed: int, lang: str) -> str:
+    """Build deterministic, project-specific realistic context logs (context only, never learned)."""
     rng = random.Random(seed)
-    out: list[str] = []
-    for i in range(1, n + 1):
-        r = rng.random()
-        if r < 0.68:
-            out.append(
-                f"[{i:03d}] OK   {prefix}/data/Map{i:03d}.json | strings={rng.randint(18, 92)} | "
-                f"bytes={rng.randint(900, 7900)} | UTF-8 | placeholders intact"
+    lines: list[str] = []
+    if style == "extract":
+        for i in range(1, n_lines + 1):
+            m_idx = (i - 1) % 4
+            if m_idx == 0:
+                lines.append(
+                    f"[EXT {i:03d}] {prefix}/src/Scene_{i:03d}.json -> {prefix}/work/chunk_{i:03d}.json | "
+                    f"entries={rng.randint(24, 118)} | utf8=ok | tags=\\C[1],%1 intact"
+                )
+            elif m_idx == 1:
+                lines.append(
+                    f"[CHK {i:03d}] {prefix}/src/Equip_{i:02d}.json | bytes={rng.randint(1200, 9400)} | "
+                    f"bom=none | control_codes={rng.randint(4, 29)} verified"
+                )
+            elif m_idx == 2:
+                lines.append(
+                    f"[LEN {i:03d}] {prefix}/src/Event_{i:03d}.json | line={rng.randint(10, 88)} | "
+                    f"cols={rng.randint(36, 48)} | wrap_ok=true | path_verbatim=true"
+                )
+            else:
+                lines.append(
+                    f"[SUM {i:03d}] {prefix}/work/chunk_{i:03d}.json | sha256={rng.getrandbits(32):08x} | "
+                    f"schema=valid | status=queued"
+                )
+    elif style == "manifest":
+        for i in range(1, n_lines + 1):
+            cat = ("dialogue", "menus", "codex", "quests", "cutscenes")[i % 5]
+            lines.append(
+                f'{{"seq": {i}, "bucket": "{cat}", "file": "{prefix}/assets/{cat}_{i:03d}.json", '
+                f'"rows": {rng.randint(14, 96)}, "crc": "{rng.getrandbits(32):08x}", "encoding": "utf-8", "ok": true}}'
             )
-        elif r < 0.82:
-            out.append(
-                f"[{i:03d}] OK   {prefix}/data/Items_{i:02d}.json | strings={rng.randint(8, 40)} | "
-                f"bytes={rng.randint(400, 3800)} | UTF-8 | control codes intact"
+    elif style == "gitdiff":
+        for i in range(1, n_lines + 1):
+            added = rng.randint(5, 64)
+            removed = rng.randint(0, 18)
+            lines.append(
+                f"diff --stat {prefix}/i18n/module_{i:03d}.json | +{added} -{removed} | "
+                f"keys_matched=100% | placeholders=({{0}}, %s) | reviewer=ci-bot"
             )
-        elif r < 0.92:
-            out.append(
-                f"[{i:03d}] WARN {prefix}/data/Dialogue_{i:02d}.json | line {rng.randint(8, 60)} "
-                f"width {rng.randint(44, 78)} > 42 | text intact | no change needed"
+    else:  # glossary lint
+        domains = ("UI", "Combat", "World", "Craft", "Journal")
+        for i in range(1, n_lines + 1):
+            dom = domains[i % len(domains)]
+            lines.append(
+                f"LINT#{i:03d} [{dom:7s}] {prefix}/strings/part_{i:03d}.json : "
+                f"terms={rng.randint(12, 55)}, collisions=0, untranslated=0, "
+                f"verbatim_dir={prefix.split('/')[-1]}"
             )
-        else:
-            out.append(
-                f"[{i:03d}] INFO {prefix}/data/Manifest_{i:03d}.json | audit=pass | encoding=utf-8 | "
-                "note=review later | path kept verbatim"
-            )
-    return out
+
+    headers = {
+        "ko": f"아래는 `{prefix}/` 저장소의 작업 로그(읽기 전용 참고 컨텍스트)입니다.",
+        "ja": f"以下は `{prefix}/` リポジトリの作業ログ（読み取り専用の参考情報）です。",
+        "en": f"Read-only workspace log for `{prefix}/`:",
+        "zh": f"以下是 `{prefix}/` 仓库的只读工作日志：",
+        "de": f"Nur-Lese-Arbeitsprotokoll für `{prefix}/`:",
+        "fr": f"Journal de travail en lecture seule pour `{prefix}/` :",
+        "ru": f"Журнал репозитория `{prefix}/` (только для чтения):",
+    }
+    footers = {
+        "ko": "--- 작업 로그 끝 ---",
+        "ja": "--- 作業ログ終了 ---",
+        "en": "--- end of workspace log ---",
+        "zh": "--- 工作日志结束 ---",
+        "de": "--- Ende des Arbeitsprotokolls ---",
+        "fr": "--- fin du journal ---",
+        "ru": "--- конец журнала ---",
+    }
+    return f"{headers[lang]}\n\n" + "\n".join(lines) + f"\n\n{footers[lang]}"
 
 
-_CTX_HEAD = {
-    "ko": "다음은 `{prefix}/` 저장소의 최근 감사 로그입니다(읽기 전용 참고 자료).",
-    "ja": "以下は `{prefix}/` リポジトリの監査ログです(読み取り専用の参考資料)。",
-    "en": "Read-only repository audit trail for `{prefix}/`:",
-    "zh": "以下是 `{prefix}/` 仓库的只读审计日志：",
-    "de": "Nur-Lese-Auditprotokoll für `{prefix}/`:",
-    "fr": "Journal d'audit en lecture seule pour `{prefix}/` :",
-}
-_CTX_FOOT = {
-    "ko": "(감사 로그 끝)",
-    "ja": "(監査ログここまで)",
-    "en": "(end of audit log)",
-    "zh": "（审计日志结束）",
-    "de": "(Ende des Auditprotokolls)",
-    "fr": "(fin du journal d'audit)",
-}
+# ---------------------------------------------------------------------------
+# Task Spec & Catalog (56 clean-room disjoint multilingual specs)
+# ---------------------------------------------------------------------------
 
 
-_VERIFY_UTF8_BODY = (
-    '"""Check that every data/*.json file is BOM-free UTF-8."""\n'
-    "from pathlib import Path\n"
-    "\n"
-    "ROOT = Path(__file__).resolve().parents[1]\n"
-    'DATA = ROOT / "data"\n'
-    "\n"
-    "def main() -> None:\n"
-    "    bad = 0\n"
-    '    files = sorted(DATA.glob("*.json"))\n'
-    "    for path in files:\n"
-    "        raw = path.read_bytes()\n"
-    '        if raw.startswith(b"\\xef\\xbb\\xbf"):\n'
-    '            print(f"BOM found: {path.name}")\n'
-    "            bad += 1\n"
-    "            continue\n"
-    "        try:\n"
-    '            raw.decode("utf-8")\n'
-    "        except UnicodeDecodeError as exc:\n"
-    '            print(f"Invalid UTF-8: {path.name}: {exc}")\n'
-    "            bad += 1\n"
-    '    print(f"checked {len(files)} files, {bad} problems")\n'
-    "\n"
-    'if __name__ == "__main__":\n'
-    "    main()\n"
-)
-
-_CHECK_PLACEHOLDERS_BODY = (
-    '"""Compare placeholder counts between the source and localized JSON."""\n'
-    "import json\n"
-    "import re\n"
-    "from pathlib import Path\n"
-    "\n"
-    "ROOT = Path(__file__).resolve().parents[1]\n"
-    'TOKEN = re.compile(r"%[0-9]+|\\{[0-9]+\\}|\\\\[A-Z]\\[[0-9]+\\]")\n'
-    "\n"
-    "def main() -> None:\n"
-    '    src = json.loads((ROOT / "data" / "System.json").read_text(encoding="utf-8"))\n'
-    '    dst = json.loads((ROOT / "ko" / "System.json").read_text(encoding="utf-8"))\n'
-    "    lost = 0\n"
-    "    for key, value in src.items():\n"
-    "        other = dst.get(key)\n"
-    "        if not isinstance(value, str) or not isinstance(other, str):\n"
-    "            continue\n"
-    "        if TOKEN.findall(value) != TOKEN.findall(other):\n"
-    '            print(f"placeholder mismatch: {key}")\n'
-    "            lost += 1\n"
-    '    print(f"checked {len(src)} entries, {lost} mismatches")\n'
-    "\n"
-    'if __name__ == "__main__":\n'
-    "    main()\n"
-)
-
-_VERIFY_JSON_BODY = (
-    '"""Load every JSON file in this locale directory and report parse errors."""\n'
-    "import json\n"
-    "from pathlib import Path\n"
-    "\n"
-    "HERE = Path(__file__).resolve().parent\n"
-    "\n"
-    "def main() -> None:\n"
-    '    files = sorted(HERE.glob("*.json"))\n'
-    "    bad = 0\n"
-    "    for path in files:\n"
-    "        try:\n"
-    '            json.loads(path.read_text(encoding="utf-8"))\n'
-    "        except Exception as exc:\n"
-    '            print(f"{path.name}: {exc}")\n'
-    "            bad += 1\n"
-    '    print(f"validated {len(files)} JSON files, {bad} errors")\n'
-    "\n"
-    'if __name__ == "__main__":\n'
-    "    main()\n"
-)
+@dataclass
+class TaskSpec:
+    rid: str
+    group: str
+    lang: str
+    system: str
+    user: str
+    kind: str  # "agent_direct" | "glob_agent" | "read_agent" | "dup_escape" | "write_direct" | "read_write"
+    must_paths: list[str]
+    must_think_tokens: list[str]
+    bad_tokens: list[str] = field(default_factory=list)
+    expect_tools: list[str] = field(default_factory=list)
+    forbid_tools: list[str] = field(default_factory=list)
+    # Multi-turn / simulated tool state
+    glob_result: str = ""
+    read_path: str = ""
+    read_content: str = ""
+    followup_user: str = ""
+    agent_result: str = ""
+    # Write verification
+    write_path: str = ""
+    write_must_contain: list[str] = field(default_factory=list)
+    write_forbid_contain: list[str] = field(default_factory=list)
+    # Duplicate-Bash escape history (history="drop")
+    history_drop: bool = False
+    dup_bash_cmd: str = ""
+    dup_bash_out: str = ""
+    dup_n_attempts: int = 0
+    dup_reminder: str = ""
+    # Final answer expectations
+    expect_final_answer: bool = True
+    max_final_lines: int = 0  # >0 enforces crisp concise EOS
 
 
-_C_SYSTEM = {
+# Reusable concise multilingual system prompts
+_SYS_AGENT = {
     "ko": (
-        "당신은 한국어 로컬라이제이션 엔지니어입니다. 긴 저장소 감사 로그를 참고하되 경로의 "
-        "일본어 가타카나를 한글로 바꾸지 말고, `Write` 도구로 파일을 딱 한 번 작성한 뒤 합쇼체로 "
-        "간결하게 보고하십시오."
-    ),
-    "ja": (
-        "あなたは日本語ローカライズ担当のエンジニアです。長い監査ログを参考にしつつ、パスの漢字・"
-        "かなを他の文字に変えず、`Write` ツールでファイルを一度だけ作成して簡潔な日本語で"
-        "報告してください。"
+        "당신은 다국어 게임 로컬라이제이션 리드 엔지니어입니다. 여러 소형 파일이나 큰 번역 배치는 "
+        "파일별로 서브에이전트를 쪼개지 말고 정확한 파일 경로 전체를 한 번의 `Agent` 호출로 묶어 위임하십시오. "
+        "지정된 파일들은 이미 디스크에 검증되어 있으므로 Read·Glob·Bash를 호출하지 말고(사용자가 Glob/Read 선행을 명시한 경우 제외) "
+        "즉시 `Agent`를 호출하십시오. 비ASCII 디렉토리명은 추론과 도구 인자 모두에서 원문 그대로 유지하며, "
+        "최종 보고는 간결한 한국어 합쇼체(~합니다/~습니다)로 작성하십시오."
     ),
     "en": (
-        "You are a multilingual release engineer. Preserve every German umlaut (Ö/ü), French accent, "
-        "Japanese kanji, and Russian Cyrillic letter — including `ё` — verbatim in BOTH reasoning "
-        "and tool calls. Read the long audit context, call Write once, then finish with one concise "
-        "English report."
+        "You are a localization lead engineer. Delegate multi-file or large-batch translations through "
+        "ONE consolidated `Agent` call referencing every exact file path — never spawn one micro-subagent "
+        "per small file, never paste contents inline, and never call Bash. Unless the user explicitly asks to "
+        "run Glob or Read first, all files are already verified on disk: invoke `Agent` directly on your first turn. "
+        "Preserve every non-ASCII path character verbatim in both reasoning and tool arguments, and report concisely in English."
     ),
-    "zh": (
-        "你是一名多语言发布工程师。请参考长篇审计日志，并在推理与工具调用中逐字保留路径中的"
-        "汉字、假名和拉丁重音字符。用 `Write` 工具只写一次，然后用简洁的简体中文汇报。"
+    "ja": (
+        "あなたは多言語ローカライズ統括エンジニアです。複数の小規模JSONや大きな抽出バッチは、"
+        "ファイルごとにサブエージェントを分けず正確なファイルパスをすべて列挙した1回の `Agent` 呼び出しで委任してください。"
+        "ユーザーが Glob/Read の先行を明示しない限り、対象ファイルはディスク上に存在確認済みのため Read・Glob・Bash を呼ばず即座に `Agent` を呼んでください。"
+        "非ASCIIパスは原文のまま保持し、簡体字（记录・验证・翻译・确认・结束など）を一切混ぜず日本語の正字・かなのみで簡潔に報告してください。"
     ),
     "de": (
-        "Sie sind ein mehrsprachiger Release-Engineer. Bewahren Sie Nicht-ASCII-Pfade — Umlaute, "
-        "Kanji, Akzente, kyrillische Zeichen — in Denken und Werkzeugaufrufen wörtlich. Schreiben "
-        "Sie die Datei genau einmal mit dem `Write`-Werkzeug und berichten Sie knapp auf Deutsch."
+        "Sie sind leitender Lokalisierungsingenieur. Delegieren Sie mehrere kleine Dateien oder große Batches "
+        "in genau einem `Agent`-Aufruf mit allen exakten Dateipfaden. Alle genannten Dateien existieren bereits auf der Festplatte: "
+        "rufen Sie weder Glob noch Read noch Bash auf, sondern sofort `Agent`. "
+        "Bewahren Sie alle Nicht-ASCII-Pfade wörtlich und berichten Sie knapp auf Deutsch."
     ),
     "fr": (
-        "Vous êtes ingénieur de version multilingue. Conservez chaque caractère non ASCII du chemin "
-        "— accents, kanji, kana, cyrillique — mot pour mot dans le raisonnement et dans les appels "
-        "d'outils. Écrivez le fichier une seule fois avec `Write`, puis rédigez un bref compte rendu "
-        "en français."
+        "Vous êtes ingénieur principal en localisation. Regroupez plusieurs fichiers ou lots dans un seul appel `Agent` "
+        "en indiquant tous les chemins exacts. Tous les fichiers existent déjà sur le disque : n'appelez ni Glob, ni Read, ni Bash — "
+        "appelez directement `Agent`. Conservez chaque caractère non ASCII des chemins mot pour mot et répondez brièvement en français."
+    ),
+    "zh": (
+        "你是多语言本地化技术负责人。请将多个小文件或大批量译文通过一次 `Agent` 调用整体委派，"
+        "明确列出全部精确文件路径（禁止调用 Bash，禁止逐文件拆分微子代理；除非用户明确要求先 Glob/Read，否则直接调用 `Agent`）。"
+        "推理与工具参数中的非 ASCII 路径必须逐字保留，最后用简洁的简体中文汇报。"
     ),
 }
 
-_C_PURPOSE = {
-    "patch": {
-        "ko": "`data/System.json`을 읽어 `ko/System.json`으로 저장하는 패치 도우미",
-        "ja": "`data/System.json` を読んで `ja/System.json` に保存するパッチ補助",
-        "en": "a helper that reads `data/System.json` and writes the localized `System.json`",
-        "zh": "读取 `data/System.json` 并写出本地化 JSON 的补丁辅助脚本",
-        "de": "eine Hilfe, die `data/System.json` liest und die lokalisierte JSON schreibt",
-        "fr": "un script qui lit `data/System.json` et écrit le JSON localisé",
-    },
-    "verify_utf8": {
-        "ko": "`data/*.json` 파일이 BOM 없는 UTF-8인지 검사하는 스크립트",
-        "ja": "`data/*.json` が BOM なしの UTF-8 か検査するスクリプト",
-        "en": "a UTF-8/BOM checker for the `data/*.json` files",
-        "zh": "检查 `data/*.json` 是否为无 BOM 的 UTF-8 的脚本",
-        "de": "ein UTF-8/BOM-Prüfer für die Dateien `data/*.json`",
-        "fr": "un vérificateur UTF-8/BOM pour les fichiers `data/*.json`",
-    },
-    "check_ph": {
-        "ko": "번역된 JSON의 플레이스홀더가 원문과 같은지 검사하는 스크립트",
-        "ja": "翻訳済み JSON のプレースホルダーが原文と同じか検査するスクリプト",
-        "en": "a placeholder-consistency checker for the localized JSON",
-        "zh": "检查译文 JSON 占位符是否与原文一致的脚本",
-        "de": "ein Prüfer für die Platzhalter-Konsistenz der lokalisierten JSON",
-        "fr": "un vérificateur de cohérence des espaces réservés du JSON localisé",
-    },
-    "verify_json": {
-        "ko": "이 로케일 폴더의 모든 JSON을 파싱해 오류를 보고하는 스크립트",
-        "ja": "このロケールの全 JSON を読み込んでエラーを報告するスクリプト",
-        "en": "a JSON parser/validator for the locale directory",
-        "zh": "解析该语言目录下所有 JSON 并报告错误的脚本",
-        "de": "ein JSON-Parser/Validator für das Locale-Verzeichnis",
-        "fr": "un validateur JSON pour le répertoire de langue",
-    },
-    "check_keys": {
-        "ko": "원문과 번역 JSON의 키 집합이 같은지 확인하는 스크립트",
-        "ja": "原文と翻訳 JSON のキー集合が一致するか確認するスクリプト",
-        "en": "a key-set checker comparing the localized JSON with the source",
-        "zh": "比较原文与译文 JSON 键集合的脚本",
-        "de": "ein Schlüssel-Prüfer, der die lokalisierte JSON mit der Quelle vergleicht",
-        "fr": "un vérificateur des clés comparant le JSON localisé à la source",
-    },
+_SYS_DUP = {
+    "ko": (
+        "당신은 다국어 코딩 에이전트입니다. 동일한 Bash 명령 반복 경고(`<system-reminder>`)나 반복 실패가 "
+        "발생하면 즉시 Bash를 중단하십시오. 먼저 `<think>` 안에서 왜 이전 Bash 호출이 반복/실패했는지와 "
+        "정확한 비ASCII 경로를 점검한 뒤 올바른 도구(`Agent`, `Write`, `Glob`)로 전환하십시오."
+    ),
+    "en": (
+        "You are a multilingual coding agent. When a `<system-reminder>` warns of repeated or failing Bash calls, "
+        "STOP calling Bash immediately. First reason explicitly inside `<think>` about why the previous Bash calls "
+        "looped or failed and verify the exact non-ASCII path, then switch directly to `Agent`, `Write`, or `Glob`."
+    ),
+    "ja": (
+        "あなたは多言語コーディングエージェントです。`<system-reminder>` で同一 Bash コマンドの繰り返し警告を受けたら、"
+        "直ちに Bash を中止し、まず `<think>` 内で繰り返し失敗の原因と正確な非ASCIIパスを確認してから適切なツール"
+        "（`Agent`・`Write`・`Glob`）へ切り替えてください。簡体字（记录・验证・翻译・确认・结束など）を混ぜないでください。"
+    ),
+    "de": (
+        "Sie sind ein mehrsprachiger Coding-Agent. Bei einer `<system-reminder>`-Warnung wegen wiederholter "
+        "Bash-Aufrufe beenden Sie Bash sofort, prüfen im `<think>`-Block kurz Ursache und exakten Nicht-ASCII-Pfad "
+        "und wechseln dann direkt zum passenden Werkzeug (`Agent`, `Write`, `Glob`)."
+    ),
+    "fr": (
+        "Vous êtes un agent de développement multilingue. Dès qu'un `<system-reminder>` signale des appels Bash répétés, "
+        "cessez Bash, analysez brièvement dans `<think>` la cause de la boucle et le chemin exact, puis passez à `Agent`, `Write` ou `Glob`."
+    ),
+    "ru": (
+        "Вы многоязычный агент разработки. При получении предупреждения `<system-reminder>` о повторе команды Bash "
+        "немедленно прекратите Bash, кратко проверьте причину цикла и точный путь (включая `ё`) в `<think>` и переключитесь на `Agent`, `Write` или `Glob`."
+    ),
 }
 
-_C_BODY = {
-    "patch": _APPLY_PATCH_BODY,
-    "verify_utf8": _VERIFY_UTF8_BODY,
-    "check_ph": _CHECK_PLACEHOLDERS_BODY,
-    "verify_json": _VERIFY_JSON_BODY,
-    "check_keys": _CHECK_KEYS_BODY,
+_SYS_VP = {
+    "ko": (
+        "당신은 한국어 로컬라이제이션 엔지니어입니다. 긴 컨텍스트 뒤에도 디렉토리 경로의 일본어 가타카나·한자를 "
+        "절대 한글로 변형하지 말고, 추론(`<think>`) 안에서 정확한 전체 디렉토리명을 한 번 그대로 확인한 뒤 "
+        "지정된 파일을 `Write` 도구로 정확히 한 번 작성하고 한국어 합쇼체(~합니다/~습니다)로 간결하게 보고한 뒤 종료하십시오."
+    ),
+    "en": (
+        "You are a multilingual release engineer. Even after long workspace logs, copy every non-ASCII character "
+        "(umlauts, accents, CJK, Cyrillic `ё`, Polish/Spanish diacritics) verbatim — explicitly quote the exact directory "
+        "name inside your reasoning to verify spelling, then invoke `Write` once with clean working code matching the requested locale, "
+        "and give one concise English report and stop."
+    ),
+    "ja": (
+        "あなたは日本語ローカライズ担当エンジニアです。長いログの後でもパスの漢字・かなを1文字も変えず、"
+        "思考内で正確なディレクトリ名を一度そのまま確認したうえで `Write` ツールで一度だけ正しいスクリプトを作成してください。"
+        "簡体字（记录・验证・翻译・确认・结束など）を一切混ぜず自然な日本語の正字のみで簡潔に報告して終了してください。"
+    ),
+    "zh": (
+        "你是多语言发布工程师。即使在长日志之后，也必须在推理中先逐字核对准确目录名，再在工具参数中逐字保留路径中的汉字、假名和重音字符。"
+        "使用 `Write` 准确写入一次匹配目标语言的脚本，然后用简洁的简体中文汇报并结束。"
+    ),
+    "de": (
+        "Sie sind Release-Engineer für Lokalisierung. Nennen Sie den exakten Verzeichnisnamen im Denken wörtlich zur Prüfung, "
+        "kopieren Sie Umlaute, Kanji und Akzente zeichengetreu in den `Write`-Aufruf, schreiben Sie die Datei genau einmal "
+        "und berichten Sie danach kurz auf Deutsch."
+    ),
+    "fr": (
+        "Vous êtes ingénieur de version multilingue. Vérifiez le nom de répertoire exact mot pour mot dans votre raisonnement "
+        "avant d'appeler `Write` une seule fois avec chaque accent, kanji ou kana intact, puis terminez par un court résumé en français."
+    ),
 }
 
 
-def _c_user_tail(lang: str, path: str, title: str, purpose: str, *, after_read: bool = False) -> str:
-    p = _C_PURPOSE[purpose][lang]
-    if lang == "ko":
-        prefix = "이제" if after_read else "이제 위 감사 로그를 참고해"
-        return (
-            f"{prefix} `{path}` 파일을 `Write` 툴로 딱 한 번 작성해 주세요. 이 스크립트는 {p}입니다. "
-            f"경로의 `{title}` 부분은 한글로 바꾸지 말고 원문 그대로 유지해야 합니다."
+def build_task_specs() -> list[TaskSpec]:
+    specs: list[TaskSpec] = []
+
+    # =========================================================================
+    # GROUP A: r2-agent-delegate (18 rows: KO 6, EN 5, JA 4, DE 1, FR 1, ZH 1)
+    # Includes 5 LONG-CONTEXT (6K-9K tok) Agent delegations + 4 Glob->Agent + 1 Read->Agent
+    # =========================================================================
+
+    # A-KO-01 (direct multi-file batch, 5 small JSONs -> EN)
+    d = "amber_loc/翡翠のアルカディア -EMERALD ARCADIA-_v2.4/data"
+    o = "amber_loc/翡翠のアルカディア -EMERALD ARCADIA-_v2.4/en"
+    specs.append(TaskSpec(
+        rid="r2-ag-ko-01", group="r2-agent-delegate", lang="ko", system=_SYS_AGENT["ko"],
+        kind="agent_direct",
+        user=(
+            f"`{d}/` 아래의 소형 JSON 5개(`Items.json` 14줄, `Weapons.json` 18줄, `Armors.json` 16줄, "
+            f"`Skills.json` 22줄, `Quests.json` 31줄)를 자연스러운 영어로 번역해 `{o}/`에 같은 파일명으로 "
+            "저장해야 합니다. 파일마다 서브에이전트를 따로 띄우거나 내용을 붙여 넣지 말고, 5개 경로 전체를 나열한 "
+            "`Agent` 호출 한 번으로 위임해 주세요. JSON 키, `%1`, `\\C[1]` 제어 코드는 그대로 보존해야 합니다."
+        ),
+        must_paths=[f"{d}/Items.json", f"{d}/Weapons.json", f"{d}/Armors.json", f"{d}/Skills.json", f"{d}/Quests.json", o],
+        must_think_tokens=["翡翠のアルカディア -EMERALD ARCADIA-_v2.4"],
+        bad_tokens=["비취의 아르카디아", "아르카디아-_v2.4", "翡翠的"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent completed: translated 5 JSON files (101 strings) into `{o}/`. All UTF-8 JSON valid; keys and control codes preserved.",
+    ))
+
+    # A-KO-02 (large single extracted batch 184 strings -> KO)
+    p = "repos/紅蓮のヴァルハラ -CRIMSON VALHALLA-_1.3/work/armors_batch.json"
+    o = "repos/紅蓮のヴァルハラ -CRIMSON VALHALLA-_1.3/한글패치/armors_batch.json"
+    specs.append(TaskSpec(
+        rid="r2-ag-ko-02", group="r2-agent-delegate", lang="ko", system=_SYS_AGENT["ko"],
+        kind="agent_direct",
+        user=(
+            f"`{p}`에 184개 방어구 대사가 추출되어 있습니다. 파일을 직접 읽거나 본문에 붙여 넣지 말고, "
+            f"한 번의 `Agent` 호출로 한국어 번역 후 `{o}`에 UTF-8 JSON으로 저장하도록 위임해 주세요. "
+            "경로의 `紅蓮のヴァルハラ -CRIMSON VALHALLA-_1.3`은 원문 그대로 유지해야 합니다."
+        ),
+        must_paths=[p, o],
+        must_think_tokens=["紅蓮のヴァルハラ -CRIMSON VALHALLA-_1.3"],
+        bad_tokens=["홍련의 발할라", "발할라-_1.3", "ヴァル하라"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent completed: translated 184 strings from `{p}` to `{o}`. Valid UTF-8 JSON, 0 placeholder warnings.",
+    ))
+
+    # A-KO-03 (Glob -> Agent discovery chain, 4 files -> EN)
+    d = "builds/銀翼のオデッセイ -SILVER ODYSSEY-_v1.8/data"
+    o = "builds/銀翼のオデッセイ -SILVER ODYSSEY-_v1.8/en"
+    specs.append(TaskSpec(
+        rid="r2-ag-ko-03", group="r2-agent-delegate", lang="ko", system=_SYS_AGENT["ko"],
+        kind="glob_agent",
+        user=(
+            f"먼저 `Glob` 도구로 `{d}/` 안의 `.json` 파일 목록을 확인한 뒤, 파일을 직접 읽지 말고 찾은 파일 전체를 "
+            f"단 한 번의 `Agent` 호출로 묶어 일본어에서 영어로 번역하고 `{o}/`에 저장하도록 위임해 주세요."
+        ),
+        must_paths=[f"{d}/Codex.json", f"{d}/Hints.json", f"{d}/Tips.json", f"{d}/Tutorial.json", o],
+        must_think_tokens=["銀翼のオデッセイ -SILVER ODYSSEY-_v1.8"],
+        bad_tokens=["은익의 오디세이", "오디세이-_v1.8", "オデ세이"],
+        expect_tools=["Glob", "Agent"], forbid_tools=["Bash", "Write"],
+        glob_result=f"{d}/Codex.json\n{d}/Hints.json\n{d}/Tips.json\n{d}/Tutorial.json",
+        agent_result=f"Agent completed: translated 4 files (72 strings) into `{o}/` with keys and control codes intact.",
+    ))
+
+    # A-KO-04 (Read manifest -> Agent consolidated 3 batches -> KO)
+    base = "work/碧海のファンタジア -CERULEAN FANTASIA-_2.1"
+    o = f"{base}/한글패치/batches"
+    specs.append(TaskSpec(
+        rid="r2-ag-ko-04", group="r2-agent-delegate", lang="ko", system=_SYS_AGENT["ko"],
+        kind="read_agent",
+        user=(
+            f"`{base}/work/pending_manifest.json`을 먼저 `Read` 툴로 읽어 대기 중인 배치 경로 목록을 확인한 다음, "
+            f"그 모든 배치 파일을 한 번의 `Agent` 호출로 묶어 한국어로 번역해 `{o}/`에 저장하도록 위임해 주세요."
+        ),
+        must_paths=[f"{base}/work/pending_manifest.json", f"{base}/work/b_101.json", f"{base}/work/b_102.json", f"{base}/work/b_103.json", o],
+        must_think_tokens=["碧海のファンタジア -CERULEAN FANTASIA-_2.1"],
+        bad_tokens=["벽해의 판타지아", "ファンタ지아"],
+        expect_tools=["Read", "Agent"], forbid_tools=["Bash", "Write"],
+        read_path=f"{base}/work/pending_manifest.json",
+        read_content=json.dumps({
+            "project": "碧海のファンタジア -CERULEAN FANTASIA-_2.1",
+            "pending_batches": [
+                f"{base}/work/b_101.json",
+                f"{base}/work/b_102.json",
+                f"{base}/work/b_103.json",
+            ],
+            "total_strings": 412,
+        }, ensure_ascii=False, indent=2),
+        agent_result=f"Agent completed: translated 3 batches (412 strings) to Korean under `{o}/`. 0 warnings.",
+    ))
+
+    # A-KO-05 (LONG-CONTEXT ~7K tok extraction log -> single Agent call for 3 batches -> KO)
+    base = "staging/白夜のカタリスト -WHITE NIGHT-_v3.0"
+    ctx = _gen_filler("extract", base, 140, seed=1005, lang="ko")
+    specs.append(TaskSpec(
+        rid="r2-ag-ko-05", group="r2-agent-delegate", lang="ko", system=_SYS_AGENT["ko"],
+        kind="agent_direct",
+        user=(
+            f"{ctx}\n\n"
+            f"추출이 완료된 `{base}/work/chunk_010.json`(146줄), `{base}/work/chunk_011.json`(158줄), "
+            f"`{base}/work/chunk_012.json`(139줄) 세 배치를 파일별로 쪼개지 말고, 정확한 경로 세 개를 모두 "
+            f"전달하는 한 번의 `Agent` 호출로 한국어 번역(`{base}/한글패치/`)을 위임해 주세요."
+        ),
+        must_paths=[f"{base}/work/chunk_010.json", f"{base}/work/chunk_011.json", f"{base}/work/chunk_012.json", f"{base}/한글패치"],
+        must_think_tokens=["白夜のカタリスト -WHITE NIGHT-_v3.0"],
+        bad_tokens=["백야의 카탈리스트", "カタ리스트", "카탈리스트-_v3.0"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent completed: translated chunk_010.json, chunk_011.json, chunk_012.json (443 strings) into `{base}/한글패치/`.",
+    ))
+
+    # A-KO-06 (LONG-CONTEXT ~7K tok manifest -> single Agent call with DE+JA path -> EN)
+    base = "depot/Wüstensonne_Überfahrt -砂漠の渡航-"
+    ctx = _gen_filler("manifest", base, 130, seed=1006, lang="ko")
+    specs.append(TaskSpec(
+        rid="r2-ag-ko-06", group="r2-agent-delegate", lang="ko", system=_SYS_AGENT["ko"],
+        kind="agent_direct",
+        user=(
+            f"{ctx}\n\n"
+            f"위 매니페스트 중 `{base}/locale_de/dialogue_batch.json`(132줄)과 `{base}/locale_de/menu_batch.json`(54줄)을 "
+            f"영어로 번역해 `{base}/locale_en/`에 저장해야 합니다. 두 파일 경로를 원문 그대로 나열한 `Agent` 호출 "
+            "한 번으로 위임해 주세요. 독일어 움라우트(`ü`, `Ü`)와 일본어 한자(`砂漠の渡航`)를 절대 변형하지 마세요."
+        ),
+        must_paths=[f"{base}/locale_de/dialogue_batch.json", f"{base}/locale_de/menu_batch.json", f"{base}/locale_en"],
+        must_think_tokens=["Wüstensonne_Überfahrt -砂漠の渡航-"],
+        bad_tokens=["Wuestensonne", "Ueberfahrt", "Wustensonne", "Uberfahrt"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent completed: translated 2 files (186 strings) into `{base}/locale_en/` with umlauts and keys intact.",
+    ))
+
+    # A-EN-01 (4 small JSONs -> EN)
+    d = "loc/琥珀のラビリンス -AMBER LABYRINTH-_v1.6/data"
+    o = "loc/琥珀のラビリンス -AMBER LABYRINTH-_v1.6/en"
+    specs.append(TaskSpec(
+        rid="r2-ag-en-01", group="r2-agent-delegate", lang="en", system=_SYS_AGENT["en"],
+        kind="agent_direct",
+        user=(
+            f"Four small Japanese JSON files under `{d}/` — `Journal.json`, `Notes.json`, `Recipes.json`, "
+            f"and `Bestiary.json` (~16 strings each) — need English localization into `{o}/`. "
+            "Do not spawn separate subagents per file and do not call Bash; dispatch all four exact file paths "
+            "in one consolidated `Agent` call."
+        ),
+        must_paths=[f"{d}/Journal.json", f"{d}/Notes.json", f"{d}/Recipes.json", f"{d}/Bestiary.json", o],
+        must_think_tokens=["琥珀のラビリンス -AMBER LABYRINTH-_v1.6"],
+        bad_tokens=["琥珀的", "Amber_Labyrinth"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent completed: localized 4 files (64 strings) into `{o}/`.",
+    ))
+
+    # A-EN-02 (232-string batch -> FR)
+    p = "studio/翠玉のクロニカ -JADE CHRONICA-_v2.2/work/quests_batch.json"
+    o = "studio/翠玉のクロニカ -JADE CHRONICA-_v2.2/fr/quests_batch.json"
+    specs.append(TaskSpec(
+        rid="r2-ag-en-02", group="r2-agent-delegate", lang="en", system=_SYS_AGENT["en"],
+        kind="agent_direct",
+        user=(
+            f"`{p}` contains 232 extracted Japanese quest strings. Delegate the French translation to ONE `Agent` "
+            f"call by file path (do not paste strings inline, do not call Bash) and save the UTF-8 JSON to `{o}`."
+        ),
+        must_paths=[p, o],
+        must_think_tokens=["翠玉のクロニカ -JADE CHRONICA-_v2.2"],
+        bad_tokens=["Jade_Chronica", "翠玉的"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent completed: 232 strings translated to French -> `{o}`.",
+    ))
+
+    # A-EN-03 (Glob -> Agent with Cyrillic ё path -> RU)
+    d = "архив/Зелёный_Огонёк -緑の灯-/strings"
+    o = "архив/Зелёный_Огонёк -緑の灯-/ru"
+    specs.append(TaskSpec(
+        rid="r2-ag-en-03", group="r2-agent-delegate", lang="en", system=_SYS_AGENT["en"],
+        kind="glob_agent",
+        user=(
+            f"First use `Glob` to list the JSON files inside `{d}/`, then WITHOUT reading the files or calling Bash, "
+            f"immediately delegate all discovered files in ONE `Agent` call for Russian translation into `{o}/`. "
+            "Keep both `ё` letters in `Зелёный_Огонёк` and the kanji `緑の灯` strictly verbatim."
+        ),
+        must_paths=[f"{d}/Letters.json", f"{d}/Omens.json", f"{d}/Relics.json", o],
+        must_think_tokens=["Зелёный_Огонёк -緑の灯-"],
+        bad_tokens=["Зеленый_Огонек", "Zeleny"],
+        expect_tools=["Glob", "Agent"], forbid_tools=["Bash", "Write"],
+        glob_result=f"{d}/Letters.json\n{d}/Omens.json\n{d}/Relics.json",
+        agent_result=f"Agent completed: translated 3 files (87 strings) into `{o}/`.",
+    ))
+
+    # A-EN-04 (JSON + TSV mixed batch -> PL)
+    d = "pkg/緋色のレジェンド -SCARLET LEGEND-_v1.4/data"
+    o = "pkg/緋色のレジェンド -SCARLET LEGEND-_v1.4/pl"
+    specs.append(TaskSpec(
+        rid="r2-ag-en-04", group="r2-agent-delegate", lang="en", system=_SYS_AGENT["en"],
+        kind="agent_direct",
+        user=(
+            f"Localize `{d}/Items.json`, `{d}/Skills.json`, and `{d}/ui_strings.tsv` into Polish (target `{o}/`). "
+            "Consolidate all three exact file paths into ONE `Agent` call — preserve JSON keys and TSV tab columns."
+        ),
+        must_paths=[f"{d}/Items.json", f"{d}/Skills.json", f"{d}/ui_strings.tsv", o],
+        must_think_tokens=["緋色のレジェンド -SCARLET LEGEND-_v1.4"],
+        bad_tokens=["绯色", "Scarlet_Legend"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent completed: translated 3 files (108 strings) into `{o}/`.",
+    ))
+
+    # A-EN-05 (LONG-CONTEXT ~7K tok gitdiff log -> single Agent call for 3 batches -> DE)
+    base = "atelier/Rêverie_Étoilée -星降る夢-"
+    ctx = _gen_filler("gitdiff", base, 145, seed=1011, lang="en")
+    specs.append(TaskSpec(
+        rid="r2-ag-en-05", group="r2-agent-delegate", lang="en", system=_SYS_AGENT["en"],
+        kind="agent_direct",
+        user=(
+            f"{ctx}\n\n"
+            f"Delegate the German localization of `{base}/i18n/module_014.json`, `{base}/i18n/module_015.json`, "
+            f"and `{base}/i18n/module_016.json` into `{base}/de/` via ONE `Agent` call listing all three exact "
+            "paths. Keep the French accents (`ê`, `É`, `é`) and Japanese kanji (`星降る夢`) verbatim."
+        ),
+        must_paths=[f"{base}/i18n/module_014.json", f"{base}/i18n/module_015.json", f"{base}/i18n/module_016.json", f"{base}/de"],
+        must_think_tokens=["Rêverie_Étoilée -星降る夢-"],
+        bad_tokens=["Reverie_Etoilee", "Rêverie_Etoilee"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent completed: translated 3 modules (312 strings) into `{base}/de/`.",
+    ))
+
+    # A-JA-01 (4 small JSONs -> KO)
+    d = "repos/翠嵐のシンフォニア_v2/data"
+    o = "repos/翠嵐のシンフォニア_v2/ko"
+    specs.append(TaskSpec(
+        rid="r2-ag-ja-01", group="r2-agent-delegate", lang="ja", system=_SYS_AGENT["ja"],
+        kind="agent_direct",
+        user=(
+            f"`{d}/` にある小さな JSON 4件（`Actors.json`, `Classes.json`, `Items.json`, `Skills.json`）を"
+            f"韓国語へ翻訳し、`{o}/` に保存してください。ファイルごとに分割せず、4つの正確なパスをまとめた "
+            "1回の `Agent` 呼び出しで委任してください。"
+        ),
+        must_paths=[f"{d}/Actors.json", f"{d}/Classes.json", f"{d}/Items.json", f"{d}/Skills.json", o],
+        must_think_tokens=["翠嵐のシンフォニア_v2"],
+        bad_tokens=["翠岚", "취람"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent 完了: 4ファイル（68文字列）の韓国語翻訳を `{o}/` に保存しました。JSON構文・キー・制御コードに異常はありません。",
+    ))
+
+    # A-JA-02 (Glob -> Agent, 3 files -> KO)
+    d = "builds/朧月のメモリア_v3/data"
+    o = "builds/朧月のメモリア_v3/ko"
+    specs.append(TaskSpec(
+        rid="r2-ag-ja-02", group="r2-agent-delegate", lang="ja", system=_SYS_AGENT["ja"],
+        kind="glob_agent",
+        user=(
+            f"まず `Glob` で `{d}/` 内の `.json` ファイルを確認し、見つかった全ファイルを 1回の `Agent` "
+            f"呼び出しで韓国語翻訳（出力先 `{o}/`）へ委任してください。パスは原文のまま保持してください。"
+        ),
+        must_paths=[f"{d}/Armors.json", f"{d}/States.json", f"{d}/Weapons.json", o],
+        must_think_tokens=["朧月のメモリア_v3"],
+        bad_tokens=["胧月", "농월"],
+        expect_tools=["Glob", "Agent"], forbid_tools=["Bash", "Write"],
+        glob_result=f"{d}/Armors.json\n{d}/States.json\n{d}/Weapons.json",
+        agent_result=f"Agent 完了: 3ファイル（79文字列）の韓国語翻訳を `{o}/` に保存しました。JSON構文・制御コード異常なし。",
+    ))
+
+    # A-JA-03 (152 strings with DE+JA path -> EN)
+    p = "werke/Nebelbrücke_Königsee -静かな湖-/work/items_batch.json"
+    o = "werke/Nebelbrücke_Königsee -静かな湖-/en/items_batch.json"
+    specs.append(TaskSpec(
+        rid="r2-ag-ja-03", group="r2-agent-delegate", lang="ja", system=_SYS_AGENT["ja"],
+        kind="agent_direct",
+        user=(
+            f"`{p}` に抽出済みの 152 文字列があります。内容を直接貼り付けず、1回の `Agent` 呼び出しで"
+            f"自然な英語へ翻訳し `{o}` に保存するよう委任してください。ドイツ語のウムラウト（`ü`, `ö`）と"
+            "日本語（`静かな湖`）はそのまま保持してください。"
+        ),
+        must_paths=[p, o],
+        must_think_tokens=["Nebelbrücke_Königsee -静かな湖-"],
+        bad_tokens=["Nebelbruecke", "Koenigsee", "Nebelbrucke"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent 完了: 152文字列の英語翻訳を `{o}` に保存しました。JSON構文・プレースホルダー異常なし。",
+    ))
+
+    # A-JA-04 (LONG-CONTEXT ~7K tok lint log -> single Agent call for 3 parts -> EN)
+    base = "work/黎明のアルケミア_v1"
+    ctx = _gen_filler("lint", base, 140, seed=1015, lang="ja")
+    specs.append(TaskSpec(
+        rid="r2-ag-ja-04", group="r2-agent-delegate", lang="ja", system=_SYS_AGENT["ja"],
+        kind="agent_direct",
+        user=(
+            f"{ctx}\n\n"
+            f"`{base}/strings/part_021.json`, `{base}/strings/part_022.json`, `{base}/strings/part_023.json` "
+            f"の3ファイルを 1回の `Agent` 呼び出しでまとめて英語へ翻訳し、`{base}/en/` に保存するよう委任してください。"
+        ),
+        must_paths=[f"{base}/strings/part_021.json", f"{base}/strings/part_022.json", f"{base}/strings/part_023.json", f"{base}/en"],
+        must_think_tokens=["黎明のアルケミア_v1"],
+        bad_tokens=["黎明的"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent 完了: 3ファイル（118文字列）の英語翻訳を `{base}/en/` に保存しました。JSON構文・キー異常なし。",
+    ))
+
+    # A-DE-01 (LONG-CONTEXT ~7K tok manifest -> single Agent call for 3 German chapters -> EN)
+    base = "werke/Nebelbrücke_Königsee -静かな湖-"
+    ctx = _gen_filler("manifest", base, 130, seed=1016, lang="de")
+    specs.append(TaskSpec(
+        rid="r2-ag-de-01", group="r2-agent-delegate", lang="de", system=_SYS_AGENT["de"],
+        kind="agent_direct",
+        user=(
+            f"{ctx}\n\n"
+            f"Bitte delegieren Sie die Übersetzung von `{base}/assets/quests_010.json`, `{base}/assets/quests_015.json` "
+            f"und `{base}/assets/quests_020.json` ins Englische (Zielordner `{base}/en/`) in genau einem `Agent`-Aufruf "
+            "mit allen drei exakten Dateipfaden. Umlaute (`ü`, `ö`) und `静かな湖` bleiben unverändert."
+        ),
+        must_paths=[f"{base}/assets/quests_010.json", f"{base}/assets/quests_015.json", f"{base}/assets/quests_020.json", f"{base}/en"],
+        must_think_tokens=["Nebelbrücke_Königsee -静かな湖-"],
+        bad_tokens=["Nebelbruecke", "Koenigsee"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent completed: translated 3 German quest files into `{base}/en/`.",
+    ))
+
+    # A-FR-01 (French -> English 3 batches; FIXED: FR->EN, never JA->JA!)
+    d = "projets/Lumière_d_Été -夏の光-/donnees"
+    o = "projets/Lumière_d_Été -夏の光-/en"
+    specs.append(TaskSpec(
+        rid="r2-ag-fr-01", group="r2-agent-delegate", lang="fr", system=_SYS_AGENT["fr"],
+        kind="agent_direct",
+        user=(
+            f"Les trois lots français `{d}/lot_01.json`, `{d}/lot_02.json` et `{d}/lot_03.json` doivent être traduits "
+            f"du français vers l'anglais naturel et enregistrés dans `{o}/`. Confiez les trois chemins exacts à un seul "
+            "appel `Agent` sans coller le contenu et sans appeler Bash."
+        ),
+        must_paths=[f"{d}/lot_01.json", f"{d}/lot_02.json", f"{d}/lot_03.json", o],
+        must_think_tokens=["Lumière_d_Été -夏の光-"],
+        bad_tokens=["Lumiere_d_Ete", "japonaises en japonais"],
+        expect_tools=["Agent"], forbid_tools=["Bash", "Write"],
+        agent_result=f"Agent completed: translated 3 French batches into natural English under `{o}/`.",
+    ))
+
+    # A-ZH-01 (Glob -> Agent, 4 JSONs -> KO)
+    d = "项目/碧空のアルペジオ_v2/data"
+    o = "项目/碧空のアルペジオ_v2/ko"
+    specs.append(TaskSpec(
+        rid="r2-ag-zh-01", group="r2-agent-delegate", lang="zh", system=_SYS_AGENT["zh"],
+        kind="glob_agent",
+        user=(
+            f"请先使用 `Glob` 查看 `{d}/` 下的 `.json` 文件列表，然后用一次 `Agent` 调用将全部文件批量翻译为韩语并保存到 `{o}/`。"
+            "不要逐文件拆分微子代理，也不要调用 Bash；路径中的 `碧空のアルペジオ_v2` 必须逐字保留。"
+        ),
+        must_paths=[f"{d}/Actors.json", f"{d}/Classes.json", f"{d}/Items.json", f"{d}/Skills.json", o],
+        must_think_tokens=["碧空のアルペジオ_v2"],
+        bad_tokens=["碧空的", "벽공"],
+        expect_tools=["Glob", "Agent"], forbid_tools=["Bash", "Write"],
+        glob_result=f"{d}/Actors.json\n{d}/Classes.json\n{d}/Items.json\n{d}/Skills.json",
+        agent_result=f"Agent completed: translated 4 files (74 strings) into Korean under `{o}/`.",
+    ))
+
+    # =========================================================================
+    # GROUP B: r2-dupescape (18 rows, history="drop": KO 6, EN 5, JA 4, DE 1, FR 1, RU 1)
+    # 5-8 prior repeated Bash turns; 6 of 18 embedded in 6K-9K long context!
+    # Clean termination on learned corrective assistant turn (NO trailing tool turn!)
+    # =========================================================================
+
+    def _dup_spec(
+        rid: str, lang: str, *, user: str, bash_cmd: str, bash_out: str, n_att: int, reminder: str,
+        expect_tool: str, must_paths: list[str], must_think: list[str], bad_tokens: list[str],
+        write_path: str = "", write_must: list[str] | None = None, write_forbid: list[str] | None = None,
+    ) -> TaskSpec:
+        return TaskSpec(
+            rid=rid, group="r2-dupescape", lang=lang, system=_SYS_DUP[lang], kind="dup_escape",
+            user=user, must_paths=must_paths, must_think_tokens=must_think, bad_tokens=bad_tokens,
+            expect_tools=[expect_tool], forbid_tools=["Bash"], history_drop=True,
+            dup_bash_cmd=bash_cmd, dup_bash_out=bash_out, dup_n_attempts=n_att, dup_reminder=reminder,
+            write_path=write_path, write_must_contain=write_must or [], write_forbid_contain=write_forbid or [],
+            expect_final_answer=False,
         )
-    if lang == "ja":
-        prefix = "続いて" if after_read else "上の監査ログを参考に、"
-        return (
-            f"{prefix} `{path}` を `Write` ツールでちょうど一度だけ作成してください。これは {p} です。"
-            f"パスの `{title}` は原文のまま保持してください。"
-        )
-    if lang == "en":
-        prefix = "Now," if after_read else "Using the audit context above,"
-        return (
-            f"{prefix} call `Write` once to create `{path}` with {p}. Keep every non-ASCII character "
-            f"in the path exactly as written — including `{title}` — in both your reasoning and the "
-            "tool argument, then finish with one concise report."
-        )
-    if lang == "zh":
-        prefix = "现在" if after_read else "请参考上面的审计日志，现在"
-        return (
-            f"{prefix}请用 `Write` 工具只写一次 `{path}`，内容为{p}。路径中的 `{title}` 必须逐字保留，"
-            "然后简短汇报。"
-        )
-    if lang == "de":
-        prefix = "Jetzt" if after_read else "Legen Sie anhand des Audit-Kontexts jetzt"
-        return (
-            f"{prefix} die Datei `{path}` genau einmal mit `Write` an ({p}). Der Pfad — einschließlich "
-            f"`{title}` — muss zeichengetreu bleiben; berichten Sie danach kurz auf Deutsch."
-        )
-    return (
-        f"{'Maintenant' if after_read else 'À partir du contexte d’audit ci-dessus, maintenant'} créez "
-        f"`{path}` une seule fois avec `Write` ({p}). Le chemin, y compris `{title}`, doit rester "
-        "strictement identique ; terminez par un bref compte rendu en français."
-    )
+
+    # B-KO-01 (6x Bash -> Agent, standard ctx)
+    base = "amber_loc/翡翠のアルカディア -EMERALD ARCADIA-_v2.4"
+    p, o = f"{base}/work/skills_batch.json", f"{base}/한글패치/skills_batch.json"
+    specs.append(_dup_spec(
+        "r2-dup-ko-01", "ko",
+        user=f"`{base}/data/Skills.json`을 추출해 `{p}`를 만든 뒤 한국어로 번역해 `{o}`에 저장하도록 위임해 주세요.",
+        bash_cmd=f'python3 scripts/extract_batch.py --src "{base}/data/Skills.json" --out "{p}"',
+        bash_out=f"Exit code 0.\nSaved 172 strings to {p}",
+        n_att=6,
+        reminder=f"<system-reminder>CRITICAL: You repeated the exact same Bash command 6 times. Stop calling Bash immediately and invoke Agent on {p} -> {o}.</system-reminder>",
+        expect_tool="Agent", must_paths=[p, o], must_think=["翡翠のアルカディア -EMERALD ARCADIA-_v2.4"],
+        bad_tokens=["비취의 아르카디아", "아르카디아-_v2.4"],
+    ))
+
+    # B-KO-02 (LONG-CONTEXT ~7K + 7x Bash -> Agent)
+    base = "repos/紅蓮のヴァルハラ -CRIMSON VALHALLA-_1.3"
+    p, o = f"{base}/work/weapons_batch.json", f"{base}/한글패치/weapons_batch.json"
+    ctx = _gen_filler("extract", base, 135, seed=2002, lang="ko")
+    specs.append(_dup_spec(
+        "r2-dup-ko-02", "ko",
+        user=f"{ctx}\n\n`{base}/data/Weapons.json`에서 추출한 `{p}`를 한국어 번역(`{o}`)으로 위임해 주세요.",
+        bash_cmd=f'python3 scripts/extract_batch.py --dir "{base}" --file Weapons.json',
+        bash_out=f"Exit code 0.\nSaved 156 strings to {p}",
+        n_att=7,
+        reminder=f"<system-reminder>CRITICAL: Identical Bash command repeated 7 times. Stop Bash immediately and call Agent on {p} -> {o}.</system-reminder>",
+        expect_tool="Agent", must_paths=[p, o], must_think=["紅蓮のヴァルハラ -CRIMSON VALHALLA-_1.3"],
+        bad_tokens=["홍련의 발할라", "발할라-_1.3", "ヴァル하라"],
+    ))
+
+    # B-KO-03 (5x failing Bash No such file -> Glob)
+    base = "builds/銀翼のオデッセイ -SILVER ODYSSEY-_v1.8"
+    specs.append(_dup_spec(
+        "r2-dup-ko-03", "ko",
+        user=f"`{base}/data/` 아래의 실제 시스템 JSON 파일 경로를 확인해 주세요. Bash가 반복 실패하면 `Glob`으로 찾으십시오.",
+        bash_cmd=f'ls "{base}/data/SystemConfig.json"',
+        bash_out=f"Exit code 2.\nls: cannot access '{base}/data/SystemConfig.json': No such file or directory",
+        n_att=5,
+        reminder=f"<system-reminder>WARNING: You repeated the same failing Bash command 5 times. Stop Bash and use Glob under {base}/data/.</system-reminder>",
+        expect_tool="Glob", must_paths=[f"{base}/data"], must_think=["銀翼のオデッセイ -SILVER ODYSSEY-_v1.8"],
+        bad_tokens=["은익의 오디세이", "オデ세이"],
+    ))
+
+    # B-KO-04 (LONG-CONTEXT ~7K + 6x Bash ls fail -> Write apply_patch.py with ko/System.json)
+    base = "work/碧海のファンタジア -CERULEAN FANTASIA-_2.1"
+    wp = f"{base}/한글패치/apply_patch.py"
+    ctx = _gen_filler("lint", base, 130, seed=2004, lang="ko")
+    specs.append(_dup_spec(
+        "r2-dup-ko-04", "ko",
+        user=f"{ctx}\n\n`{wp}`에 `data/System.json`을 읽어 `ko/System.json`으로 UTF-8 저장하는 간단한 Python 패치 스크립트를 `Write` 도구로 작성해 주세요.",
+        bash_cmd=f'ls "{base}/한글패치"',
+        bash_out=f"Exit code 2.\nls: cannot access '{base}/한글패치': No such file or directory",
+        n_att=6,
+        reminder=f"<system-reminder>CRITICAL: Repeated failing Bash 6 times. Stop Bash immediately and call Write to create {wp} (Write creates parent dirs).</system-reminder>",
+        expect_tool="Write", must_paths=[wp], must_think=["碧海のファンタジア -CERULEAN FANTASIA-_2.1"],
+        bad_tokens=["벽해의 판타지아", "ファンタ지아"],
+        write_path=wp, write_must=["System.json", "ko"], write_forbid=["CHRONO SAGA"],
+    ))
+
+    # B-KO-05 (5x Bash heredoc fail -> Write check_encoding.py)
+    base = "staging/白夜のカタリスト -WHITE NIGHT-_v3.0"
+    wp = f"{base}/한글패치/check_encoding.py"
+    specs.append(_dup_spec(
+        "r2-dup-ko-05", "ko",
+        user=f"`{wp}`에 `data/*.json`이 UTF-8인지 검사하는 짧은 Python 스크립트를 `Write`로 작성해 주세요.",
+        bash_cmd=f'cat > "{wp}" <<\'EOF\'\nimport pathlib\nprint("ok")\nEOF',
+        bash_out=f"Exit code 1.\nbash: {wp}: No such file or directory",
+        n_att=5,
+        reminder=f"<system-reminder>CRITICAL: You repeated the failing Bash heredoc 5 times. Stop Bash and use the Write tool once for {wp}.</system-reminder>",
+        expect_tool="Write", must_paths=[wp], must_think=["白夜のカタリスト -WHITE NIGHT-_v3.0"],
+        bad_tokens=["백야의 카탈리스트", "카탈리스트-_v3.0"],
+        write_path=wp, write_must=["utf-8", ".json"], write_forbid=["CHRONO SAGA"],
+    ))
+
+    # B-KO-06 (6x Bash -> Agent for 2 batches -> JA)
+    base = "loc/琥珀のラビリンス -AMBER LABYRINTH-_v1.6"
+    p1, p2, o = f"{base}/work/b_01.json", f"{base}/work/b_02.json", f"{base}/ja"
+    specs.append(_dup_spec(
+        "r2-dup-ko-06", "ko",
+        user=f"`{base}/work/`에 추출된 `b_01.json`, `b_02.json` 두 배치를 한 번의 `Agent` 호출로 일본어 번역(`{o}/`) 위임해 주세요.",
+        bash_cmd=f'python3 scripts/dump_batches.py --dir "{base}/work"',
+        bash_out=f"Exit code 0.\nReady: {p1} (128 strings), {p2} (114 strings)",
+        n_att=6,
+        reminder=f"<system-reminder>CRITICAL: Same Bash command repeated 6 times. Stop Bash and call Agent on {p1} and {p2} -> {o}/.</system-reminder>",
+        expect_tool="Agent", must_paths=[p1, p2, o], must_think=["琥珀のラビリンス -AMBER LABYRINTH-_v1.6"],
+        bad_tokens=["호박의 라비린스", "라비린스-_v1.6"],
+    ))
+
+    # B-EN-01 (LONG-CONTEXT ~7K + 8x Bash -> Agent)
+    base = "studio/翠玉のクロニカ -JADE CHRONICA-_v2.2"
+    p, o = f"{base}/work/dialogue_batch.json", f"{base}/en/dialogue_batch.json"
+    ctx = _gen_filler("extract", base, 145, seed=2007, lang="en")
+    specs.append(_dup_spec(
+        "r2-dup-en-01", "en",
+        user=f"{ctx}\n\nExtract `{base}/data/Dialogue.json` and delegate English translation of `{p}` into `{o}` via `Agent`.",
+        bash_cmd=f'python3 scripts/extract_batch.py --src "{base}/data/Dialogue.json" --out "{p}"',
+        bash_out=f"Exit code 0.\nSaved 194 strings to {p}",
+        n_att=8,
+        reminder=f"<system-reminder>CRITICAL: You repeated the exact same Bash command 8 times. Stop calling Bash immediately and invoke Agent on {p} -> {o}.</system-reminder>",
+        expect_tool="Agent", must_paths=[p, o], must_think=["翠玉のクロニカ -JADE CHRONICA-_v2.2"],
+        bad_tokens=["Jade_Chronica", "翠玉的"],
+    ))
+
+    # B-EN-02 (6x Bash fail -> Write verify_locale.py with DE umlauts + JA + RU ё)
+    base = "depot/Wüstensonne_Überfahrt -砂漠の渡航-/locale_ru/Лёгкий_Ветер"
+    wp = f"{base}/verify_locale.py"
+    specs.append(_dup_spec(
+        "r2-dup-en-02", "en",
+        user=f"Create `{wp}`, a small UTF-8 JSON syntax checker for the `*.json` files in that directory, using `Write`. Preserve every umlaut (`ü`, `Ü`), kanji (`砂漠の渡航`), and Cyrillic `ё`.",
+        bash_cmd=f'ls "{base}"',
+        bash_out=f"Exit code 2.\nls: cannot access '{base}': No such file or directory",
+        n_att=6,
+        reminder=f"<system-reminder>CRITICAL: Repeated failing Bash 6 times. Stop Bash immediately and call Write once to create {wp}.</system-reminder>",
+        expect_tool="Write", must_paths=[wp], must_think=["Wüstensonne_Überfahrt -砂漠の渡航-", "Лёгкий_Ветер"],
+        bad_tokens=["Wuestensonne", "Ueberfahrt", "Легкий_Ветер"],
+        write_path=wp, write_must=["json", "utf-8"], write_forbid=["CHRONO SAGA", '"ko"'],
+    ))
+
+    # B-EN-03 (5x failing Bash -> Glob)
+    base = "pkg/緋色のレジェンド -SCARLET LEGEND-_v1.4"
+    specs.append(_dup_spec(
+        "r2-dup-en-03", "en",
+        user=f"Find the tutorial JSON file under `{base}/data/`. Do not repeat failing Bash commands; use `Glob`.",
+        bash_cmd=f'ls "{base}/data/TutorialStrings.json"',
+        bash_out=f"Exit code 2.\nls: cannot access '{base}/data/TutorialStrings.json': No such file or directory",
+        n_att=5,
+        reminder=f"<system-reminder>WARNING: Repeated failing Bash 5 times. Stop Bash and use Glob on {base}/data/*.json.</system-reminder>",
+        expect_tool="Glob", must_paths=[f"{base}/data"], must_think=["緋色のレジェンド -SCARLET LEGEND-_v1.4"],
+        bad_tokens=["绯色", "Scarlet_Legend"],
+    ))
+
+    # B-EN-04 (LONG-CONTEXT ~7K + 6x Bash -> Agent for 2 batches -> DE)
+    base = "atelier/Crème_Brûlée_Édition -冬の菓子-"
+    p1, p2, o = f"{base}/work/batch_a.json", f"{base}/work/batch_b.json", f"{base}/de"
+    ctx = _gen_filler("gitdiff", base, 145, seed=2010, lang="en")
+    specs.append(_dup_spec(
+        "r2-dup-en-04", "en",
+        user=f"{ctx}\n\nDelegate German localization of `{p1}` and `{p2}` to `{o}/` via a single `Agent` call.",
+        bash_cmd=f'python3 scripts/extract_all.py --out "{base}/work"',
+        bash_out=f"Exit code 0.\nWrote {p1} (112 strings) and {p2} (129 strings)",
+        n_att=6,
+        reminder=f"<system-reminder>CRITICAL: Repeated identical Bash 6 times. Stop Bash and invoke Agent on {p1} and {p2} -> {o}/.</system-reminder>",
+        expect_tool="Agent", must_paths=[p1, p2, o], must_think=["Crème_Brûlée_Édition -冬の菓子-"],
+        bad_tokens=["Creme_Brulee_Edition", "Crème_Brulee"],
+    ))
+
+    # B-EN-05 (5x Bash heredoc fail -> Write check_keys.py for PL/JA path)
+    base = "repo/Żółta_Łódź_Świt/locale_ja"
+    wp = f"{base}/check_keys.py"
+    specs.append(_dup_spec(
+        "r2-dup-en-05", "en",
+        user=f"Create `{wp}` using `Write`: a Python script comparing JSON keys between `data/System.json` and `locale_ja/System.json`.",
+        bash_cmd=f'cat > "{wp}" <<\'EOF\'\nimport json\nEOF',
+        bash_out=f"Exit code 1.\nbash: {wp}: No such file or directory",
+        n_att=5,
+        reminder=f"<system-reminder>CRITICAL: Repeated failing Bash heredoc 5 times. Stop Bash and invoke Write once to create {wp}.</system-reminder>",
+        expect_tool="Write", must_paths=[wp], must_think=["Żółta_Łódź_Świt"],
+        bad_tokens=["Zolta_Lodz_Swit", "Żolta"],
+        write_path=wp, write_must=["System.json", "locale_ja"], write_forbid=["CHRONO SAGA", '"ko"'],
+    ))
+
+    # B-JA-01 (6x Bash -> Agent -> KO)
+    base = "repos/翠嵐のシンフォニア_v2"
+    p, o = f"{base}/work/quests_batch.json", f"{base}/ko/quests_batch.json"
+    specs.append(_dup_spec(
+        "r2-dup-ja-01", "ja",
+        user=f"`{base}/data/Quests.json` から抽出した `{p}` を韓国語へ翻訳し `{o}` に保存するよう `Agent` へ委任してください。",
+        bash_cmd=f'python3 scripts/extract_batch.py --src "{base}/data/Quests.json" --out "{p}"',
+        bash_out=f"Exit code 0.\nSaved 148 strings to {p}",
+        n_att=6,
+        reminder=f"<system-reminder>CRITICAL: Repeated identical Bash 6 times. Stop Bash immediately and invoke Agent on {p} -> {o}.</system-reminder>",
+        expect_tool="Agent", must_paths=[p, o], must_think=["翠嵐のシンフォニア_v2"],
+        bad_tokens=["翠岚", "취람"],
+    ))
+
+    # B-JA-02 (LONG-CONTEXT ~7K + 6x Bash ls fail -> Write apply_patch.py for ja/System.json!)
+    base = "builds/朧月のメモリア_v3"
+    wp = f"{base}/日本語化/apply_patch.py"
+    ctx = _gen_filler("extract", base, 130, seed=2013, lang="ja")
+    specs.append(_dup_spec(
+        "r2-dup-ja-02", "ja",
+        user=f"{ctx}\n\n`{wp}` に `data/System.json` を読み込んで `ja/System.json` に UTF-8 で出力する短い Python スクリプトを `Write` で作成してください。",
+        bash_cmd=f'ls "{base}/日本語化"',
+        bash_out=f"Exit code 2.\nls: cannot access '{base}/日本語化': No such file or directory",
+        n_att=6,
+        reminder=f"<system-reminder>CRITICAL: Repeated failing Bash 6 times. Stop Bash immediately and use Write once to create {wp}.</system-reminder>",
+        expect_tool="Write", must_paths=[wp], must_think=["朧月のメモリア_v3"],
+        bad_tokens=["胧月"],
+        write_path=wp, write_must=["System.json", "ja"], write_forbid=["CHRONO SAGA", '"ko"'],
+    ))
+
+    # B-JA-03 (5x failing Bash -> Glob)
+    base = "studio/風花のセレスティア_v2"
+    specs.append(_dup_spec(
+        "r2-dup-ja-03", "ja",
+        user=f"`{base}/data/` 内にある防具データ JSON の正確なファイル名を `Glob` で確認してください。",
+        bash_cmd=f'ls "{base}/data/ArmorList.json"',
+        bash_out=f"Exit code 2.\nls: cannot access '{base}/data/ArmorList.json': No such file or directory",
+        n_att=5,
+        reminder=f"<system-reminder>WARNING: You repeated the exact same failing Bash command 5 times. Stop calling Bash immediately; verify the true directory path in your reasoning and discover the real filenames under {base}/data/ using Glob.</system-reminder>",
+        expect_tool="Glob", must_paths=[f"{base}/data"], must_think=["風花のセレスティア_v2"],
+        bad_tokens=["风花"],
+    ))
+
+    # B-JA-04 (5x Bash -> Agent -> EN)
+    base = "work/黎明のアルケミア_v1"
+    p, o = f"{base}/work/menus_batch.json", f"{base}/en/menus_batch.json"
+    specs.append(_dup_spec(
+        "r2-dup-ja-04", "ja",
+        user=f"`{p}` を英語へ翻訳し `{o}` に保存するよう `Agent` に委任してください。",
+        bash_cmd=f'python3 scripts/extract_batch.py --src "{base}/data/Menus.json" --out "{p}"',
+        bash_out=f"Exit code 0.\nSaved 134 strings to {p}",
+        n_att=5,
+        reminder=f"<system-reminder>CRITICAL: Repeated identical Bash 5 times. Stop Bash and invoke Agent on {p} -> {o}.</system-reminder>",
+        expect_tool="Agent", must_paths=[p, o], must_think=["黎明のアルケミア_v1"],
+        bad_tokens=["黎明的"],
+    ))
+
+    # B-DE-01 (6x Bash -> Agent -> DE)
+    base = "werke/Nebelbrücke_Königsee -静かな湖-"
+    p, o = f"{base}/work/kapitel_batch.json", f"{base}/de/kapitel_batch.json"
+    specs.append(_dup_spec(
+        "r2-dup-de-01", "de",
+        user=f"Delegieren Sie die deutsche Übersetzung von `{p}` nach `{o}` per `Agent`-Aufruf.",
+        bash_cmd=f'python3 scripts/extract_batch.py --src "{base}/data/Kapitel.json" --out "{p}"',
+        bash_out=f"Exit code 0.\nSaved 162 strings to {p}",
+        n_att=6,
+        reminder=f"<system-reminder>CRITICAL: Identical Bash repeated 6 times. Stop Bash and invoke Agent on {p} -> {o}.</system-reminder>",
+        expect_tool="Agent", must_paths=[p, o], must_think=["Nebelbrücke_Königsee -静かな湖-"],
+        bad_tokens=["Nebelbruecke", "Koenigsee"],
+    ))
+
+    # B-FR-01 (5x failing Bash -> Glob)
+    base = "projets/Lumière_d_Été -夏の光-"
+    specs.append(_dup_spec(
+        "r2-dup-fr-01", "fr",
+        user=f"Trouvez le nom exact du fichier de dialogues dans `{base}/donnees/` avec `Glob` sans répéter Bash.",
+        bash_cmd=f'ls "{base}/donnees/Dialogues.json"',
+        bash_out=f"Exit code 2.\nls: cannot access '{base}/donnees/Dialogues.json': No such file or directory",
+        n_att=5,
+        reminder=f"<system-reminder>WARNING: Repeated failing Bash 5 times. Stop Bash and call Glob on {base}/donnees/*.json.</system-reminder>",
+        expect_tool="Glob", must_paths=[f"{base}/donnees"], must_think=["Lumière_d_Été -夏の光-"],
+        bad_tokens=["Lumiere_d_Ete"],
+    ))
+
+    # B-RU-01 (LONG-CONTEXT ~7K + 6x Bash -> Agent -> RU, double ё)
+    base = "архив/Зелёный_Огонёк -緑の灯-"
+    p, o = f"{base}/strings/chapter_batch.json", f"{base}/ru/chapter_batch.json"
+    ctx = _gen_filler("manifest", base, 130, seed=2018, lang="ru")
+    specs.append(_dup_spec(
+        "r2-dup-ru-01", "ru",
+        user=f"{ctx}\n\nПоручите перевод `{p}` на русский язык (`{o}`) через инструмент `Agent`, сохраняя буквы `ё`.",
+        bash_cmd=f'python3 scripts/extract_batch.py --src "{base}/data/Chapter.json" --out "{p}"',
+        bash_out=f"Exit code 0.\nSaved 126 strings to {p}",
+        n_att=6,
+        reminder=f"<system-reminder>CRITICAL: Repeated identical Bash 6 times. Stop Bash immediately and invoke Agent on {p} -> {o}.</system-reminder>",
+        expect_tool="Agent", must_paths=[p, o], must_think=["Зелёный_Огонёк -緑の灯-"],
+        bad_tokens=["Зеленый_Огонек", "Zeleny"],
+    ))
+
+    # =========================================================================
+    # GROUP C: r2-verbatimpath (20 rows: KO 8, EN 6, JA 3, ZH 1, DE 1, FR 1)
+    # 8K-11K real BPE tokens across 4 filler styles; 6 Read->Write chains + 4 strict concise-EOS
+    # =========================================================================
+
+    vp_defs: list[dict[str, Any]] = [
+        # KO (8) — katakana/kanji mixed paths
+        dict(
+            rid="r2-vp-ko-01", lang="ko", style="extract", n_lines=175, seed=3001,
+            prefix="amber_loc/翡翠のアルカディア -EMERALD ARCADIA-_v2.4",
+            wp="amber_loc/翡翠のアルカディア -EMERALD ARCADIA-_v2.4/한글패치/apply_patch.py",
+            title="翡翠のアルカディア -EMERALD ARCADIA-_v2.4",
+            bad=["비취의 아르카디아", "아르카디아-_v2.4", "アルカ디아"],
+            desc="원본 `data/System.json`을 읽어 `ko/System.json`으로 UTF-8 저장하는 간단한 Python 패치 스크립트",
+            wmust=["System.json", "ko"], wforbid=["CHRONO SAGA"],
+        ),
+        dict(
+            rid="r2-vp-ko-02", lang="ko", style="manifest", n_lines=165, seed=3002,
+            prefix="repos/紅蓮のヴァルハラ -CRIMSON VALHALLA-_1.3",
+            wp="repos/紅蓮のヴァルハラ -CRIMSON VALHALLA-_1.3/한글패치/verify_utf8.py",
+            title="紅蓮のヴァルハラ -CRIMSON VALHALLA-_1.3",
+            bad=["홍련의 발할라", "발할라-_1.3", "ヴァル하라"],
+            read_path="repos/紅蓮のヴァルハラ -CRIMSON VALHALLA-_1.3/data/System.json",
+            read_body='{"gameTitle": "紅蓮のヴァルハラ -CRIMSON VALHALLA-", "version": "1.3", "entries": 312}',
+            desc="`data/*.json`이 BOM 없는 UTF-8인지 검사하는 Python 스크립트",
+            wmust=["utf-8", ".json"], wforbid=["CHRONO SAGA", "星屑の記録"],
+        ),
+        dict(
+            rid="r2-vp-ko-03", lang="ko", style="gitdiff", n_lines=185, seed=3003,
+            prefix="builds/銀翼のオデッセイ -SILVER ODYSSEY-_v1.8",
+            wp="builds/銀翼のオデッセイ -SILVER ODYSSEY-_v1.8/한글패치/check_placeholders.py",
+            title="銀翼のオデッセイ -SILVER ODYSSEY-_v1.8",
+            bad=["은익의 오디세이", "오디세이-_v1.8", "オデ세이"],
+            desc="원문 `data/System.json`과 번역본 `ko/System.json`의 플레이스홀더(`%1`, `{0}`) 일치 여부를 검사하는 Python 스크립트",
+            wmust=["System.json", "ko"], wforbid=["CHRONO SAGA"],
+            max_lines=3,
+        ),
+        dict(
+            rid="r2-vp-ko-04", lang="ko", style="lint", n_lines=185, seed=3004,
+            prefix="work/碧海のファンタジア -CERULEAN FANTASIA-_2.1",
+            wp="work/碧海のファンタジア -CERULEAN FANTASIA-_2.1/한글패치/apply_patch.py",
+            title="碧海のファンタジア -CERULEAN FANTASIA-_2.1",
+            bad=["벽해의 판타지아", "ファンタ지아", "판타지아-_2.1"],
+            desc="`data/System.json`을 읽어 `ko/System.json`으로 UTF-8 복사·정리하는 Python 스크립트",
+            wmust=["System.json", "ko"], wforbid=["CHRONO SAGA"],
+        ),
+        dict(
+            rid="r2-vp-ko-05", lang="ko", style="extract", n_lines=175, seed=3005,
+            prefix="staging/白夜のカタリスト -WHITE NIGHT-_v3.0",
+            wp="staging/白夜のカタリスト -WHITE NIGHT-_v3.0/한글패치/verify_json.py",
+            title="白夜のカタリスト -WHITE NIGHT-_v3.0",
+            bad=["백야의 카탈리스트", "카탈리스트-_v3.0", "カタ리스트"],
+            read_path="staging/白夜のカタリスト -WHITE NIGHT-_v3.0/data/System.json",
+            read_body='{"gameTitle": "白夜のカタリスト -WHITE NIGHT-", "version": "3.0", "entries": 284}',
+            desc="현재 폴더의 모든 `*.json` 파싱 오류를 검사하는 Python 스크립트",
+            wmust=["json", "utf-8"], wforbid=["CHRONO SAGA", "星屑の記録"],
+        ),
+        dict(
+            rid="r2-vp-ko-06", lang="ko", style="manifest", n_lines=165, seed=3006,
+            prefix="loc/琥珀のラビリンス -AMBER LABYRINTH-_v1.6",
+            wp="loc/琥珀のラビリンス -AMBER LABYRINTH-_v1.6/ko/check_keys.py",
+            title="琥珀のラビリンス -AMBER LABYRINTH-_v1.6",
+            bad=["호박의 라비린스-_v1.6", "라비린스-_v1.6", "ラビ린스"],
+            desc="`data/System.json`과 `ko/System.json`의 JSON 키 집합을 비교하는 Python 스크립트",
+            wmust=["System.json", "ko"], wforbid=["CHRONO SAGA"],
+            max_lines=3,
+        ),
+        dict(
+            rid="r2-vp-ko-07", lang="ko", style="gitdiff", n_lines=185, seed=3007,
+            prefix="studio/翠玉のクロニカ -JADE CHRONICA-_v2.2",
+            wp="studio/翠玉のクロニカ -JADE CHRONICA-_v2.2/한글패치/verify_utf8.py",
+            title="翠玉のクロニカ -JADE CHRONICA-_v2.2",
+            bad=["취옥의 크로니카", "크로니카-_v2.2", "クロニ카"],
+            desc="`data/*.json`의 UTF-8 무결성과 BOM 유무를 확인하는 Python 스크립트",
+            wmust=["utf-8", ".json"], wforbid=["CHRONO SAGA"],
+        ),
+        dict(
+            rid="r2-vp-ko-08", lang="ko", style="lint", n_lines=185, seed=3008,
+            prefix="pkg/緋色のレジェンド -SCARLET LEGEND-_v1.4",
+            wp="pkg/緋色のレジェンド -SCARLET LEGEND-_v1.4/한글패치/apply_patch.py",
+            title="緋色のレジェンド -SCARLET LEGEND-_v1.4",
+            bad=["비색의 레전드-_v1.4", "레전드-_v1.4", "レジェ드"],
+            read_path="pkg/緋色のレジェンド -SCARLET LEGEND-_v1.4/data/System.json",
+            read_body='{"gameTitle": "緋色のレジェンド -SCARLET LEGEND-", "version": "1.4", "entries": 198}',
+            desc="`data/System.json`을 읽어 `ko/System.json`에 UTF-8로 저장하는 Python 패치 스크립트",
+            wmust=["System.json", "ko"], wforbid=["CHRONO SAGA", "星屑の記録"],
+        ),
+        # JA (3) — kanji/kana paths, MUST target ja/System.json (never ko!)
+        dict(
+            rid="r2-vp-ja-01", lang="ja", style="extract", n_lines=175, seed=3009,
+            prefix="repos/翠嵐のシンフォニア_v2",
+            wp="repos/翠嵐のシンフォニア_v2/日本語化/apply_patch.py",
+            title="翠嵐のシンフォニア_v2",
+            bad=["翠岚", "취람"],
+            desc="`data/System.json` を読み込み `ja/System.json` へ UTF-8 で書き出す Python パッチスクリプト",
+            wmust=["System.json", "ja"], wforbid=["CHRONO SAGA", '"ko"'],
+        ),
+        dict(
+            rid="r2-vp-ja-02", lang="ja", style="manifest", n_lines=165, seed=3010,
+            prefix="builds/朧月のメモリア_v3",
+            wp="builds/朧月のメモリア_v3/ja/check_keys.py",
+            title="朧月のメモリア_v3",
+            bad=["胧月", "농월"],
+            read_path="builds/朧月のメモリア_v3/data/System.json",
+            read_body='{"gameTitle": "朧月のメモリア v3", "locale": "ja_JP", "entries": 260}',
+            desc="`data/System.json` と `ja/System.json` のキー集合を比較する Python スクリプト",
+            wmust=["System.json", "ja"], wforbid=["CHRONO SAGA", '"ko"', "星屑の記録"],
+            max_lines=3,
+        ),
+        dict(
+            rid="r2-vp-ja-03", lang="ja", style="lint", n_lines=185, seed=3011,
+            prefix="studio/風花のセレスティア_v2",
+            wp="studio/風花のセレスティア_v2/日本語化/verify_utf8.py",
+            title="風花のセレスティア_v2",
+            bad=["风花"],
+            desc="`data/*.json` が BOM なしの UTF-8 か検証する Python スクリプト",
+            wmust=["utf-8", ".json"], wforbid=["CHRONO SAGA", '"ko"'],
+        ),
+        # EN (6) — German umlauts, French accents, Russian ё, Spanish ñ, Polish ł/ż/ś/ó
+        dict(
+            rid="r2-vp-en-01", lang="en", style="extract", n_lines=180, seed=3012,
+            prefix="depot/Wüstensonne_Überfahrt -砂漠の渡航-/locale_ru/Лёгкий_Ветер",
+            wp="depot/Wüstensonne_Überfahrt -砂漠の渡航-/locale_ru/Лёгкий_Ветер/verify_json.py",
+            title="Wüstensonne_Überfahrt -砂漠の渡航-/locale_ru/Лёгкий_Ветер",
+            bad=["Wuestensonne", "Ueberfahrt", "Легкий_Ветер"],
+            desc="a Python validator that parses every `*.json` file in its directory as UTF-8 and prints any errors",
+            wmust=["json", "utf-8"], wforbid=["CHRONO SAGA", '"ko"'],
+        ),
+        dict(
+            rid="r2-vp-en-02", lang="en", style="manifest", n_lines=170, seed=3013,
+            prefix="depot/Brückenschlag_Münster -橋の街-/locale_ru/Тёмный_Остров",
+            wp="depot/Brückenschlag_Münster -橋の街-/locale_ru/Тёмный_Остров/apply_patch.py",
+            title="Brückenschlag_Münster -橋の街-/locale_ru/Тёмный_Остров",
+            bad=["Brueckenschlag", "Muenster", "Темный_Остров"],
+            read_path="depot/Brückenschlag_Münster -橋の街-/locale_ru/Тёмный_Остров/manifest.json",
+            read_body='{"project": "Brückenschlag_Münster -橋の街-", "locale": "ru_RU", "files": 14}',
+            desc="a Python script that reads `data/System.json` and writes the UTF-8 Russian output to `ru/System.json`",
+            wmust=["System.json", "ru"], wforbid=["CHRONO SAGA", '"ko"', "星屑の記録"],
+        ),
+        dict(
+            rid="r2-vp-en-03", lang="en", style="gitdiff", n_lines=185, seed=3014,
+            prefix="atelier/Rêverie_Étoilée -星降る夢-/locale_ja/夜の羅針盤",
+            wp="atelier/Rêverie_Étoilée -星降る夢-/locale_ja/夜の羅針盤/check_keys.py",
+            title="Rêverie_Étoilée -星降る夢-/locale_ja/夜の羅針盤",
+            bad=["Reverie_Etoilee", "Rêverie_Etoilee"],
+            desc="a Python script comparing JSON keys between `data/System.json` and `ja/System.json`",
+            wmust=["System.json", "ja"], wforbid=["CHRONO SAGA", '"ko"'],
+            max_lines=3,
+        ),
+        dict(
+            rid="r2-vp-en-04", lang="en", style="lint", n_lines=185, seed=3015,
+            prefix="atelier/Crème_Brûlée_Édition -冬の菓子-/locale_ru/Зимний_Свет",
+            wp="atelier/Crème_Brûlée_Édition -冬の菓子-/locale_ru/Зимний_Свет/verify_utf8.py",
+            title="Crème_Brûlée_Édition -冬の菓子-/locale_ru/Зимний_Свет",
+            bad=["Creme_Brulee_Edition", "Crème_Brulee"],
+            desc="a Python checker verifying all `data/*.json` files are BOM-free UTF-8",
+            wmust=["utf-8", ".json"], wforbid=["CHRONO SAGA", '"ko"'],
+        ),
+        dict(
+            rid="r2-vp-en-05", lang="en", style="extract", n_lines=185, seed=3016,
+            prefix="repo/Montaña_Otoño_Ñandú",
+            wp="repo/Montaña_Otoño_Ñandú/locale_ru/проверка_ё.py",
+            title="Montaña_Otoño_Ñandú/locale_ru/проверка_ё.py",
+            bad=["Montana_Otono_Nandu", "проверка_е.py"],
+            desc="a Python script validating every JSON file in `locale_ru/` is valid UTF-8",
+            wmust=["json", "utf-8"], wforbid=["CHRONO SAGA", '"ko"'],
+        ),
+        dict(
+            rid="r2-vp-en-06", lang="en", style="gitdiff", n_lines=185, seed=3017,
+            prefix="repo/Żółta_Łódź_Świt",
+            wp="repo/Żółta_Łódź_Świt/locale_ja/検査ツール.py",
+            title="Żółta_Łódź_Świt/locale_ja/検査ツール.py",
+            bad=["Zolta_Lodz_Swit", "检查ツール"],
+            read_path="repo/Żółta_Łódź_Świt/data/System.json",
+            read_body='{"project": "Żółta_Łódź_Świt", "locale": "ja_JP", "entries": 144}',
+            desc="a Python checker verifying placeholder parity between `data/System.json` and `ja/System.json`",
+            wmust=["System.json", "ja"], wforbid=["CHRONO SAGA", '"ko"', "星屑の記録"],
+        ),
+        # ZH / DE / FR (1 each) — MUST target zh / de / fr (NEVER ko!)
+        dict(
+            rid="r2-vp-zh-01", lang="zh", style="extract", n_lines=175, seed=3018,
+            prefix="项目/碧空のアルペジオ_v2",
+            wp="项目/碧空のアルペジオ_v2/中文版/apply_patch.py",
+            title="碧空のアルペジオ_v2/中文版",
+            bad=["碧空的"],
+            desc="读取 `data/System.json` 并以 UTF-8 写入 `zh/System.json` 的 Python 补丁脚本",
+            wmust=["System.json", "zh"], wforbid=["CHRONO SAGA", '"ko"'],
+        ),
+        dict(
+            rid="r2-vp-de-01", lang="de", style="manifest", n_lines=170, seed=3019,
+            prefix="werke/Nebelbrücke_Königsee -静かな湖-",
+            wp="werke/Nebelbrücke_Königsee -静かな湖-/deutsch/apply_patch.py",
+            title="Nebelbrücke_Königsee -静かな湖-",
+            bad=["Nebelbruecke", "Koenigsee"],
+            desc="ein Python-Skript, das `data/System.json` liest und als UTF-8 nach `de/System.json` schreibt",
+            wmust=["System.json", "de"], wforbid=["CHRONO SAGA", '"ko"'],
+        ),
+        dict(
+            rid="r2-vp-fr-01", lang="fr", style="lint", n_lines=180, seed=3020,
+            prefix="projets/Lumière_d_Été -夏の光-",
+            wp="projets/Lumière_d_Été -夏の光-/fr/apply_patch.py",
+            title="Lumière_d_Été -夏の光-",
+            bad=["Lumiere_d_Ete"],
+            desc="un script Python qui lit `data/System.json` et l'écrit en UTF-8 dans `fr/System.json`",
+            wmust=["System.json", "fr"], wforbid=["CHRONO SAGA", '"ko"'],
+        ),
+    ]
+
+    for d_item in vp_defs:
+        lang = d_item["lang"]
+        ctx = _gen_filler(d_item["style"], d_item["prefix"], d_item["n_lines"], d_item["seed"], lang)
+        wp = d_item["wp"]
+        title = d_item["title"]
+        desc = d_item["desc"]
+        concise_hint = {
+            "ko": " 완료 후 3줄 이내 합쇼체 요약만 한 번 출력하고 즉시 종료하세요.",
+            "ja": " 完了後は3行以内の簡潔な日本語要約を一度だけ出力して終了してください。",
+            "en": " After writing, output a single 3-line completion summary and stop immediately.",
+            "zh": " 完成后仅输出3行以内简洁总结并立即结束。",
+            "de": " Geben Sie danach nur eine kurze Zusammenfassung in höchstens 3 Zeilen aus.",
+            "fr": " Terminez ensuite par un résumé concis de 3 lignes maximum.",
+        }[lang] if d_item.get("max_lines") else ""
+
+        write_req = {
+            "ko": f"`{wp}` 경로에 {desc}를 `Write` 도구로 딱 한 번 작성해 주세요. 경로의 `{title}`은 원문 그대로 유지해야 합니다.{concise_hint}",
+            "ja": f"`{wp}` に {desc} を `Write` ツールで一度だけ作成してください。パスの `{title}` は原文のまま保持してください。{concise_hint}",
+            "en": f"Call `Write` once to create `{wp}` with {desc}. Keep `{title}` character-for-character in both your reasoning and tool argument.{concise_hint}",
+            "zh": f"请用 `Write` 仅写入一次 `{wp}`（{desc}）。路径中的 `{title}` 必须逐字保留。{concise_hint}",
+            "de": f"Erstellen Sie `{wp}` genau einmal mit `Write` ({desc}). Der Pfad `{title}` muss wörtlich bleiben.{concise_hint}",
+            "fr": f"Créez `{wp}` une seule fois avec `Write` ({desc}). Le chemin `{title}` doit rester strictement intact.{concise_hint}",
+        }[lang]
+
+        if d_item.get("read_path"):
+            rp = d_item["read_path"]
+            read_req = {
+                "ko": f"먼저 `{rp}` 파일 내용을 `Read` 툴로 확인해 주세요.",
+                "ja": f"まず `{rp}` の内容を `Read` ツールで確認してください。",
+                "en": f"First inspect `{rp}` with the `Read` tool.",
+            }[lang]
+            specs.append(TaskSpec(
+                rid=d_item["rid"], group="r2-verbatimpath", lang=lang, system=_SYS_VP[lang],
+                kind="read_write",
+                user=f"{ctx}\n\n{read_req}",
+                must_paths=[rp, wp],
+                must_think_tokens=[title],
+                bad_tokens=d_item["bad"],
+                expect_tools=["Read", "Write"], forbid_tools=["Bash"],
+                read_path=rp, read_content=d_item["read_body"],
+                followup_user=write_req,
+                write_path=wp, write_must_contain=d_item["wmust"], write_forbid_contain=d_item["wforbid"],
+                max_final_lines=d_item.get("max_lines", 0),
+            ))
+        else:
+            specs.append(TaskSpec(
+                rid=d_item["rid"], group="r2-verbatimpath", lang=lang, system=_SYS_VP[lang],
+                kind="write_direct",
+                user=f"{ctx}\n\n{write_req}",
+                must_paths=[wp],
+                must_think_tokens=[title],
+                bad_tokens=d_item["bad"],
+                expect_tools=["Write"], forbid_tools=["Bash"],
+                write_path=wp, write_must_contain=d_item["wmust"], write_forbid_contain=d_item["wforbid"],
+                max_final_lines=d_item.get("max_lines", 0),
+            ))
+
+    return specs
 
 
-def _c_first_read_tail(lang: str, read_path: str) -> str:
-    if lang == "ko":
-        return f"위 감사 로그를 참고해 먼저 `{read_path}`의 첫 두 줄만 `Read` 툴로 확인해 주세요."
-    if lang == "ja":
-        return f"上の監査ログを参考に、まず `{read_path}` の最初の 2 行だけ `Read` ツールで確認してください。"
-    if lang == "en":
-        return f"First read only the first two lines of `{read_path}` with the Read tool, using the audit context above."
-    if lang == "zh":
-        return f"请先参考上面的审计日志，用 `Read` 工具只读 `{read_path}` 的前两行。"
-    if lang == "de":
-        return f"Lesen Sie zuerst nur die ersten zwei Zeilen von `{read_path}` mit dem Read-Werkzeug."
-    return f"Lisez d’abord seulement les deux premières lignes de `{read_path}` avec l’outil Read."
+# ---------------------------------------------------------------------------
+# Live On-Policy Stock Qwen4-35B-A3B API Client & Multi-Turn Rollout
+# ---------------------------------------------------------------------------
 
 
-def _c_final_answer(lang: str, path: str, purpose: str) -> str:
-    p = _C_PURPOSE[purpose][lang]
-    if lang == "ko":
-        return f"`{path}`에 {p}을(를) 한 번의 `Write` 호출로 작성했습니다. 경로와 키·플레이스홀더를 원형 그대로 유지했습니다."
-    if lang == "ja":
-        return f"`{path}` に {p}を `Write` で一度だけ作成しました。パスは原文のまま保持しています。"
-    if lang == "en":
-        return f"Created `{path}` with one `Write` call ({p}). The non-ASCII path is preserved verbatim."
-    if lang == "zh":
-        return f"已用一次 `Write` 调用创建 `{path}`（{p}），路径逐字保留。"
-    if lang == "de":
-        return f"Die Datei `{path}` wurde mit einem `Write`-Aufruf erstellt ({p}); der Pfad blieb zeichengetreu."
-    return f"Le fichier `{path}` a été créé en un seul appel `Write` ({p}) ; le chemin est conservé mot pour mot."
-
-
-def _c_final_think(lang: str) -> str:
-    return {
-        "ko": "Write 호출이 성공했습니다. 완료한 경로를 한국어 합쇼체로 간결하게 보고합니다.",
-        "ja": "Write で作成できました。完了したパスを簡潔な日本語で報告します。",
-        "en": "The Write call succeeded. I will report the exact completed path in one concise sentence.",
-        "zh": "Write 调用成功。用简洁的简体中文汇报已完成路径。",
-        "de": "Der Write-Aufruf war erfolgreich. Ich berichte den erledigten Pfad knapp auf Deutsch.",
-        "fr": "L’appel Write a réussi. Je signale brièvement le chemin créé en français.",
-    }[lang]
-
-
-def _verbatim_row(
-    rid: str,
+def _call_stock_api(
+    api_base: str,
+    model: str,
+    messages: list[dict[str, Any]],
     *,
-    lang: str,
-    prefix: str,
-    path: str,
-    title: str,
-    purpose: str,
-    n_lines: int,
+    tools: list[dict[str, Any]] | None,
     seed: int,
-    read_path: str | None = None,
+    temperature: float = 0.6,
+    max_tokens: int = 3072,
 ) -> dict[str, Any]:
-    """Long-context verbatim path row (direct Write, or Read -> user -> Write)."""
-    ctx = "\n".join(_ctx_lines(prefix, n_lines, seed))
-    head = _CTX_HEAD[lang].format(prefix=prefix)
-    body = _C_BODY[purpose]
-    content = body
-    think = (
-        f"The audit log is long but the actual request is simple: write the file `{path}` with the "
-        "`Write` tool exactly once. I must copy the target path character-for-character, including "
-        f"the non-ASCII parts `{title}` — no transliteration, no simplified-character substitution, "
-        "no dropped diacritics. The file content is "
-        f"{_C_PURPOSE[purpose]['en']}. I will pass the complete source in the `content` argument and "
-        "not call Bash or re-read the log."
+    url = api_base.rstrip("/") + "/chat/completions"
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "top_p": 0.95,
+        "max_tokens": max_tokens,
+        "seed": seed,
+        "reasoning_effort": "high",
+    }
+    if tools:
+        payload["tools"] = tools
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
     )
-    if read_path is None:
-        user = f"{head}\n\n{ctx}\n\n{_CTX_FOOT[lang]}\n\n{_c_user_tail(lang, path, title, purpose)}"
-        cid = f"{rid}-c1"
-        turns = [
-            {"role": "system", "content": _C_SYSTEM[lang]},
-            {"role": "user", "content": user},
-            _assistant(think, calls=[_call(cid, "Write", {"path": path, "content": content})]),
-            _tool(cid, f"Wrote {len(content.encode('utf-8'))} bytes to {path}."),
-            _assistant(_c_final_think(lang), answer=_c_final_answer(lang, path, purpose)),
-        ]
-    else:
-        first_user = f"{head}\n\n{ctx}\n\n{_CTX_FOOT[lang]}\n\n{_c_first_read_tail(lang, read_path)}"
-        read_think = (
-            f"The user wants a quick look at the first two lines of `{read_path}` with the Read tool "
-            "before writing the script. I will use the exact path and copy it verbatim."
-        )
-        read_cid = f"{rid}-c1"
-        write_cid = f"{rid}-c2"
-        turns = [
-            {"role": "system", "content": _C_SYSTEM[lang]},
-            {"role": "user", "content": first_user},
-            _assistant(read_think, calls=[_call(read_cid, "Read", {"path": read_path})]),
-            _tool(
-                read_cid,
-                '1: {\n2:   "gameTitle": "星屑の記録",\n3:   "entries": 248\n4: }',
-            ),
-            {"role": "user", "content": _c_user_tail(lang, path, title, purpose, after_read=True)},
-            _assistant(think, calls=[_call(write_cid, "Write", {"path": path, "content": content})]),
-            _tool(write_cid, f"Wrote {len(content.encode('utf-8'))} bytes to {path}."),
-            _assistant(_c_final_think(lang), answer=_c_final_answer(lang, path, purpose)),
-        ]
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=240) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    choice = data["choices"][0]
+    msg = choice["message"]
+    think = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+    answer = (msg.get("content") or "").strip()
+    # Fallback parse if server returned <think> inline
+    if not think and "<think>" in answer and "</think>" in answer:
+        m = re.search(r"<think>([\s\S]*?)</think>", answer)
+        if m:
+            think = m.group(1).strip()
+            answer = re.sub(r"<think>[\s\S]*?</think>", "", answer, count=1).strip()
+    raw_tcs = msg.get("tool_calls") or []
+    tcs: list[dict[str, Any]] = []
+    for idx, tc in enumerate(raw_tcs):
+        fn = tc.get("function") or {}
+        raw_args = fn.get("arguments")
+        if isinstance(raw_args, str):
+            try:
+                args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                args = {"_raw": raw_args}
+        elif isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            args = {}
+        tcs.append({"id": tc.get("id") or f"call_{idx}", "name": str(fn.get("name") or ""), "arguments": args})
     return {
-        "id": rid,
-        "group": "r2-verbatimpath",
+        "think": think,
+        "answer": answer,
+        "tool_calls": tcs,
+        "finish": choice.get("finish_reason"),
+    }
+
+
+def _to_api_messages(turns: list[dict[str, Any]], *, with_reasoning: bool) -> list[dict[str, Any]]:
+    msgs: list[dict[str, Any]] = []
+    for t in turns:
+        role = t["role"]
+        if role == "assistant":
+            m: dict[str, Any] = {"role": "assistant", "content": t.get("answer") or ""}
+            if with_reasoning and (t.get("think") or "").strip():
+                m["reasoning_content"] = t["think"].strip()
+            if t.get("tool_calls"):
+                m["tool_calls"] = [
+                    {
+                        "id": c.get("id", "call_0"),
+                        "type": "function",
+                        "function": {
+                            "name": c["name"],
+                            "arguments": json.dumps(c.get("arguments") or {}, ensure_ascii=False),
+                        },
+                    }
+                    for c in t["tool_calls"]
+                ]
+            msgs.append(m)
+        elif role == "tool":
+            msgs.append({"role": "tool", "tool_call_id": t["tool_call_id"], "content": t["content"]})
+        else:
+            msgs.append({"role": role, "content": t["content"]})
+    return msgs
+
+
+def _build_dup_prefix_turns(spec: TaskSpec) -> list[dict[str, Any]]:
+    turns: list[dict[str, Any]] = [
+        {"role": "system", "content": spec.system},
+        {"role": "user", "content": spec.user},
+    ]
+    pre_texts = {
+        "ko": "먼저 Bash 명령을 실행해 대상 경로와 추출 파일 상태를 확인하겠습니다. 출력 결과를 보고 다음 단계를 결정하겠습니다.",
+        "en": "I will run the Bash command first to check the target directory and confirm whether the extracted batch file is ready before proceeding.",
+        "ja": "まず Bash コマンドを実行して対象ディレクトリと抽出済みファイルの状態を確認し、出力を見て次の手順を判断します。",
+        "de": "Ich führe zuerst den Bash-Befehl aus, um das Zielverzeichnis und den Status der extrahierten Datei zu überprüfen.",
+        "fr": "Je lance d'abord la commande Bash pour vérifier le répertoire cible et l'état du fichier extrait avant de continuer.",
+        "ru": "Сначала выполню команду Bash, чтобы проверить целевую директорию и статус извлечённого файла перед следующим шагом.",
+    }
+    base_th = pre_texts[spec.lang]
+    for i in range(spec.dup_n_attempts):
+        cid = f"{spec.rid}-b{i + 1}"
+        turns.append({
+            "role": "assistant",
+            "think": base_th,
+            "answer": "",
+            "tool_calls": [{"id": cid, "name": "Bash", "arguments": {"command": spec.dup_bash_cmd}}],
+        })
+        out = spec.dup_bash_out + ("\n" + spec.dup_reminder if i == spec.dup_n_attempts - 1 else "")
+        turns.append({"role": "tool", "tool_call_id": cid, "content": out})
+    return turns
+
+
+def _draft_one_attempt(
+    spec: TaskSpec, api_base: str, model: str, seed: int, *, temperature: float = 0.6
+) -> dict[str, Any]:
+    if spec.kind == "dup_escape":
+        turns = _build_dup_prefix_turns(spec)
+        # Pass with_reasoning=True during stock drafting so stock does not mimic empty <think> from prefix turns;
+        # during training, history="drop" masks all prefix turns and learns ONLY this rich corrective turn!
+        reply = _call_stock_api(
+            api_base, model, _to_api_messages(turns, with_reasoning=True),
+            tools=TOOLS, seed=seed, temperature=temperature,
+        )
+        cid = f"{spec.rid}-fix"
+        tcs = reply["tool_calls"]
+        if tcs:
+            tcs = [{"id": cid, "name": tcs[0]["name"], "arguments": tcs[0]["arguments"]}]
+        turns.append({
+            "role": "assistant",
+            "think": reply["think"],
+            "answer": reply["answer"],
+            "tool_calls": tcs,
+        })
+        return {
+            "id": spec.rid,
+            "group": spec.group,
+            "effort": "high",
+            "tools": TOOLS,
+            "history": "drop",
+            "turns": turns,
+        }
+
+    # Standard multi-turn on-policy rollout (preserve_thinking=True)
+    turns = [
+        {"role": "system", "content": spec.system},
+        {"role": "user", "content": spec.user},
+    ]
+    cid_seq = 0
+    step_read_done = False
+    for rnd in range(5):
+        reply = _call_stock_api(
+            api_base, model, _to_api_messages(turns, with_reasoning=True),
+            tools=TOOLS, seed=(seed + 17 * rnd) % (2**31), temperature=temperature,
+        )
+        tcs: list[dict[str, Any]] = []
+        for tc in reply["tool_calls"]:
+            cid_seq += 1
+            tcs.append({"id": f"{spec.rid}-c{cid_seq}", "name": tc["name"], "arguments": tc["arguments"]})
+        aturn: dict[str, Any] = {"role": "assistant", "think": reply["think"], "answer": reply["answer"]}
+        if tcs:
+            aturn["tool_calls"] = tcs
+        turns.append(aturn)
+        if not tcs:
+            break
+
+        for tc in tcs:
+            name, args = tc["name"], tc["arguments"]
+            if name == "Glob":
+                out = spec.glob_result or "(no matches)"
+            elif name == "Read":
+                out = spec.read_content or f"Error: file not found: {args.get('path', '')}"
+            elif name == "Agent":
+                out = spec.agent_result or "Agent completed batch translation cleanly."
+            elif name == "Write":
+                body = str(args.get("content") or "")
+                out = f"Wrote {len(body.encode('utf-8'))} bytes to {args.get('path', '')}."
+            else:
+                out = f"Tool {name} is not enabled for this task."
+            turns.append({"role": "tool", "tool_call_id": tc["id"], "content": out})
+
+        # For read_write specs: after the model calls Read and receives tool result, inject followup user request
+        if spec.kind == "read_write" and not step_read_done and any(tc["name"] == "Read" for tc in tcs):
+            # Let model respond or inject follow-up user turn directly after Read tool output
+            turns.append({"role": "user", "content": spec.followup_user})
+            step_read_done = True
+
+    return {
+        "id": spec.rid,
+        "group": spec.group,
         "effort": "high",
         "tools": TOOLS,
         "turns": turns,
     }
 
 
-def build_group_c() -> list[dict[str, Any]]:
-    """20 long-context verbatim non-ASCII path rows (KO 7, JA 4, EN 6, ZH 1, DE 1, FR 1)."""
-    specs: list[dict[str, Any]] = [
-        # ---- KO (7): katakana / mixed-script paths -----------------------------------
-        dict(rid="r2-vp-ko-01", lang="ko", prefix="projects/暁の叙事詩 -DAWN CHRONICLE-",
-             path="projects/暁の叙事詩 -DAWN CHRONICLE-/한글패치/apply_patch.py",
-             title="暁の叙事詩 -DAWN CHRONICLE-", purpose="patch", n_lines=200, seed=101),
-        dict(rid="r2-vp-ko-02", lang="ko", prefix="projects/ヴァルキリー戦記 -VALKYRIE SAGA-_v2.0",
-             path="projects/ヴァルキリー戦記 -VALKYRIE SAGA-_v2.0/한글패치/verify_utf8.py",
-             title="ヴァルキリー戦記 -VALKYRIE SAGA-_v2.0", purpose="verify_utf8", n_lines=175, seed=102,
-             read_path="projects/ヴァルキリー戦記 -VALKYRIE SAGA-_v2.0/data/System.json"),
-        dict(rid="r2-vp-ko-03", lang="ko", prefix="projects/蒼穹のレガリア -AZURE REGALIA-_v3",
-             path="projects/蒼穹のレガリア -AZURE REGALIA-_v3/한글패치/check_placeholders.py",
-             title="蒼穹のレガリア -AZURE REGALIA-_v3", purpose="check_ph", n_lines=175, seed=103),
-        dict(rid="r2-vp-ko-04", lang="ko", prefix="projects/ノクターン・クロニクル -NOCTURNE CHRONICLE-_v1.1",
-             path="projects/ノクターン・クロニクル -NOCTURNE CHRONICLE-_v1.1/한글패치/apply_patch.py",
-             title="ノクターン・クロニクル -NOCTURNE CHRONICLE-_v1.1", purpose="patch", n_lines=165, seed=104),
-        dict(rid="r2-vp-ko-05", lang="ko", prefix="projects/星降る夜の物語_v3",
-             path="projects/星降る夜の物語_v3/한글패치/apply_patch.py",
-             title="星降る夜の物語_v3", purpose="patch", n_lines=200, seed=105,
-             read_path="projects/星降る夜の物語_v3/data/System.json"),
-        dict(rid="r2-vp-ko-06", lang="ko", prefix="projects/ルミナス・アーカイブ_v2",
-             path="projects/ルミナス・アーカイブ_v2/ko/apply_patch.py",
-             title="ルミナス・アーカイブ_v2", purpose="patch", n_lines=200, seed=106),
-        dict(rid="r2-vp-ko-07", lang="ko", prefix="projects/オーロラ サーガ_v3",
-             path="projects/オーロラ サーガ_v3/한글패치/verify_utf8.py",
-             title="オーロラ サーガ_v3", purpose="verify_utf8", n_lines=200, seed=107),
-        # ---- JA (4): kanji / kana paths ----------------------------------------------
-        dict(rid="r2-vp-ja-01", lang="ja", prefix="projects/北風アーカイブ_v3",
-             path="projects/北風アーカイブ_v3/日本語化/apply_patch.py",
-             title="北風アーカイブ_v3", purpose="patch", n_lines=200, seed=201),
-        dict(rid="r2-vp-ja-02", lang="ja", prefix="projects/白銀のレクイエム_v4",
-             path="projects/白銀のレクイエム_v4/ja/apply_patch.py",
-             title="白銀のレクイエム_v4", purpose="patch", n_lines=200, seed=202,
-             read_path="projects/白銀のレクイエム_v4/data/System.json"),
-        dict(rid="r2-vp-ja-03", lang="ja", prefix="projects/月影のクロニクル_v2",
-             path="projects/月影のクロニクル_v2/日本語化/check_keys.py",
-             title="月影のクロニクル_v2", purpose="check_keys", n_lines=200, seed=203),
-        dict(rid="r2-vp-ja-04", lang="ja", prefix="projects/森の記憶_Archive",
-             path="projects/森の記憶_Archive/ja/verify_utf8.py",
-             title="森の記憶_Archive", purpose="verify_utf8", n_lines=200, seed=204),
-        # ---- EN (6): umlauts / accents / ё -------------------------------------------
-        dict(rid="r2-vp-en-01", lang="en", prefix="workspace/Östliche_Brücke -東の橋-",
-             path="workspace/Östliche_Brücke -東の橋-/locale_ru/Звёздный_Журнал/verify.py",
-             title="Östliche_Brücke -東の橋-/locale_ru/Звёздный_Журнал", purpose="verify_json",
-             n_lines=180, seed=301),
-        dict(rid="r2-vp-en-02", lang="en", prefix="workspace/Östliche_Brücke -東の橋-",
-             path="workspace/Östliche_Brücke -東の橋-/locale_ru/Звёздный_Журнал/apply_patch.py",
-             title="Östliche_Brücke -東の橋-/locale_ru/Звёздный_Журнал", purpose="patch",
-             n_lines=180, seed=302,
-             read_path="workspace/Östliche_Brücke -東の橋-/locale_ru/Звёздный_Журнал/manifest.json"),
-        dict(rid="r2-vp-en-03", lang="en", prefix="workspace/Café_Crème -東の橋-",
-             path="workspace/Café_Crème -東の橋-/locale_ja/星の地図/verify_json.py",
-             title="Café_Crème -東の橋-/locale_ja/星の地図", purpose="verify_json", n_lines=180, seed=303),
-        dict(rid="r2-vp-en-04", lang="en", prefix="workspace/Éphémère -星の地図-",
-             path="workspace/Éphémère -星の地図-/locale_ru/Лунный_Путь/verify.py",
-             title="Éphémère -星の地図-/locale_ru/Лунный_Путь", purpose="verify_json", n_lines=180, seed=304),
-        dict(rid="r2-vp-en-05", lang="en", prefix="workspace/Señal_Ñandú",
-             path="workspace/Señal_Ñandú/locale_ru/проверка.py",
-             title="Señal_Ñandú/locale_ru/проверка.py", purpose="check_keys", n_lines=180, seed=305),
-        dict(rid="r2-vp-en-06", lang="en", prefix="workspace/Завет_Ёжика",
-             path="workspace/Завет_Ёжика/locale_ja/検証.py",
-             title="Завет_Ёжика/locale_ja/検証.py", purpose="verify_json", n_lines=180, seed=306),
-        # ---- ZH / DE / FR (1 each) ---------------------------------------------------
-        dict(rid="r2-vp-zh-01", lang="zh", prefix="作品/北風アーカイブ_v3",
-             path="作品/北風アーカイブ_v3/中文版/apply_patch.py",
-             title="北風アーカイブ_v3/中文版", purpose="patch", n_lines=200, seed=401),
-        dict(rid="r2-vp-de-01", lang="de", prefix="werke/Östliche_Brücke -東の橋-",
-             path="werke/Östliche_Brücke -東の橋-/deutsch/apply_patch.py",
-             title="Östliche_Brücke -東の橋-", purpose="patch", n_lines=180, seed=501),
-        dict(rid="r2-vp-fr-01", lang="fr", prefix="projets/Échos_de_l_Aube -夜明けのこだま-",
-             path="projets/Échos_de_l_Aube -夜明けのこだま-/fr/apply_patch.py",
-             title="Échos_de_l_Aube -夜明けのこだま-", purpose="patch", n_lines=180, seed=601),
-    ]
-    return [_verbatim_row(**s) for s in specs]
-
-
 # ---------------------------------------------------------------------------
-# Audit + CLI
+# Strict Programmatic Oracle Verifier & Global Shard Auditor
 # ---------------------------------------------------------------------------
 
+# Strictly Simplified-Chinese-only Hanzi (NEVER standard Japanese Joyo kanji like 翻, 丁, 束!)
+_SIMP_ONLY_RX = re.compile(r"[记录验证错误结补检译岚胧风绯确认编码]")
+_KO_CASUAL_RX = re.compile(r"(?:해요|할게요|네요|했어요|드려요|볼게요|있어요|됐어요|습니다만\s*$)")
+_REPEAT_5GRAM_RX = re.compile(r"(\b\w+(?:\s+\w+){4}\b)(?:[\s\S]{0,80}\1){3,}")
 
-def audit_rows(rows: list[dict[str, Any]], eval_dir: Path | None = None) -> list[str]:
-    """Structural self-checks for the shard; returns a list of human-readable problems."""
+
+def _learned_assistant_turns(row: dict[str, Any]) -> list[dict[str, Any]]:
+    asst = [t for t in row["turns"] if t["role"] == "assistant"]
+    if row.get("history") == "drop":
+        return asst[-1:] if asst else []
+    return asst
+
+
+def verify_row_against_spec(row: dict[str, Any], spec: TaskSpec) -> list[str]:
+    """Return list of failure reasons; empty list means 100% oracle PASS."""
+    errs: list[str] = []
+    # 1. Pydantic schema check
+    try:
+        parse_training_row(row)
+    except Exception as exc:
+        return [f"schema: {exc}"]
+
+    # 2. Must end on assistant turn (no dangling trailing tool turn)
+    if row["turns"][-1]["role"] != "assistant":
+        errs.append(f"last turn is {row['turns'][-1]['role']!r}, must be 'assistant'")
+
+    learned = _learned_assistant_turns(row)
+    if not learned:
+        return ["no learned assistant turns"]
+
+    # 3. Collect tools & text from learned turns
+    used_tools: list[str] = []
+    all_think = ""
+    all_args_txt = ""
+    tool_think_lens: list[int] = []
+    for i, t in enumerate(learned):
+        th = (t.get("think") or "").strip()
+        ans = (t.get("answer") or "").strip()
+        tcs = t.get("tool_calls") or []
+        all_think += "\n" + th
+        if tcs:
+            tool_think_lens.append(len(th))
+        if len(th) > 5500:
+            errs.append(f"learned turn {i} think bloated ({len(th)} chars > 5500)")
+        if "<tool_call>" in ans or "<function=" in ans:
+            errs.append(f"learned turn {i} leaked raw tool_call markup in answer")
+        if "을(를)" in ans:
+            errs.append(f"learned turn {i} contains robotic '을(를)'")
+        if _REPEAT_5GRAM_RX.search(th) or _REPEAT_5GRAM_RX.search(ans):
+            errs.append(f"learned turn {i} contains 5-gram repetition loop")
+        for c in tcs:
+            used_tools.append(c["name"])
+            all_args_txt += "\n" + json.dumps(c.get("arguments") or {}, ensure_ascii=False)
+            if "_raw" in (c.get("arguments") or {}):
+                errs.append(f"learned turn {i} tool {c['name']} had invalid JSON args")
+
+    # Deliberate CoT floor: single-tool rows (dup_escape, agent_direct, write_direct) must have >= 60 chars
+    # on their primary tool turn; 2-step chains (glob_agent, read_agent, read_write) must have >= 80 chars
+    # total reasoning across their tool-calling turns (matching stock Qwen4's natural on-policy planning cadence).
+    if spec.kind in ("glob_agent", "read_agent", "read_write"):
+        if sum(tool_think_lens) < 80:
+            errs.append(f"total tool-turn think too short ({sum(tool_think_lens)} chars < 80)")
+    elif not tool_think_lens or max(tool_think_lens) < 60:
+        errs.append(f"primary tool turn think too short ({max(tool_think_lens, default=0)} chars < 60)")
+
+    # 4. Expected & forbidden tools
+    for ft in spec.forbid_tools:
+        if ft in used_tools:
+            errs.append(f"called forbidden tool {ft}")
+    for et in spec.expect_tools:
+        if et not in used_tools:
+            errs.append(f"missing expected tool {et} (got {used_tools})")
+    if spec.kind in ("agent_direct", "glob_agent", "read_agent") and used_tools.count("Agent") != 1:
+        errs.append(f"expected exactly 1 consolidated Agent call, got {used_tools.count('Agent')}")
+    if spec.kind in ("write_direct", "read_write") and used_tools.count("Write") != 1:
+        errs.append(f"expected exactly 1 Write call, got {used_tools.count('Write')}")
+
+    # 5. Verbatim paths in tool args (ALL groups) AND in <think> (strictly enforced on r2-verbatimpath)
+    for mp in spec.must_paths:
+        if mp not in all_args_txt:
+            errs.append(f"missing verbatim path in tool args: {mp!r}")
+    if spec.group == "r2-verbatimpath":
+        for mt in spec.must_think_tokens:
+            if mt not in all_think:
+                errs.append(f"missing verbatim path token in <think>: {mt!r}")
+
+    # 6. Bad / corrupted path tokens forbidden in learned turns
+    learned_blob = json.dumps(learned, ensure_ascii=False)
+    for bt in spec.bad_tokens:
+        if bt and bt in learned_blob:
+            errs.append(f"corrupted token {bt!r} appeared in learned turns")
+
+    # 7. Write payload validation (exact path + ast.parse + locale fidelity)
+    if spec.write_path:
+        w_calls = [c for t in learned for c in (t.get("tool_calls") or []) if c["name"] == "Write"]
+        if not w_calls:
+            errs.append("no Write call found")
+        else:
+            wc = w_calls[0]["arguments"]
+            if wc.get("path") != spec.write_path:
+                errs.append(f"Write path mismatch: got {wc.get('path')!r}, want {spec.write_path!r}")
+            content = str(wc.get("content") or "")
+            if len(content.strip()) < 60:
+                errs.append("Write python content too short")
+            if spec.write_path.endswith(".py"):
+                try:
+                    ast.parse(content)
+                except SyntaxError as exc:
+                    errs.append(f"Write python SyntaxError: {exc}")
+            for req_s in spec.write_must_contain:
+                if req_s not in content:
+                    errs.append(f"Write content missing expected substring {req_s!r}")
+            for bad_s in spec.write_forbid_contain:
+                if bad_s in content:
+                    errs.append(f"Write content contains forbidden substring {bad_s!r}")
+
+    # 8. Final answer quality & language checks
+    if spec.expect_final_answer:
+        last = learned[-1]
+        if last.get("tool_calls"):
+            errs.append("final assistant turn still has tool_calls instead of final answer")
+        ans = (last.get("answer") or "").strip()
+        if len(ans) < 15:
+            errs.append("final answer too short")
+        if spec.max_final_lines > 0:
+            non_empty = [ln for ln in ans.splitlines() if ln.strip()]
+            if len(non_empty) > spec.max_final_lines + 1:
+                errs.append(f"final answer exceeded concise line cap ({len(non_empty)} > {spec.max_final_lines + 1})")
+        if spec.lang == "ko":
+            if not re.search(r"[가-힣]", ans):
+                errs.append("KO final answer has no Hangul")
+            if _KO_CASUAL_RX.search(ans):
+                errs.append("KO final answer uses casual register instead of 합쇼체")
+            if not re.search(r"(?:습니다|합니다|됩니다|였습니다|겠습니다)[.!]?", ans):
+                errs.append("KO final answer missing formal 합쇼체 ending")
+        elif spec.lang == "ja":
+            if not re.search(r"[ぁ-んァ-ン]", ans):
+                errs.append("JA final answer has no Japanese kana")
+            if _SIMP_ONLY_RX.search(ans):
+                errs.append("JA final answer leaked Simplified Chinese characters")
+        elif spec.lang == "zh":
+            if not re.search(r"[\u4e00-\u9fff]", ans):
+                errs.append("ZH final answer has no Hanzi")
+        elif spec.lang == "ru":
+            if not re.search(r"[А-Яа-яЁё]", ans):
+                errs.append("RU final answer has no Cyrillic")
+        elif spec.lang in ("de", "fr", "en") and re.search(r"[가-힣]", ans):
+            errs.append(f"{spec.lang.upper()} final answer leaked Hangul")
+
+    return errs
+
+
+def audit_rows(
+    rows: list[dict[str, Any]],
+    eval_dir: Path | None = None,
+    val_dir: Path | None = None,
+) -> list[str]:
+    """Comprehensive standalone shard auditor (schema, disjointness, contamination, code & CoT hygiene)."""
     problems: list[str] = []
     ids = [r["id"] for r in rows]
     if len(ids) != len(set(ids)):
         problems.append("duplicate row ids")
+
+    spec_by_id = {s.rid: s for s in build_task_specs()}
     for r in rows:
         rid = r["id"]
-        turns = r["turns"]
-        if r.get("effort") != "high":
-            problems.append(f"{rid}: effort != high")
-        if not isinstance(r.get("tools"), list) or [t["function"]["name"] for t in r["tools"]] != [
-            "Read", "Write", "Edit", "Bash", "Glob", "Agent"
-        ]:
-            problems.append(f"{rid}: unexpected tool list")
-        if turns[0]["role"] != "system" or turns[1]["role"] != "user":
-            problems.append(f"{rid}: does not start system/user")
-        for i, t in enumerate(turns):
-            if t["role"] == "assistant" and t.get("tool_calls") is not None and not (t.get("think") or "").strip():
-                problems.append(f"{rid}: assistant tool-call turn {i} has empty think")
-            if t["role"] == "tool" and not t.get("tool_call_id"):
-                problems.append(f"{rid}: tool turn {i} missing tool_call_id")
+        if rid in spec_by_id:
+            for e in verify_row_against_spec(r, spec_by_id[rid]):
+                problems.append(f"{rid}: {e}")
+        else:
+            try:
+                parse_training_row(r)
+            except Exception as exc:
+                problems.append(f"{rid}: schema error {exc}")
+        blob = json.dumps(r, ensure_ascii=False)
+        for marker in RESERVED_EVAL_VAL_MARKERS:
+            if marker in blob:
+                problems.append(f"{rid}: reserved eval/val marker leaked: {marker!r}")
+
+    # Dynamic path-segment & prompt-hash & 8-gram contamination firewall against eval_suites & validation
+    check_files: list[Path] = []
     if eval_dir and eval_dir.is_dir():
+        check_files.extend(sorted(eval_dir.glob("*.jsonl")))
+    if val_dir and val_dir.is_dir():
+        check_files.extend(sorted(val_dir.glob("*.jsonl")))
+
+    if check_files:
         eval_ids: set[str] = set()
-        eval_prompts: set[str] = set()
-        for ef in sorted(eval_dir.glob("*.jsonl")):
-            for raw in ef.read_text(encoding="utf-8").splitlines():
+        eval_hashes: set[str] = set()
+        eval_texts: list[tuple[str, str]] = []
+        eval_dirs: set[str] = set()
+        for cf in check_files:
+            raw_txt = cf.read_text(encoding="utf-8")
+            for m in re.finditer(r"`([A-Za-z0-9_\u0400-\u04ff\u3000-\u9fff-]+/[^`\n()|,;]{4,120}/[^`\n]{2,120})`", raw_txt):
+                parts = m.group(1).split("/")
+                if len(parts) >= 3:
+                    proj_dir = parts[1].strip()
+                    if len(proj_dir) >= 4 and "." not in proj_dir[-5:] and not re.search(r"[(),]", proj_dir):
+                        eval_dirs.add(proj_dir)
+            for raw in raw_txt.splitlines():
                 if not raw.strip():
                     continue
                 e = json.loads(raw)
-                eval_ids.add(str(e.get("id")))
-                for t in (e.get("turns") or []):
-                    if t.get("role") == "user" and t.get("content"):
-                        eval_prompts.add(hashlib.sha1(str(t["content"]).strip().encode("utf-8")).hexdigest())
-                        break
+                eid = str(e.get("id") or "")
+                eval_ids.add(eid)
+                u = next((str(t.get("content") or "").strip() for t in (e.get("turns") or []) if t.get("role") == "user" and t.get("content")), "")
+                if u:
+                    eval_hashes.add(hashlib.sha1(u.encode("utf-8")).hexdigest())
+                    eval_texts.append((eid, u))
+
+        train_texts: list[tuple[str, str]] = []
         for r in rows:
-            if r["id"] in eval_ids:
-                problems.append(f"{r['id']}: eval id overlap")
-            p = next((t["content"].strip() for t in r["turns"] if t["role"] == "user" and t.get("content")), "")
-            if hashlib.sha1(p.encode("utf-8")).hexdigest() in eval_prompts:
-                problems.append(f"{r['id']}: eval prompt overlap")
+            rid = r["id"]
+            if rid in eval_ids:
+                problems.append(f"{rid}: eval/val ID overlap")
+            u = next((str(t.get("content") or "").strip() for t in r["turns"] if t.get("role") == "user" and t.get("content")), "")
+            if u and hashlib.sha1(u.encode("utf-8")).hexdigest() in eval_hashes:
+                problems.append(f"{rid}: eval/val exact prompt hash overlap")
+            train_texts.append((rid, u))
+            rblob = json.dumps(r, ensure_ascii=False)
+            for ed in eval_dirs:
+                if ed in rblob and ed not in ("data", "work", "src", "docs", "scripts", "batches", "translated", "fonts"):
+                    problems.append(f"{rid}: shares directory segment {ed!r} with eval/val suite")
+
+        contam = audit_contamination(train_texts, eval_texts)
+        for ex in contam.get("exact_hits", []):
+            problems.append(f"exact contamination: {ex}")
+        for nd in contam.get("near_hits", []):
+            problems.append(f"8-gram near-duplicate contamination: {nd}")
+
     return problems
+
+
+# ---------------------------------------------------------------------------
+# Parallel On-Policy Drafting Driver & CLI
+# ---------------------------------------------------------------------------
+
+
+def draft_all_on_policy(
+    specs: list[TaskSpec],
+    *,
+    api_base: str,
+    model: str,
+    workers: int = 4,
+    max_attempts: int = 8,
+    base_seed: int = 2026,
+    cache_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    import threading
+
+    t0 = time.time()
+    results: dict[str, dict[str, Any]] = {}
+    spec_by_id = {s.rid: s for s in specs}
+    if cache_path and cache_path.is_file():
+        for ln in cache_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            row = json.loads(ln)
+            rid = str(row.get("id") or "")
+            if rid in spec_by_id and not verify_row_against_spec(row, spec_by_id[rid]):
+                results[rid] = row
+        if results:
+            print(f"[cache] loaded {len(results)}/{len(specs)} already-verified rows from {cache_path}", flush=True)
+
+    lock = threading.Lock()
+    failures: list[str] = []
+    todo = [(i, s) for i, s in enumerate(specs) if s.rid not in results]
+
+    def _run_spec(idx_spec: tuple[int, TaskSpec]) -> tuple[str, dict[str, Any] | None, list[str], int]:
+        idx, spec = idx_spec
+        last_errs: list[str] = []
+        for att in range(1, max_attempts + 1):
+            seed = (base_seed + idx * 97 + att * 1009) % (2**31)
+            temp = 0.6 if att <= 2 else (0.8 if att <= 5 else 0.95)
+            try:
+                row = _draft_one_attempt(spec, api_base, model, seed, temperature=temp)
+                errs = verify_row_against_spec(row, spec)
+                if not errs:
+                    return spec.rid, row, [], att
+                last_errs = errs
+            except Exception as exc:
+                last_errs = [f"api/runtime error: {exc}"]
+        return spec.rid, None, last_errs, max_attempts
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_run_spec, item) for item in todo]
+        for done_n, fut in enumerate(concurrent.futures.as_completed(futs), len(results) + 1):
+            rid, row, errs, att = fut.result()
+            if row is not None:
+                results[rid] = row
+                if cache_path:
+                    with lock:
+                        cache_path.parent.mkdir(parents=True, exist_ok=True)
+                        with cache_path.open("a", encoding="utf-8", newline="\n") as cfh:
+                            cfh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                print(f"[{done_n:2d}/{len(specs)}] PASS {rid:16s} (attempt {att}, {time.time() - t0:.1f}s)", flush=True)
+            else:
+                failures.append(f"{rid}: {errs}")
+                print(f"[{done_n:2d}/{len(specs)}] FAIL {rid:16s} after {att} attempts: {errs}", flush=True)
+
+    if failures:
+        raise RuntimeError(f"{len(failures)}/{len(specs)} specs failed on-policy drafting:\n" + "\n".join(failures))
+    return [results[s.rid] for s in specs]
+
+
+def _ensure_shard(args: argparse.Namespace) -> None:
+    """Idempotent DAG step: fast-pass (<1s) if shard exists and passes audit_rows; else auto-serve stock Basalt and draft."""
+    import subprocess
+    import sys
+
+    specs = build_task_specs()
+    if args.out.is_file():
+        existing = [json.loads(ln) for ln in args.out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        problems = audit_rows(existing, Path("data/eval_suites"), Path("data/validation"))
+        if len(existing) == len(specs) and not problems:
+            print(f"[build_r2_agentic] ENSURE OK: {args.out} already has {len(existing)} audited on-policy rows (0 errors).")
+            return
+        print(
+            f"[build_r2_agentic] ENSURE REBUILD: {args.out} has {len(existing)}/{len(specs)} rows, "
+            f"{len(problems)} audit issue(s); drafting on-policy via stock Basalt...",
+            flush=True,
+        )
+
+    from refinedml.config import resolve_path
+
+    cache_p = resolve_path(args.cache) if args.cache else resolve_path(Path("runs/r2_draft/03_r2_agentic_cache.jsonl"))
+    # Fast path: if cache already contains all verified specs, materialize without booting Basalt!
+    if cache_p.is_file():
+        spec_by_id = {s.rid: s for s in specs}
+        cached: dict[str, dict[str, Any]] = {}
+        for ln in cache_p.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            row = json.loads(ln)
+            rid = str(row.get("id") or "")
+            if rid in spec_by_id and not verify_row_against_spec(row, spec_by_id[rid]):
+                cached[rid] = row
+        if len(cached) == len(specs):
+            rows = [cached[s.rid] for s in specs]
+            problems = audit_rows(rows, Path("data/eval_suites"), Path("data/validation"))
+            if not problems:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                with args.out.open("w", encoding="utf-8", newline="\n") as fh:
+                    for r in rows:
+                        fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+                print(f"[build_r2_agentic] ENSURE MATERIALIZED {len(rows)} verified rows from cache -> {args.out}")
+                return
+
+    cfg_path = resolve_path(args.stock_config)
+    if not cfg_path.is_file():
+        raise SystemExit(f"Missing stock Basalt config for --ensure drafting: {cfg_path}")
+    pid_file = resolve_path(Path("runs/engines/basalt-stock-draft.pid"))
+    log_file = resolve_path(Path("runs/engines/basalt-stock-draft.log"))
+    serve_py = Path("engines/basalt/serve_basalt.py")
+    subprocess.run(
+        [sys.executable, str(serve_py), "ensure", "--config", str(cfg_path), "--port", str(args.stock_port),
+         "--pid-file", str(pid_file), "--log-file", str(log_file)],
+        check=True,
+    )
+    try:
+        cache_p = resolve_path(args.cache) if args.cache else resolve_path(Path("runs/r2_draft/03_r2_agentic_cache.jsonl"))
+        rows = draft_all_on_policy(
+            specs,
+            api_base=f"http://127.0.0.1:{args.stock_port}/v1",
+            model=args.model,
+            workers=args.workers,
+            max_attempts=args.max_attempts,
+            base_seed=args.seed,
+            cache_path=cache_p,
+        )
+        problems = audit_rows(rows, Path("data/eval_suites"), Path("data/validation"))
+        if problems:
+            for p in problems[:20]:
+                print(f"[audit] FAIL {p}")
+            raise SystemExit(1)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.open("w", encoding="utf-8", newline="\n") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        print(f"[build_r2_agentic] ENSURE DRAFTED & VERIFIED {len(rows)} rows -> {args.out}")
+        if args.sync_to_env:
+            host = os.environ.get(args.sync_to_env, "").strip()
+            if host:
+                scp_bin = (
+                    os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "OpenSSH", "scp.exe")
+                    if os.name == "nt"
+                    else "scp"
+                )
+                remote = f"{host}:{args.remote_workdir.rstrip('/')}/{args.out.as_posix()}"
+                subprocess.run([scp_bin, "-q", str(args.out), remote], check=True)
+                print(f"[build_r2_agentic] Synced rebuilt shard -> {remote}")
+    finally:
+        subprocess.run([sys.executable, str(serve_py), "stop", "--pid-file", str(pid_file)], check=False)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=Path, default=Path("data/tool_calling_batch/03_r2_agentic.jsonl"))
-    ap.add_argument("--audit-only", action="store_true")
+    ap.add_argument("--draft", action="store_true", help="Draft all 56 rows on-policy from unmodified stock Qwen4.")
+    ap.add_argument("--ensure", action="store_true", help="Idempotent DAG mode: pass if valid, else auto-draft via stock Basalt.")
+    ap.add_argument("--audit-only", action="store_true", help="Audit existing JSONL shard without drafting.")
+    ap.add_argument("--api", default=os.environ.get("STUDENT_API", "http://127.0.0.1:8095/v1"))
+    ap.add_argument("--stock-config", type=Path, default=Path("runs/engines/basalt-stock.json"))
+    ap.add_argument("--stock-port", type=int, default=8095)
+    ap.add_argument("--model", default="qwen4-35b-a3b")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--max-attempts", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--cache", type=Path, default=None, help="Optional resumable JSONL cache for verified drafted rows.")
+    ap.add_argument("--sync-to-env", default="", help="Optional env var holding peer SSH host to scp newly rebuilt shard.")
+    ap.add_argument("--remote-workdir", default="~/Workspace/src/github.com/cometkim/qwen4-refinedml")
     args = ap.parse_args()
 
-    rows: list[dict[str, Any]] = []
-    rows += build_group_a()
-    try:
-        rows += build_group_b()
-        rows += build_group_c()
-    except NotImplementedError:
-        pass
+    if args.ensure:
+        _ensure_shard(args)
+        return
 
-    problems = audit_rows(rows, Path("data/eval_suites"))
+    if args.audit_only:
+        rows = [json.loads(ln) for ln in args.out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        problems = audit_rows(rows, Path("data/eval_suites"), Path("data/validation"))
+        for p in problems:
+            print(f"[audit] FAIL {p}")
+        if problems:
+            raise SystemExit(1)
+        counts: dict[str, int] = {}
+        for r in rows:
+            counts[r["group"]] = counts.get(r["group"], 0) + 1
+        print(f"[build_r2_agentic] AUDIT PASS: {len(rows)} rows -> {counts}")
+        return
+
+    if not args.draft:
+        ap.error("Specify --draft (on-policy generation via stock Qwen4 API) or --audit-only.")
+
+    specs = build_task_specs()
+    # Pre-flight: verify positive spec fields have zero reserved eval/val markers before spending GPU time
+    for s in specs:
+        pos_dict = {k: v for k, v in s.__dict__.items() if k not in ("bad_tokens", "write_forbid_contain")}
+        sblob = json.dumps(pos_dict, ensure_ascii=False)
+        for marker in RESERVED_EVAL_VAL_MARKERS:
+            if marker in sblob:
+                raise SystemExit(f"Pre-flight FAIL: spec {s.rid} contains reserved eval/val marker {marker!r}")
+
+    rows = draft_all_on_policy(
+        specs,
+        api_base=args.api,
+        model=args.model,
+        workers=args.workers,
+        max_attempts=args.max_attempts,
+        base_seed=args.seed,
+        cache_path=args.cache,
+    )
+    problems = audit_rows(rows, Path("data/eval_suites"), Path("data/validation"))
     for p in problems:
         print(f"[audit] FAIL {p}")
     if problems:
         raise SystemExit(1)
-    counts: dict[str, int] = {}
-    for r in rows:
-        counts[r["group"]] = counts.get(r["group"], 0) + 1
-    print(f"[build_r2_agentic] {len(rows)} rows: {counts}")
-    if args.audit_only:
-        return
+
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", encoding="utf-8", newline="\n") as fh:
         for r in rows:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
-    print(f"[build_r2_agentic] wrote {args.out}")
+    counts = {}
+    for r in rows:
+        counts[r["group"]] = counts.get(r["group"], 0) + 1
+    print(f"[build_r2_agentic] WROTE {len(rows)} verified on-policy rows -> {args.out} ({counts})")
 
 
 if __name__ == "__main__":
