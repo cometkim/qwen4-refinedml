@@ -52,6 +52,7 @@ from refinedml.dashboard import (
 )
 from refinedml.models.config import TopologyFileConfig
 from refinedml.models.scheduler import (
+    BUILTIN_NODE_TYPES,
     DagTaskConfig,
     HistoryRecord,
     MultiNodeTopologyConfig,
@@ -145,9 +146,42 @@ def _utc_now() -> str:
 
 def _format_cmd(template: str, variables: dict[str, str]) -> str:
     out = template
-    for k, v in variables.items():
-        out = out.replace("{" + k + "}", str(v))
+    for _ in range(3):
+        prev = out
+        for k, v in variables.items():
+            out = out.replace("{" + k + "}", str(v))
+        if out == prev:
+            break
     return out
+
+
+def node_runtime_vars(node: NodeProfile, variables: dict[str, str]) -> dict[str, str]:
+    """Compute per-worker isolated template vars so multi-GPU single-host & cloud workers never collide."""
+    base_port = str(node.vars.get("basalt_port", 8095 + node.gpu_index))
+    defaults = {
+        "node_id": node.id,
+        "gpu_index": str(node.gpu_index),
+        "basalt_port": base_port,
+        "student_api": f"http://127.0.0.1:{base_port}/v1",
+        "basalt_cfg": f"runs/engines/basalt-{{tag}}-{node.id}.json",
+        "basalt_cfg_96k": f"runs/engines/basalt-{{tag}}-{node.id}-96k.json",
+        "basalt_pid": f"runs/engines/basalt-{node.id}.pid",
+        "basalt_log": f"runs/engines/basalt-{node.id}.log",
+        "vram_reserve_mib": "512",
+        "max_running": "12",
+        "spec": "0",
+        "drafter": "dflash2",
+        "student_workers": "12",
+        "sync_lora_args": "",
+    }
+    return {**defaults, **variables, **node.vars}
+
+
+def render_task_cmd(task: DagTaskConfig, node: NodeProfile, variables: dict[str, str]) -> str:
+    """Render task command using isolated per-worker vars merged over global `[vars]` (supports nested `{tag}`)."""
+    merged = node_runtime_vars(node, variables)
+    tpl = task.cmd_by_node.get(node.id, task.cmd)
+    return _format_cmd(tpl, merged)
 
 
 # ---------------------------------------------------------------------------
@@ -191,10 +225,13 @@ def eligible_nodes(task: DagTaskConfig, nodes: dict[str, NodeProfile]) -> list[N
     return out
 
 
-def parse_node_spec(spec: str) -> NodeProfile:
+def parse_node_spec(spec: str, node_types: dict[str, Any] | None = None) -> NodeProfile:
     """Parse a CLI `--add-node` key=value spec into a validated `NodeProfile`.
 
-    Example: `id=gpu2,mem=48,bw=900,compute=1.8,mem_speed=1.1,ssh_env=GPU2_SSH_HOST,caps=eval-short+eval-long+teacher+cpu`
+    Supports reusable hardware presets via `type=<node_type>` (e.g. `uma-128g`, `blackwell-32g`,
+    `blackwell-16g`, `blackwell-96g`, `hopper-80g`):
+      `id=h100,type=hopper-80g,ssh_env=H100_SSH_HOST,workdir=~/qwen4-refinedml`
+      `id=local-gpu0,type=blackwell-16g,gpu_index=0,transport=local`
     """
     kv: dict[str, str] = {}
     for item in spec.split(","):
@@ -208,20 +245,46 @@ def parse_node_spec(spec: str) -> NodeProfile:
     nid = kv.get("id", "").strip()
     if not nid:
         raise ValueError("`--add-node` spec requires `id=<node_id>`")
-    caps_raw = kv.get("caps", "eval-short+eval-medium+eval-long+agentic+teacher+metricx+merge+cpu")
-    caps = [c.strip() for c in caps_raw.replace(";", "+").split("+") if c.strip()]
+
+    catalog: dict[str, dict[str, Any]] = {k: dict(v) for k, v in BUILTIN_NODE_TYPES.items()}
+    for k, v in (node_types or {}).items():
+        catalog[k] = v.model_dump() if hasattr(v, "model_dump") else dict(v)
+
+    nt = kv.get("type", kv.get("node_type", "")).strip() or None
+    preset: dict[str, Any] = {}
+    if nt is not None:
+        if nt not in catalog:
+            raise ValueError(f"Unknown node type {nt!r}; available: {sorted(catalog)}")
+        preset = dict(catalog[nt])
+
+    if "caps" in kv:
+        caps = [c.strip() for c in kv["caps"].replace(";", "+").split("+") if c.strip()]
+    else:
+        caps = list(preset.get("capabilities") or [
+            "eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu"
+        ])
     transport_raw = kv.get("transport", "auto")
     if transport_raw not in ("auto", "local", "ssh"):
         raise ValueError(f"Unsupported transport {transport_raw!r}")
+
+    node_vars = dict(preset.get("vars") or {})
+    if "port" in kv:
+        node_vars["basalt_port"] = kv["port"]
+    if "workers" in kv:
+        node_vars["student_workers"] = kv["workers"]
+    if "sync_lora_env" in kv:
+        node_vars["sync_lora_args"] = f"--sync-lora-from-env {kv['sync_lora_env']}"
+
     return NodeProfile(
         id=nid,
-        label=kv.get("label", f"Dynamic Node ({nid})"),
-        mem_gib=float(kv.get("mem", "32")),
-        bw_gbs=float(kv.get("bw", "900")),
-        tdp_w=float(kv.get("tdp", "350")),
-        compute_speed=float(kv.get("compute", "1.5")),
-        memory_path_speed=float(kv.get("mem_speed", "1.0")),
-        max_concurrent=int(kv.get("max_concurrent", "1")),
+        node_type=nt,
+        label=kv.get("label", str(preset.get("label") or f"Dynamic Node ({nid})")),
+        mem_gib=float(kv.get("mem", preset.get("mem_gib", 32.0))),
+        bw_gbs=float(kv.get("bw", preset.get("bw_gbs", 900.0))),
+        tdp_w=float(kv.get("tdp", preset.get("tdp_w", 350.0))),
+        compute_speed=float(kv.get("compute", preset.get("compute_speed", 1.5))),
+        memory_path_speed=float(kv.get("mem_speed", preset.get("memory_path_speed", 1.0))),
+        max_concurrent=int(kv.get("max_concurrent", preset.get("max_concurrent", 1))),
         capabilities=caps,
         transport=transport_raw,  # type: ignore[arg-type]
         match_gpu=kv.get("match_gpu", ""),
@@ -230,6 +293,7 @@ def parse_node_spec(spec: str) -> NodeProfile:
         gpu_index=int(kv.get("gpu_index", "0")),
         enabled=True,
         optional=True,
+        vars=node_vars,
     )
 
 
@@ -247,7 +311,7 @@ def apply_topology_overrides(
     if add_nodes:
         by_id = {n.id: i for i, n in enumerate(nodes)}
         for spec in add_nodes:
-            new_n = parse_node_spec(spec)
+            new_n = parse_node_spec(spec, cfg.node_types)
             if new_n.id in by_id:
                 nodes[by_id[new_n.id]] = new_n
                 notes.append(f"updated node `{new_n.id}`")
@@ -288,15 +352,22 @@ def estimate_duration_min(
     speed_scale: dict[str, float] | None = None,
     history_medians: dict[tuple[str, str], float] | None = None,
 ) -> float:
-    """Estimate task runtime in minutes on `node`, accounting for workload physics, live EWMA drift, and history."""
-    ref_node = (
-        nodes[task.preferred_node]
-        if task.preferred_node and task.preferred_node in nodes
-        else eligible_nodes(task, nodes)[0]
-    )
-    ref_spd = _workload_speed(ref_node, task.workload)
+    """Estimate task runtime in minutes on `node`, accounting for workload physics, live EWMA drift, and history.
+
+    When `task.work_units` is declared (hardware-independent reference minutes on a 1.0x node), duration scales
+    purely as `work_units / node_speed(workload)` without any dependence on `preferred_node`.
+    """
     cand_spd = _workload_speed(node, task.workload)
-    base_est = task.est_minutes * (ref_spd / max(0.05, cand_spd))
+    if task.work_units is not None:
+        base_est = task.work_units / max(0.05, cand_spd)
+    else:
+        ref_node = (
+            nodes[task.preferred_node]
+            if task.preferred_node and task.preferred_node in nodes
+            else eligible_nodes(task, nodes)[0]
+        )
+        ref_spd = _workload_speed(ref_node, task.workload)
+        base_est = task.est_minutes * (ref_spd / max(0.05, cand_spd))
     if history_medians and (task.id, node.id) in history_medians:
         base_est = 0.60 * history_medians[(task.id, node.id)] + 0.40 * base_est
     scale = (speed_scale or {}).get(node.id, 1.0)
@@ -501,9 +572,14 @@ def compute_schedule(
     best_ms, best_skew, result = _simulate(None)
 
     # Polish greedy HEFT with fast 1-move & 2-swap local search so heterogeneous tasks never get stuck in a local min
-    if optimize and len(pending_ids) >= 2:
+    has_auto_tasks = any(tasks[tid].movable and not tasks[tid].preferred_node for tid in pending_ids)
+    if (optimize or has_auto_tasks) and len(pending_ids) >= 2:
         movable_pending = [
-            tid for tid in pending_ids if tasks[tid].movable and len(eligible_nodes(tasks[tid], nodes)) > 1
+            tid
+            for tid in pending_ids
+            if tasks[tid].movable
+            and (optimize or not tasks[tid].preferred_node)
+            and len(eligible_nodes(tasks[tid], nodes)) > 1
         ]
         if movable_pending:
             elig_map = {tid: [n.id for n in eligible_nodes(tasks[tid], nodes)] for tid in movable_pending}
@@ -612,6 +688,9 @@ def audit_placement(
         if not t.movable or len(el) == 1:
             verdict = "PINNED"
             reason = f"Pinned to {cs.node_id} (requires={t.requires}, movable={t.movable})"
+        elif not t.preferred_node:
+            verdict = "AUTO"
+            reason = f"Dynamic HEFT -> {os_.node_id} ({os_.est_min:.1f}m, {t.workload})"
         elif cs.node_id == os_.node_id:
             verdict = "OPTIMAL"
             reason = f"Best EFT on {cs.node_id} ({cs.est_min:.1f}m, {t.workload})"
@@ -1354,13 +1433,14 @@ def run(
     def _exec_worker(tid: str, nid: str) -> tuple[str, int, float]:
         t = tasks[tid]
         node = nodes[nid]
-        cmd_tpl = t.cmd_by_node.get(nid, t.cmd)
-        cmd_str = _format_cmd(cmd_tpl, variables)
-        env_extra = {ek: _format_cmd(ev, variables) for ek, ev in t.env.items()}
+        node_vars = node_runtime_vars(node, variables)
+        cmd_str = render_task_cmd(t, node, variables)
+        env_extra = {ek: _format_cmd(ev, node_vars) for ek, ev in t.env.items()}
         typer.echo(f"[{time.strftime('%H:%M:%S')}] START `{tid}` on `{nid}`: {cmd_str}")
         t0 = time.time()
         rc = _run_on_node(node, cmd_str, env_extra, dry_run=dry_run)
-        elapsed_min = max(0.05, (time.time() - t0) / 60.0) if not dry_run else round(t.est_minutes * 0.01, 2)
+        dry_est = estimate_duration_min(t, node, nodes)
+        elapsed_min = max(0.05, (time.time() - t0) / 60.0) if not dry_run else round(dry_est * 0.01, 2)
         return tid, rc, round(elapsed_min, 2)
 
     failed_hard = False

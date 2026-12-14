@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from refinedml.models.types import NonEmptyStr, NonNegativeFloat, NonNegativeInt, PositiveFloat
 
@@ -12,13 +12,121 @@ WorkloadProfile = Literal["train", "memory_heavy", "compute_heavy", "io_cpu"]
 TaskStatus = Literal["pending", "running", "paused", "done", "failed", "skipped"]
 
 
+class NodeTypeProfile(BaseModel, extra="forbid"):
+    """Reusable hardware-class preset (hardware-agnostic, decoupled from any specific personal machine)."""
+
+    label: str = ""
+    mem_gib: PositiveFloat = 32.0
+    bw_gbs: PositiveFloat = 900.0
+    tdp_w: PositiveFloat = 350.0
+    compute_speed: PositiveFloat = 1.0
+    memory_path_speed: PositiveFloat = 1.0
+    max_concurrent: Annotated[int, Field(ge=1, le=8)] = 1
+    capabilities: list[NonEmptyStr] = Field(default_factory=list)
+    vars: dict[str, str] = Field(default_factory=dict)
+
+
+BUILTIN_NODE_TYPES: dict[str, dict[str, Any]] = {
+    "uma-128g": {
+        "label": "128 GB UMA ARM64 Blackwell",
+        "mem_gib": 121.0,
+        "bw_gbs": 273.0,
+        "tdp_w": 170.0,
+        "compute_speed": 1.0,
+        "memory_path_speed": 1.0,
+        "capabilities": [
+            "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long",
+            "agentic", "long-ctx", "basalt-long", "strata-q8", "teacher", "metricx", "cpu",
+        ],
+        "vars": {
+            "vram_reserve_mib": "4096",
+            "max_running": "12",
+            "spec": "8",
+            "drafter": "dflash2",
+            "student_workers": "12",
+        },
+    },
+    "blackwell-32g": {
+        "label": "32 GB Discrete Blackwell GPU",
+        "mem_gib": 32.0,
+        "bw_gbs": 1792.0,
+        "tdp_w": 575.0,
+        "compute_speed": 4.20,
+        "memory_path_speed": 3.80,
+        "capabilities": ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu"],
+        "vars": {
+            "vram_reserve_mib": "512",
+            "max_running": "16",
+            "spec": "0",
+            "drafter": "dflash2",
+            "student_workers": "12",
+        },
+    },
+    "blackwell-16g": {
+        "label": "16 GB Discrete Blackwell GPU",
+        "mem_gib": 16.0,
+        "bw_gbs": 448.0,
+        "tdp_w": 175.0,
+        "compute_speed": 1.60,
+        "memory_path_speed": 1.25,
+        "capabilities": ["eval-short", "eval-medium", "agentic", "merge", "cpu"],
+        "vars": {
+            "vram_reserve_mib": "512",
+            "max_running": "6",
+            "spec": "8",
+            "drafter": "dflash2",
+            "student_workers": "6",
+        },
+    },
+    "blackwell-96g": {
+        "label": "96 GB Workstation Blackwell GPU",
+        "mem_gib": 96.0,
+        "bw_gbs": 1792.0,
+        "tdp_w": 600.0,
+        "compute_speed": 4.80,
+        "memory_path_speed": 4.20,
+        "capabilities": [
+            "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long",
+            "agentic", "long-ctx", "basalt-long", "teacher", "metricx", "cpu",
+        ],
+        "vars": {
+            "vram_reserve_mib": "1024",
+            "max_running": "24",
+            "spec": "0",
+            "drafter": "dflash2",
+            "student_workers": "16",
+        },
+    },
+    "hopper-80g": {
+        "label": "80 GB Datacenter GPU (H100/A100)",
+        "mem_gib": 80.0,
+        "bw_gbs": 3350.0,
+        "tdp_w": 700.0,
+        "compute_speed": 5.50,
+        "memory_path_speed": 5.20,
+        "capabilities": [
+            "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long",
+            "agentic", "long-ctx", "basalt-long", "teacher", "metricx", "cpu",
+        ],
+        "vars": {
+            "vram_reserve_mib": "1024",
+            "max_running": "24",
+            "spec": "0",
+            "drafter": "dflash2",
+            "student_workers": "16",
+        },
+    },
+}
+
+
 class NodeProfile(BaseModel, extra="forbid"):
-    """Hardware & transport profile of any compute node (e.g. UMA node, discrete GPU node, workstation, or cloud GPU)."""
+    """Logical GPU worker profile (one machine may host 1 or more logical GPU workers)."""
 
     id: NonEmptyStr
-    label: NonEmptyStr
-    mem_gib: PositiveFloat
-    bw_gbs: PositiveFloat
+    node_type: str | None = None
+    label: NonEmptyStr = "GPU Worker"
+    mem_gib: PositiveFloat = 32.0
+    bw_gbs: PositiveFloat = 900.0
     tdp_w: PositiveFloat = 300.0
     compute_speed: PositiveFloat = 1.0
     memory_path_speed: PositiveFloat = 1.0
@@ -32,6 +140,7 @@ class NodeProfile(BaseModel, extra="forbid"):
     gpu_idle_mib: NonNegativeInt = 2000
     enabled: bool = True
     optional: bool = False
+    vars: dict[str, str] = Field(default_factory=dict)
 
 
 class DagTaskConfig(BaseModel, extra="forbid"):
@@ -41,6 +150,7 @@ class DagTaskConfig(BaseModel, extra="forbid"):
     name: NonEmptyStr
     role: NonEmptyStr = "step"
     workload: WorkloadProfile = "compute_heavy"
+    work_units: NonNegativeFloat | None = None
     est_minutes: NonNegativeFloat = 5.0
     depends_on: list[NonEmptyStr] = Field(default_factory=list)
     requires: list[NonEmptyStr] = Field(default_factory=list)
@@ -65,8 +175,42 @@ class MultiNodeTopologyMeta(BaseModel, extra="forbid"):
 class MultiNodeTopologyConfig(BaseModel, extra="forbid"):
     topology: MultiNodeTopologyMeta
     vars: dict[str, str] = Field(default_factory=dict)
+    node_types: dict[str, NodeTypeProfile] = Field(default_factory=dict)
     nodes: Annotated[list[NodeProfile], Field(min_length=1)]
     tasks: Annotated[list[DagTaskConfig], Field(min_length=1)]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _expand_node_types(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        raw_types = {k: dict(v) for k, v in BUILTIN_NODE_TYPES.items()}
+        for k, v in (data.get("node_types") or {}).items():
+            if isinstance(v, dict):
+                base = dict(raw_types.get(k, {}))
+                merged_vars = {**(base.get("vars") or {}), **(v.get("vars") or {})}
+                base.update(v)
+                if merged_vars:
+                    base["vars"] = merged_vars
+                raw_types[k] = base
+        raw_nodes = data.get("nodes") or []
+        expanded: list[Any] = []
+        for n in raw_nodes:
+            if isinstance(n, dict) and n.get("node_type"):
+                nt = n["node_type"]
+                if nt not in raw_types:
+                    raise ValueError(f"Unknown node_type {nt!r} on node {n.get('id')!r}; known: {sorted(raw_types)}")
+                preset = dict(raw_types[nt])
+                merged_vars = {**(preset.get("vars") or {}), **(n.get("vars") or {})}
+                merged = {**preset, **n}
+                if merged_vars:
+                    merged["vars"] = merged_vars
+                expanded.append(merged)
+            else:
+                expanded.append(n)
+        out = dict(data)
+        out["nodes"] = expanded
+        return out
 
     @field_validator("nodes")
     @classmethod
@@ -136,7 +280,7 @@ class PlacementFinding(BaseModel, extra="forbid"):
     optimal_node: NonEmptyStr
     current_est_min: NonNegativeFloat
     optimal_est_min: NonNegativeFloat
-    verdict: Literal["OPTIMAL", "SUBOPTIMAL", "PINNED"]
+    verdict: Literal["AUTO", "OPTIMAL", "SUBOPTIMAL", "PINNED"]
     reason: str
 
 

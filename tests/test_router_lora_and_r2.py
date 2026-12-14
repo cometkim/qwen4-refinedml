@@ -207,8 +207,6 @@ def test_r2_configs_validate_cleanly():
     assert {
         "data-verify",
         "train-s1",
-        "prepare-basalt-spark",
-        "prepare-basalt-5090",
         "diag-loop-64k",
         "gate-agentic",
         "gate-agentic-70k",
@@ -220,6 +218,10 @@ def test_r2_configs_validate_cleanly():
         "score-summary",
     } <= bids
     assert all("strata" not in t.cmd.lower() for t in btopo.tasks)
+    # Movable eval tasks should be purely declarative (work_units, no static preferred_node or cmd_by_node)
+    movable_evals = [t for t in btopo.tasks if t.id.startswith("eval-") and t.movable]
+    assert movable_evals
+    assert all(t.preferred_node is None and t.work_units is not None and not t.cmd_by_node for t in movable_evals)
 
 
 def test_deterministic_strata_and_basalt_config_writers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -278,3 +280,39 @@ def test_ibench_merge_shards(tmp_path: Path):
     rows = [json.loads(ln) for ln in merged.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert {r["case_id"] for r in rows} == {"c0", "c1", "c2"}
     assert len(rows) == 3
+
+
+def test_hardware_agnostic_node_types_and_dynamic_scaling():
+    from refinedml.scheduler import apply_topology_overrides, compute_schedule, load_multi_topology, render_task_cmd
+
+    repo = Path(__file__).resolve().parent.parent
+    base_cfg = load_multi_topology(repo / "configs" / "topology-spark-5090-r2-basalt.toml")
+
+    # 1) Spark-only (--drop-node rtx5090): 100% of tasks schedule cleanly on spark
+    spark_only, _ = apply_topology_overrides(base_cfg, drop_nodes=["rtx5090"])
+    slots_s, ms_s = compute_schedule(spark_only, optimize=True)
+    assert all(s.node_id == "spark" for s in slots_s)
+    assert ms_s > 400.0
+
+    # 2) Add rented H100 via hardware preset (--add-node type=hopper-80g): HEFT dramatically shrinks makespan
+    with_h100, _ = apply_topology_overrides(
+        base_cfg,
+        add_nodes=["id=h100,type=hopper-80g,ssh_env=H100_SSH_HOST,sync_lora_env=SPARK_SSH_HOST"],
+    )
+    slots_h, ms_h = compute_schedule(with_h100, optimize=True)
+    assert any(s.node_id == "h100" for s in slots_h)
+    assert ms_h < ms_s * 0.5
+
+    # 3) Dual-GPU single host: GPU 0 and GPU 1 auto-isolate port, PID, log, and student_api
+    dual_gpu, _ = apply_topology_overrides(
+        base_cfg,
+        add_nodes=["id=local-gpu0,type=blackwell-16g,gpu_index=0,transport=local"],
+    )
+    nodes_by_id = {n.id: n for n in dual_gpu.nodes}
+    t_meme = next(t for t in dual_gpu.tasks if t.id == "eval-meme")
+    vars_all = {**dual_gpu.vars, "run_name": "r2a", "tag": "r2a0"}
+    cmd_g0 = render_task_cmd(t_meme, nodes_by_id["local-gpu0"], vars_all)
+    cmd_g1 = render_task_cmd(t_meme, nodes_by_id["rtx5090"], vars_all)
+    assert "--port 8095" in cmd_g0 and "http://127.0.0.1:8095/v1" in cmd_g0
+    assert "--port 8096" in cmd_g1 and "http://127.0.0.1:8096/v1" in cmd_g1
+    assert "basalt-local-gpu0.pid" in cmd_g0 and "basalt-rtx5090.pid" in cmd_g1
