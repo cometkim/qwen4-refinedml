@@ -17,6 +17,7 @@ Addresses the top 3 empirically profiled bottlenecks on NVIDIA GB10 (DGX Spark S
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import torch
@@ -173,20 +174,30 @@ def precompute_live_rows(attention_mask: torch.Tensor | None) -> torch.Tensor | 
     return torch.nonzero(flat_mask, as_tuple=False).squeeze(-1)
 
 
-def enable_fla_causal_conv1d() -> bool:
-    """Route Qwen4's `causal_conv1d_forward` through `fla.modules.causal_conv1d` Triton backend on CUDA.
-
-    Eliminates transformers' slow PyTorch `conv_depthwise2d` + transpose fallback when the standalone CUDA
-    `causal_conv1d` wheel is absent (e.g. ARM64 DGX Spark GB10 SM121): empirically 2.68x faster per DeltaNet
-    layer (6.56 ms -> 2.45 ms, zero transpose copies, fwd/bwd rel err < 7.5e-3).
-    """
+def fla_causal_conv1d_available() -> bool:
+    """True when `fla.modules.causal_conv1d` (Triton) can replace the reference depthwise conv on this host."""
     if not HAS_TRITON:
         return False
     try:
-        from fla.modules.causal_conv1d import causal_conv1d as fla_causal_conv1d
-        from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+        from fla.modules.causal_conv1d import causal_conv1d  # noqa: F401
     except Exception:
         return False
+    return True
+
+
+def enable_fla_causal_conv1d() -> bool:
+    """Route Qwen4's no-cache `causal_conv1d_forward` through `fla.modules.causal_conv1d` (Triton) on CUDA.
+
+    Without the standalone CUDA `causal_conv1d` wheel (absent on ARM64 DGX Spark GB10) transformers falls back to
+    `F.conv1d` on a `[B, D, T]` view, which materialises that transposed copy and a second one after the call. FLA
+    reads and writes `[B, T, D]`, so the caller's `transpose(1, 2)` pairs up with ours and no copy is made. The
+    kernel autotunes once per `(channels, width, dtype)`; the length `T` is a plain runtime argument, so
+    variable-length batches do not re-tune. Calls that carry a `cache` keep the original path. The pristine
+    function stays reachable as `_refinedml_orig` on the wrapper.
+    """
+    if not fla_causal_conv1d_available():
+        return False
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
 
     if getattr(q4m.causal_conv1d_forward, "_refinedml_fla_patched", False):
         return True
@@ -202,7 +213,15 @@ def enable_fla_causal_conv1d() -> bool:
         state_idx: int = 0,
         **kwargs: Any,
     ) -> torch.Tensor:
-        if cache is None and hidden_states.is_cuda and conv1d.dilation == (1,):
+        if (
+            cache is None
+            and hidden_states.is_cuda
+            and conv1d.dilation == (1,)
+            and activation in (None, "silu", "swish")
+        ):
+            from fla.modules.causal_conv1d import causal_conv1d as fla_causal_conv1d
+
+            # `[B, T, D]`: contiguous whenever the caller passed `x.transpose(1, 2)` of a contiguous `[B, T, D]`.
             x_btd = hidden_states.transpose(1, 2)
             if not x_btd.is_contiguous():
                 x_btd = x_btd.contiguous()
@@ -225,22 +244,50 @@ def enable_fla_causal_conv1d() -> bool:
         )
 
     _fla_causal_conv1d_forward._refinedml_fla_patched = True  # type: ignore[attr-defined]
+    _fla_causal_conv1d_forward._refinedml_orig = orig_forward  # type: ignore[attr-defined]
     q4m.causal_conv1d_forward = _fla_causal_conv1d_forward
     return True
+
+
+def warmup_fla_causal_conv1d(
+    device: torch.device | str = "cuda",
+    dtype: torch.dtype = torch.bfloat16,
+    channels: int = 8192,
+    width: int = 4,
+) -> float:
+    """Absorb FLA's one-time autotune and Triton JIT of the causal conv1d kernels; returns the elapsed seconds.
+
+    The kernels tune once per `(channels, width, dtype)` and compile once per integer specialisation of the batch
+    and length arguments, so a few tiny forward/backward calls cover what a variable-length run meets later.
+    """
+    from fla.modules.causal_conv1d import causal_conv1d as fla_causal_conv1d
+
+    dev = torch.device(device)
+    weight = torch.randn(channels, width, device=dev, dtype=dtype) * 0.1
+    bias = torch.zeros(channels, device=dev, dtype=dtype)
+    t0 = time.time()
+    for batch in (1, 2):
+        for length in (64, 72):  # one divisible by 16 and one not: Triton specialises integer arguments on both
+            x = torch.randn(batch, length, channels, device=dev, dtype=dtype, requires_grad=True)
+            y, _ = fla_causal_conv1d(x, weight=weight, bias=bias, activation="silu", backend="triton")
+            y.sum().backward()
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+    return time.time() - t0
 
 
 def enable_blackwell_fusions(
     inner_model: Any,
     *,
     enabled: bool = True,
-    use_fla_conv1d: bool = False,
+    use_fla_conv1d: bool | None = None,
 ) -> dict[str, int]:
     """Selectively compile Qwen4's memory-bound elementwise blocks (RMSNorm, RMSNormGated, GatedResidual mHC)
-    and optionally wire `fla.modules.causal_conv1d` Triton backend on CUDA.
+    and route the DeltaNet causal conv1d through `fla.modules.causal_conv1d` (see `enable_fla_causal_conv1d`).
 
-    Note: `use_fla_conv1d` defaults to False for variable-length bucketed SFT because FLA's Triton conv1d
-    re-autotunes per sequence length (`335 vs 366 tok/s` across 4 variable-length steps on GB10), even though
-    fixed-shape microbenchmarks are 2.68x faster (6.56 -> 2.45 ms/layer).
+    `use_fla_conv1d=None` (the default) and `True` both enable the conv1d route when FLA is importable; pass
+    `False` to keep the reference `F.conv1d` path. Follow up with `warmup_fla_causal_conv1d` when
+    `counts["fla_causal_conv1d"]` is set, so the first optimizer step does not pay the one-time autotune.
     """
     counts = {"rms_norm": 0, "rms_norm_gated": 0, "gated_residual": 0, "fla_causal_conv1d": 0}
     if not enabled or not HAS_TRITON:
@@ -250,7 +297,7 @@ def enable_blackwell_fusions(
     except Exception:
         return counts
 
-    if use_fla_conv1d and enable_fla_causal_conv1d():
+    if use_fla_conv1d is not False and enable_fla_causal_conv1d():
         counts["fla_causal_conv1d"] = 1
 
     # Increase cache limit slightly so dynamic shapes never warn across long/short passes

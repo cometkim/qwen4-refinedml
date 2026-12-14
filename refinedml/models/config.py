@@ -69,6 +69,7 @@ class TrainHyperparams(BaseModel, extra="forbid"):
     lora_dtype: Literal["fp32", "bf16"] = "fp32"
     blackwell_fuse: bool = True
     triton_grouped_mm: bool | None = None
+    fla_conv1d: bool = True
 
 
 class TrainRecipeConfig(BaseModel, extra="forbid"):

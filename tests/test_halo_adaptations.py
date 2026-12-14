@@ -224,3 +224,17 @@ def test_r2_agentic_shard_clean_and_disjoint() -> None:
     assert len(rows) == 56
     problems = audit_rows(rows, REPO_ROOT / "data" / "eval_suites", REPO_ROOT / "data" / "validation")
     assert problems == [], f"03_r2_agentic audit failed: {problems[:10]}"
+
+
+def test_fla_conv1d_route_defaults_on_and_can_be_switched_off() -> None:
+    from refinedml.train import triton_kernels
+    from refinedml.train.triton_kernels import fla_causal_conv1d_available
+
+    # CPU-only hosts (no Triton) must report the route honestly unavailable instead of patching anything.
+    assert fla_causal_conv1d_available() is triton_kernels.HAS_TRITON
+    if not triton_kernels.HAS_TRITON:
+        counts = triton_kernels.enable_blackwell_fusions(torch.nn.Linear(2, 2), enabled=True)
+        assert counts == {"rms_norm": 0, "rms_norm_gated": 0, "gated_residual": 0, "fla_causal_conv1d": 0}
+    # An explicit opt-out never installs the route, whatever the host can do.
+    off = triton_kernels.enable_blackwell_fusions(torch.nn.Linear(2, 2), enabled=True, use_fla_conv1d=False)
+    assert off["fla_causal_conv1d"] == 0

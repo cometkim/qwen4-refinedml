@@ -117,6 +117,7 @@ def _trainer_args(
     args.append("--blackwell-fuse" if hp.blackwell_fuse else "--no-blackwell-fuse")
     if hp.triton_grouped_mm is not None:
         args.append("--triton-grouped-mm" if hp.triton_grouped_mm else "--no-triton-grouped-mm")
+    args.append("--fla-conv1d" if hp.fla_conv1d else "--no-fla-conv1d")
     if resume is not None:
         args += ["--resume", str(resume)]
     return args

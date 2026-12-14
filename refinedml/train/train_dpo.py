@@ -209,6 +209,9 @@ def main() -> None:
     ap.add_argument("--lora-dtype", choices=("fp32", "bf16"), default="fp32")
     ap.add_argument("--blackwell-fuse", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--triton-grouped-mm", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--fla-conv1d", action=argparse.BooleanOptionalAction, default=True,
+                    help="route the DeltaNet causal conv1d through fla.modules.causal_conv1d (Triton) instead of the "
+                         "F.conv1d reference fallback (default: True when FLA is importable)")
     ap.add_argument("--tito-probe", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
@@ -330,15 +333,18 @@ def main() -> None:
     )
     model.print_trainable_parameters()
     from refinedml.train.adamw_bf16 import AdamWBF16, clip_and_step
-    from refinedml.train.triton_kernels import enable_blackwell_fusions
+    from refinedml.train.triton_kernels import enable_blackwell_fusions, warmup_fla_causal_conv1d
     from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
 
     q4m.Qwen4MoeTextExperts.live_rows = None
     if a.triton_grouped_mm is not None:
         q4m.Qwen4MoeTextExperts.use_triton_grouped_mm = bool(a.triton_grouped_mm)
     if a.blackwell_fuse and str(a.device).startswith("cuda"):
-        fused_counts = enable_blackwell_fusions(inner, enabled=True)
+        fused_counts = enable_blackwell_fusions(inner, enabled=True, use_fla_conv1d=a.fla_conv1d)
         print(f"[dpo] blackwell_fuse: compiled {fused_counts}", flush=True)
+        if fused_counts["fla_causal_conv1d"]:
+            print(f"[dpo] fla_causal_conv1d: warmed up in "
+                  f"{warmup_fla_causal_conv1d(a.device, next(inner.parameters()).dtype):.1f}s", flush=True)
 
     # Step 1: Precompute exact Stage-1 reference logps once (no grad, fast, zero extra VRAM!)
     t_ref = time.time()

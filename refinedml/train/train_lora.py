@@ -1162,6 +1162,9 @@ def main():
                     help="selectively torch.compile Qwen4 RMSNorm, RMSNormGated, and 4-stream GatedResidual mHC blocks on CUDA+Triton (default: True)")
     ap.add_argument("--triton-grouped-mm", action=argparse.BooleanOptionalAction, default=None,
                     help="use zero-sync Triton grouped GEMM for frozen bf16 experts (default: auto-enabled on SM120/SM121)")
+    ap.add_argument("--fla-conv1d", action=argparse.BooleanOptionalAction, default=True,
+                    help="route the DeltaNet causal conv1d through fla.modules.causal_conv1d (Triton) instead of the "
+                         "F.conv1d reference fallback (default: True when FLA is importable)")
     ap.add_argument("--tito-probe", action=argparse.BooleanOptionalAction, default=True,
                     help="run fail-fast startup probe verifying chat template thinking-carry and TITO prefix stability (default: True)")
     a = ap.parse_args()
@@ -1369,15 +1372,18 @@ def main():
             sum(p.numel() for p in router_params), a.router_lr_mult), flush=True)
     model.print_trainable_parameters()
     from refinedml.train.adamw_bf16 import AdamWBF16, clip_and_step
-    from refinedml.train.triton_kernels import enable_blackwell_fusions, precompute_live_rows
+    from refinedml.train.triton_kernels import enable_blackwell_fusions, precompute_live_rows, warmup_fla_causal_conv1d
     from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
     from refinedml.train.triton_kernels import precompute_live_rows
 
     if a.triton_grouped_mm is not None:
         q4m.Qwen4MoeTextExperts.use_triton_grouped_mm = bool(a.triton_grouped_mm)
     if a.blackwell_fuse and not a.eval_only and str(a.device).startswith("cuda"):
-        fused_counts = enable_blackwell_fusions(inner_base, enabled=True)
+        fused_counts = enable_blackwell_fusions(inner_base, enabled=True, use_fla_conv1d=a.fla_conv1d)
         print("blackwell_fuse: compiled %s" % fused_counts, flush=True)
+        if fused_counts["fla_causal_conv1d"]:
+            print("fla_causal_conv1d: warmed up in %.1fs" % warmup_fla_causal_conv1d(
+                a.device, next(inner_base.parameters()).dtype), flush=True)
     if a.eval_only:
         val_files = ([a.val] if a.val else []) + list(a.eval_val or [])
         for vpath in val_files:
