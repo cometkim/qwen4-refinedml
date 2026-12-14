@@ -53,9 +53,8 @@ qwen4-refinedml/
 │   ├── dashboard.py                 # Attachable in-place TUI & scrollable 2-row Gantt Web dashboard + energy meter
 │   └── sync.py                      # Dry-run-by-default Hugging Face Hub sync helper
 ├── engines/                         # Standalone server setup & zero-config lifecycle managers
-│   ├── strata/                      # GGUF PEFT/Router LoRA merger (`merge_peft_gguf.py`), config generator & `serve_strata.py ensure`
-│   ├── basalt/                      # Standalone Basalt Gemma-4 teacher server manager (`serve_basalt.py ensure`)
-│   └── vllm/                        # Reference OpenAI-compatible vLLM launch scripts
+│   ├── basalt/                      # Primary unified Student+Teacher Basalt v2 bridge (`prepare_eval.py --serve`, `serve_basalt.py`)
+│   └── strata/                      # Universal GGUF PEFT/Router/DeltaNet merger (`merge_peft_gguf.py`) & legacy Strata helpers
 ├── model/                           # Hugging Face model sync root (`model/base/`, `model/gguf/`)
 ├── data/                            # 5,009 clean-room synthetic train rows in 7 subdirs + 7 val (222) + 8 held-out eval suites (1,407)
 ├── tests/                           # Pytest suite (scheduler, trainer upgrades, DPO, data verification)
