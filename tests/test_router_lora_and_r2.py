@@ -193,7 +193,8 @@ def test_r2_configs_validate_cleanly():
         "diag-loop-64k",
         "gate-agentic",
         "gate-agentic-70k",
-        "eval-insttrans",
+        "eval-insttrans-a",
+        "eval-insttrans-b",
         "eval-meme",
         "eval-sandglass",
         "eval-qe",
@@ -211,7 +212,8 @@ def test_r2_configs_validate_cleanly():
         "diag-loop-64k",
         "gate-agentic",
         "gate-agentic-70k",
-        "eval-insttrans",
+        "eval-insttrans-a",
+        "eval-insttrans-b",
         "eval-meme",
         "eval-sandglass",
         "eval-qe",
@@ -255,3 +257,24 @@ def test_deterministic_strata_and_basalt_config_writers(tmp_path: Path, monkeypa
     assert bcfg["models"][0]["kv"] == "int8"
     assert bcfg["models"][0]["max-context"] == 98304
     assert bcfg["server"]["port"] == 8095
+
+
+def test_ibench_merge_shards(tmp_path: Path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "p4_ibench_score",
+        Path(__file__).resolve().parent.parent / "refinedml" / "eval" / "scripts" / "p4_ibench_score.py",
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    s1 = tmp_path / "pred.r2a0-nd.s1of2.jsonl"
+    s2 = tmp_path / "pred.r2a0-nd.s2of2.jsonl"
+    s1.write_text('{"case_id":"c0","prediction":"a"}\n{"case_id":"c2","prediction":"c"}\n', encoding="utf-8")
+    s2.write_text('{"case_id":"c1","prediction":"b"}\n{"case_id":"c2","prediction":"c"}\n', encoding="utf-8")
+    merged = mod.merge_shards(tmp_path, "r2a0-nd", "case_id")
+    rows = [json.loads(ln) for ln in merged.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert {r["case_id"] for r in rows} == {"c0", "c1", "c2"}
+    assert len(rows) == 3

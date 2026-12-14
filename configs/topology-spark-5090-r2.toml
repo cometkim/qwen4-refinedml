@@ -275,19 +275,34 @@ cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines
 rtx5090 = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites meme --tag {tag} --workers {student_workers_5090}"
 
 [[tasks]]
-id = "eval-insttrans"
-name = "Index-Translate InstTrans (600)"
+id = "eval-insttrans-a"
+name = "Index-Translate InstTrans Shard A (300)"
 role = "eval"
 workload = "memory_heavy"
-est_minutes = 31.2
+est_minutes = 15.6
+depends_on = ["gate-agentic", "prepare-spark"]
+requires = ["eval-long"]
+preferred_node = "spark"
+movable = true
+priority = 72
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites insttrans-a --tag {tag} --workers {student_workers_spark}"
+[tasks.cmd_by_node]
+rtx5090 = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites insttrans-a --tag {tag} --workers {student_workers_5090}"
+
+[[tasks]]
+id = "eval-insttrans-b"
+name = "Index-Translate InstTrans Shard B (300)"
+role = "eval"
+workload = "memory_heavy"
+est_minutes = 15.6
 depends_on = ["gate-agentic", "prepare-spark"]
 requires = ["eval-long"]
 preferred_node = "spark"
 movable = true
 priority = 71
-cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites insttrans --tag {tag} --workers {student_workers_spark}"
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites insttrans-b --tag {tag} --workers {student_workers_spark}"
 [tasks.cmd_by_node]
-rtx5090 = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites insttrans --tag {tag} --workers {student_workers_5090}"
+rtx5090 = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites insttrans-b --tag {tag} --workers {student_workers_5090}"
 
 [[tasks]]
 id = "eval-sandglass"
@@ -338,7 +353,7 @@ name = "CPU Unified Scorecard"
 role = "score"
 workload = "io_cpu"
 est_minutes = 1.5
-depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge-eye"]
+depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge-eye"]
 requires = ["cpu"]
 preferred_node = "rtx5090"
 movable = false

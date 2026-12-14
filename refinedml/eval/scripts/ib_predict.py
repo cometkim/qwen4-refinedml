@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--limit", type=int, help="only the first N inputs")
     ap.add_argument("--recipe", default="", help="default: the model's own non-thinking recipe (temperature 0.7, top_p 0.8, top_k 20, presence penalty 1.5) under TAG-nd, instead of the benchmark's greedy")
     ap.add_argument("--inputs", help="another inputs file (pilot/ibench/BENCH/inputs.sub.jsonl: a stride through the benchmark, scored with --data-file)")
+    ap.add_argument("--shard", default="", help="optional interleaved shard spec I/N (1-based, e.g. 1/2, 2/2); writes pred.<tag>.sIofN.jsonl for race-free parallel runs")
     a = ap.parse_args()
     if a.recipe == "default" and a.effort == "off":      # as the benchmark says of systems that are not its own: their default recipe
         import p4_lib
@@ -42,11 +43,24 @@ def main():
     rows = jsonl(a.inputs or os.path.join(ROOT, a.bench, "inputs.jsonl"))
     if a.limit:
         rows = rows[: a.limit]
-    pred_path = os.path.join(ROOT, a.bench, "pred.%s.jsonl" % a.tag)
-    run_path = os.path.join(ROOT, a.bench, "runs.%s.jsonl" % a.tag)
+    merged_pred_path = os.path.join(ROOT, a.bench, "pred.%s.jsonl" % a.tag)
+    shard_suffix = ""
+    if a.shard:
+        parts = a.shard.split("/")
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            raise SystemExit(f"invalid --shard {a.shard!r}; expected 1-based I/N (e.g. 1/2)")
+        s_idx, s_cnt = int(parts[0]), int(parts[1])
+        if s_idx < 1 or s_idx > s_cnt:
+            raise SystemExit(f"invalid --shard {a.shard!r}; require 1 <= I <= N")
+        rows = [r for i, r in enumerate(rows) if i % s_cnt == (s_idx - 1)]
+        shard_suffix = f".s{s_idx}of{s_cnt}"
+    pred_path = os.path.join(ROOT, a.bench, "pred.%s%s.jsonl" % (a.tag, shard_suffix))
+    run_path = os.path.join(ROOT, a.bench, "runs.%s%s.jsonl" % (a.tag, shard_suffix))
     have = {r[key] for r in jsonl(pred_path)}
+    if shard_suffix:
+        have |= {r[key] for r in jsonl(merged_pred_path)}
     todo = [r for r in rows if r[key] not in have]
-    log("%s/%s: %d inputs to ask (%d there already), thinking %s, temperature %.2f, %d tokens at most" % (a.bench, a.tag, len(todo), len(have), a.effort, temp, cap))
+    log("%s/%s%s: %d inputs to ask (%d there already), thinking %s, temperature %.2f, %d tokens at most" % (a.bench, a.tag, shard_suffix, len(todo), len(have), a.effort, temp, cap))
     n, t0 = [0], time.time()
     lock = __import__("threading").Lock()
 

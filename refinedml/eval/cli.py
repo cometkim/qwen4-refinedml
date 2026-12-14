@@ -45,8 +45,12 @@ SUITE_INFO: dict[str, tuple[str, str, str]] = {
     "pfgen": ("student-api", "50x30", "Japanese pfgen-bench (Preferred Networks official N-gram score)"),
     "jaclean": ("student-api", "300x2", "qwen4-ja-clean 300 JA dev prompts (pp=1.5 & pp=0.0, charmix.py)"),
     "insttrans": ("student-api", "600 tasks", "Index-Translate-bench InstTrans IF (600 subset, effort=off default recipe)"),
+    "insttrans-a": ("student-api", "300 tasks", "InstTrans IF interleaved shard 1/2 (race-free parallel)"),
+    "insttrans-b": ("student-api", "300 tasks", "InstTrans IF interleaved shard 2/2 (race-free parallel)"),
     "meme": ("student-api", "1,200 tasks", "Index-Translate-bench MEME translation (1,200 slice, effort=off default recipe)"),
     "sandglass": ("student-api", "3,600 tasks", "Index-Translate-bench Sandglass syllable reward (effort=off default recipe)"),
+    "sandglass-a": ("student-api", "1,800 tasks", "Sandglass interleaved shard 1/2 (race-free parallel)"),
+    "sandglass-b": ("student-api", "1,800 tasks", "Sandglass interleaved shard 2/2 (race-free parallel)"),
     "ibench": ("student-api", "5,400 tasks", "All 3 Index-Translate-bench suites (insttrans + meme + sandglass)"),
     "metricx": ("cpu-only", "264 pairs", "MetricX-24 hybrid-large QE on trans/instr/ldoc (CPU by default)"),
     "meme-judge": ("teacher-api", "1,200 tasks", "Gemma-4 Teacher judge scoring on MEME 1,200 predictions"),
@@ -241,10 +245,22 @@ def run(
                     ["--run", tag, "--jaclean-dev", "--jaclean-config", "pp0", "--workers", str(workers)],
                     env_extra,
                 )
-            elif suite in ("insttrans", "meme", "sandglass", "ibench"):
+            elif suite in ("insttrans", "insttrans-a", "insttrans-b", "meme", "sandglass", "sandglass-a", "sandglass-b", "ibench"):
                 ib_root = resolved_out.parent / "ibench"
-                sub_benches = ["insttrans", "meme", "sandglass"] if suite == "ibench" else [suite]
-                for sb in sub_benches:
+                shard_map = {
+                    "insttrans-a": ("insttrans", "1/2"),
+                    "insttrans-b": ("insttrans", "2/2"),
+                    "sandglass-a": ("sandglass", "1/2"),
+                    "sandglass-b": ("sandglass", "2/2"),
+                }
+                if suite in shard_map:
+                    sb, sh = shard_map[suite]
+                    sub_items = [(sb, sh)]
+                elif suite == "ibench":
+                    sub_items = [("insttrans", ""), ("meme", ""), ("sandglass", "")]
+                else:
+                    sub_items = [(suite, "")]
+                for sb, sh in sub_items:
                     ib_args = [sb, tag, "--effort", "off", "--recipe", "default", "--workers", str(workers)]
                     if sb == "insttrans":
                         sub_in = ib_root / "insttrans" / "inputs.sub.jsonl"
@@ -252,6 +268,8 @@ def run(
                             ib_args += ["--inputs", str(sub_in)]
                     elif sb == "meme":
                         ib_args += ["--limit", "1200"]
+                    if sh:
+                        ib_args += ["--shard", sh]
                     rc |= _run_script("ib_predict.py", ib_args, env_extra)
             else:
                 typer.echo(f"[eval] Unknown suite: {suite}", err=True)
