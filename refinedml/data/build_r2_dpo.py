@@ -1083,7 +1083,8 @@ def audit_pairs(pairs: list[dict[str, Any]], prompts: list[dict[str, Any]] | Non
             problems.append(f"{pid}: same-mode think guard failed")
         if not ch_think.strip():
             problems.append(f"{pid}: chosen think is empty")
-        base_id = re.sub(r"-(?:onpolicy|rulesplit)$", "", pid)
+        # `-onpolicy`, `-rulesplit`, `-<pool>neg` / `-<pool>pos`, optionally with a `2..n` ordinal for extra contrasts.
+        base_id = re.sub(r"-(?:onpolicy|rulesplit|[a-z0-9]+(?:neg|pos))\d*$", "", pid)
         p = prompt_by_id.get(base_id)
         if p is not None:
             chosen_roll = {
@@ -1118,25 +1119,57 @@ def audit_pairs(pairs: list[dict[str, Any]], prompts: list[dict[str, Any]] | Non
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--audit-only", action="store_true")
+    ap.add_argument(
+        "--audit-pairs",
+        type=Path,
+        default=None,
+        help="Also audit an emitted dpo_pairs.jsonl: unique ids, same-mode CoT, chosen passes / rejected fails the oracle.",
+    )
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     ps = build_r2b_prompts()
     problems = audit_r2b_prompts(ps)
     summary = summarize_prompts(ps)
+    pair_problems: list[str] = []
+    pair_summary: dict[str, Any] = {}
+    if args.audit_pairs is not None:
+        pairs_path = resolve_path(args.audit_pairs)
+        pairs = [json.loads(ln) for ln in pairs_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        pair_problems = audit_pairs(pairs, ps)
+        pair_summary = {
+            "count": len(pairs),
+            "by_group": dict(collections.Counter(str(p.get("group")) for p in pairs)),
+            "by_source": dict(collections.Counter(str((p.get("meta") or {}).get("source") or "onpolicy") for p in pairs)),
+        }
     if args.json:
-        print(json.dumps({"summary": summary, "problems": problems}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {"summary": summary, "problems": problems, "pairs": pair_summary, "pair_problems": pair_problems},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     else:
         print(f"[r2b_dpo] {summary['count']} prompts | groups={summary['by_group']} | langs={summary['by_lang']}")
         print(
             f"[r2b_dpo] user-char length min/median/max = {summary['user_chars_min']}/{summary['user_chars_median']}/{summary['user_chars_max']}"
         )
+        if pair_summary:
+            print(f"[r2b_dpo] {pair_summary['count']} pairs | groups={pair_summary['by_group']} | sources={pair_summary['by_source']}")
         if problems:
             print(f"[r2b_dpo] AUDIT FAIL ({len(problems)}):")
             for p in problems[:40]:
                 print("  -", p)
         else:
             print("[r2b_dpo] AUDIT PASS: unique ids, zero eval/val project-name/path/prompt overlap, 0 contamination hits")
-    if problems:
+        if args.audit_pairs is not None:
+            if pair_problems:
+                print(f"[r2b_dpo] PAIRS AUDIT FAIL ({len(pair_problems)}):")
+                for p in pair_problems[:40]:
+                    print("  -", p)
+            else:
+                print("[r2b_dpo] PAIRS AUDIT PASS: unique ids, same-mode non-empty chosen CoT, oracle-verified chosen/rejected")
+    if problems or pair_problems:
         raise SystemExit(1)
 
 
