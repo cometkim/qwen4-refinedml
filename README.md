@@ -26,12 +26,15 @@ Instead of engine-level token blocking, aggressive sampling penalties, or modify
 ```text
 qwen4-refinedml/
 ├── pyproject.toml                   # uv project definition, optional extras & CLI entrypoints
+├── EXPERIMENT_LOG.md                # Permanent Phase 0-4 experiment record, post-mortems & exploration backlog
 ├── .env.example                     # Portable environment configuration template
 ├── configs/
-│   ├── train-r1-kl-sft.toml            # Stage 1 clean-start KL-anchored rsLoRA SFT recipe
+│   ├── train-r2a-kl-sft.toml           # Stage 1 r2a recipe (late DeltaNet readout + Router LoRA + 0.15 KL)
+│   ├── train-r1-kl-sft.toml            # Stage 1 r1a clean-start KL-anchored rsLoRA SFT recipe
 │   ├── train-refinedml.toml            # Legacy decoupled CoT/Answer script-hinge recipe
 │   ├── train-int8-lowmem.toml          # Low-memory recipe (~52 GiB peak, int8 experts)
 │   ├── eval-standard.toml              # Engine-neutral evaluation defaults
+│   ├── topology-spark-5090-r2.toml     # Ready-to-run r2 DAG (clean filter + 64K/70K gates + ibench/QE, HEFT optimal)
 │   ├── topology-spark-5090.toml        # Mutable multi-node DAG topology (4-shard eval + auto engine ensure)
 │   ├── topology-single-basalt-24h.toml # Single-node 24h loop using unified Basalt multi-model router
 │   ├── topology-single-spark-24h.toml  # Single-node 24h loop using Strata (student) + Basalt (teacher)
@@ -50,11 +53,11 @@ qwen4-refinedml/
 │   ├── dashboard.py                 # Attachable in-place TUI & scrollable 2-row Gantt Web dashboard + energy meter
 │   └── sync.py                      # Dry-run-by-default Hugging Face Hub sync helper
 ├── engines/                         # Standalone server setup & zero-config lifecycle managers
-│   ├── strata/                      # GGUF LoRA merger (`merge_lora_gguf.py`), config generator & `serve_strata.py ensure`
+│   ├── strata/                      # GGUF PEFT/Router LoRA merger (`merge_peft_gguf.py`), config generator & `serve_strata.py ensure`
 │   ├── basalt/                      # Standalone Basalt Gemma-4 teacher server manager (`serve_basalt.py ensure`)
 │   └── vllm/                        # Reference OpenAI-compatible vLLM launch scripts
 ├── model/                           # Hugging Face model sync root (`model/base/`, `model/gguf/`)
-├── data/                            # 5,009 clean-room synthetic train rows in 7 subdirs + 6 val + 7 held-out eval suites
+├── data/                            # 5,009 clean-room synthetic train rows in 7 subdirs + 7 val (222) + 8 held-out eval suites (1,407)
 ├── tests/                           # Pytest suite (scheduler, trainer upgrades, DPO, data verification)
 └── space/                           # Hugging Face Space interactive experiment dashboard
 ```
@@ -72,7 +75,7 @@ uv sync
 # Add extras based on node role:
 uv sync --extra eval     # MetricX-24 QE, chrF, scoring, ibench dependencies
 uv sync --extra train    # PyTorch + Transformers + PEFT training node
-uv sync --extra merge    # GGUF PEFT LoRA merging (`engines/strata/merge_lora_gguf.py`)
+uv sync --extra merge    # GGUF PEFT + Router LoRA merging (`engines/strata/merge_peft_gguf.py`)
 uv sync --extra sync     # Hugging Face Hub push (`refinedml-sync --push`)
 ```
 
@@ -103,7 +106,7 @@ uv run ruff check refinedml engines tests; uv run ty check
 Training data lives in 7 structural subdirectories under `data/` using immutable numbered shards (`00_base.jsonl`, `01_p4zh.jsonl`, `02_r1_redesign.jsonl`, ...):
 
 ```bash
-# 1) Verify Pydantic schemas, README coverage, and 0/0 leakage against all 7 held-out eval suites
+# 1) Verify Pydantic schemas, README coverage, and 0/0 leakage against all 8 held-out eval suites (1,407 IDs)
 uv run refinedml-data verify
 
 # 2) Assemble full cumulative training JSONL (writes sidecar .manifest.json with SHA-256 fingerprints)
@@ -121,7 +124,7 @@ uv run refinedml-data assemble --mode replay --since 02_r1_redesign --replay-rat
 # 3) Run preflight hardware/memory/leakage check & wall-clock ETA plan
 uv run refinedml-train --config configs/train-r2a-kl-sft.toml --train runs/assembled/train-r2a.jsonl --plan-only
 
-# 4) Launch Stage 1 training (CPU dry-run -> 2-step GPU smoke -> full 1-epoch SFT -> 6-val + --diag)
+# 4) Launch Stage 1 training (CPU dry-run -> 2-step GPU smoke -> full 1-epoch SFT -> 7-val + --diag)
 #    r2a unlocks late `linear_attn.out_proj` + `self_attn.{q,o}_proj` + gentle `mlp.gate` Router LoRA (r=4)
 #    while keeping DeltaNet recurrence (`A_log/dt_bias/in_proj/conv1d`) & 256 routed experts 100% frozen.
 uv run refinedml-train --config configs/train-r2a-kl-sft.toml \
@@ -138,18 +141,18 @@ Stage 2 collects on-policy failures from Stage 1 on strictly disjoint clean-room
 
 ```bash
 # 1) Build disjoint clean-room prompt pool & sample Stage 1 rollouts via STUDENT_API_BASE
-uv run python -m refinedml.data.build_r1_dpo prompts --out runs/r1_dpo/prompts.jsonl
-uv run python -m refinedml.data.build_r1_dpo rollout --prompts runs/r1_dpo/prompts.jsonl --out runs/r1_dpo/rollouts.jsonl
+uv run python -m refinedml.data.build_r1_dpo --build-prompts --out-dir runs/r1_dpo
+uv run python -m refinedml.data.build_r1_dpo --sample-rollouts --out-dir runs/r1_dpo --workers 4
 
 # 2) Collect Gemma-4 minimal-edit candidates (TEACHER_API_BASE) & run Dual-Judge calibration
-uv run python -m refinedml.data.build_r1_dpo edit --rollouts runs/r1_dpo/rollouts.jsonl --out runs/r1_dpo/gemma_edits.jsonl
-uv run python -m refinedml.data.build_r1_dpo judge --rollouts runs/r1_dpo/rollouts.jsonl --edits runs/r1_dpo/gemma_edits.jsonl --out runs/r1_dpo/dpo_pairs.jsonl
+uv run python -m refinedml.data.build_r1_dpo --gemma-edits --out-dir runs/r1_dpo --workers 4
+uv run python -m refinedml.data.build_r1_dpo --judge --out-dir runs/r1_dpo --workers 4
 
-# 3) Train 1-epoch length-normalized DPO + chosen-NLL anchor on training node
+# 3) Train 1-epoch length-normalized DPO + chosen-NLL anchor on training node (positional: weights pairs)
 uv run --extra train python -m refinedml.train.train_dpo \
-  --weights "$BASE_MODEL_DIR" \
+  "$BASE_MODEL_DIR" \
+  runs/r1_dpo/dpo_pairs.jsonl \
   --resume runs/train/r1a/final \
-  --pairs runs/r1_dpo/dpo_pairs.jsonl \
   --out runs/train/r1b \
   --beta 2.0 --lr 2.5e-5 --sft-weight 0.15 --avg-logp --epochs 1
 ```
@@ -259,8 +262,8 @@ Attach or detach anytime without touching running jobs:
 # Keys: [1/o]Overview  [2/a]Audit  [3/e]Energy  [4/h]History  [5/t]Train
 #       [r]Refresh  [m]Toggle Meter  [b]Live Rebalance  [p]Pause  [+/-]kWh Rate  [q]Quit
 uv run refinedml-schedule dashboard --topology configs/topology-spark-5090.toml --kwh-rate 160 --currency KRW
-# Standalone alias:
-uv run refinedml-dashboard --topology configs/topology-spark-5090.toml
+# Standalone alias (uses `watch` subcommand):
+uv run refinedml-dashboard watch --topology configs/topology-spark-5090.toml
 
 # Self-contained responsive Web UI (desktop & mobile, LAN-accessible via --host 0.0.0.0)
 uv run refinedml-schedule dashboard --web --host 0.0.0.0 --port 8765 --kwh-rate 160 --currency KRW
@@ -297,11 +300,11 @@ Hugging Face Hub sync targets (strictly dry-run unless `--push` is passed):
 
 ```bash
 uv run refinedml-sync verify
-uv run refinedml-sync all                                              # dry-run preview
-uv run --extra sync refinedml-sync space --push --message "Update report"
+uv run refinedml-sync sync all                                              # dry-run preview
+uv run --extra sync refinedml-sync sync space --push --message "Update report"
 # Model repo pushes require explicit release approval:
-# uv run --extra sync refinedml-sync base --include-weights --push --message "Promote <ckpt>"
-# uv run --extra sync refinedml-sync gguf --include-weights --prune-old-gguf --push --message "Update GGUF"
+# uv run --extra sync refinedml-sync sync base --include-weights --push --message "Promote <ckpt>"
+# uv run --extra sync refinedml-sync sync gguf --include-weights --prune-old-gguf --push --message "Update GGUF"
 ```
 
 ---

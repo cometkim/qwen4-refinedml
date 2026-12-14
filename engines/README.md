@@ -7,7 +7,7 @@ they communicate exclusively over standard OpenAI-compatible HTTP endpoints:
 - **Teacher**: `TEACHER_API_BASE` (default `http://127.0.0.1:8085/v1`), `TEACHER_MODEL`
 
 Neither `refinedml-eval` nor `refinedml-teacher` imports any engine library directly.
-Use the standalone managers below (also wired automatically into `configs/topology-spark-5090.toml` via `ensure`) or point the env vars at any OpenAI-compatible server.
+Use the standalone managers below (also wired automatically into `configs/topology-spark-5090.toml` and `configs/topology-spark-5090-r2.toml` via `ensure`) or point the env vars at any OpenAI-compatible server.
 
 ## Directory Layout
 
@@ -19,17 +19,17 @@ Use the standalone managers below (also wired automatically into `configs/topolo
 
 ## Quick Examples
 
-### 1. Merge LoRA / rsLoRA Adapter into Stock GGUF (`UD-Q4_K_XL` or `UD-Q8_K_XL`)
+### 1. Merge PEFT / rsLoRA + Optional Router LoRA Adapter into Stock GGUF (`UD-Q4_K_XL` or `UD-Q8_K_XL`)
 
-`merge_lora_gguf.py` reads `adapter_config.json` automatically, applies `alpha / sqrt(r)` scaling whenever `use_rslora=true`, verifies mapping error (`0.0000`), and records per-tensor RMS deltas:
+`merge_peft_gguf.py` reads `adapter_config.json` automatically (including `rank_pattern`/`alpha_pattern` and `use_rslora`), resolves Qwen4 DeltaNet `16×2` V-head column permutations (`ssm_out.weight`), merges `mlp.gate` (`ffn_gate_inp.weight`) losslessly in `F32`, verifies mapping error (`--check-only`), and records per-tensor RMS deltas (`merge_lora_gguf.py` remains available for legacy `r1` 5-module adapters):
 
 ```bash
-uv run --extra merge python engines/strata/merge_lora_gguf.py \
-  --lora runs/train/r1b/final \
+uv run --extra merge python engines/strata/merge_peft_gguf.py \
+  --lora runs/train/r2a/final \
   --weights "$BASE_MODEL_DIR" \
   --src-trunk "$STRATA_BASE_GGUF" \
-  --out-trunk runs/engines/trunk40-UD-Q4_K_XL.r1b0.gguf \
-  --records runs/train/r1b/merge-q4-r1b0.json
+  --out-trunk runs/engines/trunk40-UD-Q4_K_XL.r2a0.gguf \
+  --records runs/train/r2a/merge-q4-r2a0.json
 ```
 
 ### 2. Zero-Config Idempotent Engine Lifecycle (`ensure`)
@@ -40,7 +40,7 @@ Then `ensure` checks `/health` first, waits automatically if the server is still
 ```bash
 # Student (Strata on :8095; stateless eval configs default to --conversation-cache-mib 0)
 uv run python engines/strata/serve_strata.py ensure \
-  --config "$STRATA_CONFIG" --parallel 6 --host 0.0.0.0 --port 8095
+  --config "$STRATA_CONFIG" --parallel 6 --access lan --port 8095
 uv run refinedml-eval --health
 uv run python engines/strata/serve_strata.py stop
 
