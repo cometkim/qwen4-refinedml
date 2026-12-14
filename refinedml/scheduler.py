@@ -1772,6 +1772,25 @@ def run(
                                     typer.echo(f"  MOVED: {m}")
                         state.updated_utc = _utc_now()
                         sp.write_text(state.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
+                    # Lossless result collection: whenever a remote SSH eval/gate task succeeds, pull its
+                    # tag/run-scoped rows & files back before dependent local tasks can be dispatched.
+                    if not dry_run and rc == 0 and tid in tasks and tasks[tid].role in ("eval", "gate"):
+                        done_node = sl.node_id
+                        if done_node in nodes and resolve_node_transport(nodes[done_node])[0] == "ssh":
+                            try:
+                                from refinedml.result_sync import sync_results_from_remote
+
+                                sync_res = sync_results_from_remote(
+                                    cfg, tag=tag, run_name=run_name, emit=lambda msg: typer.echo(msg)
+                                )
+                                typer.echo(
+                                    f"[sync-results] auto-collected after `{tid}`: +{sync_res['rows_added']} row(s), "
+                                    f"{sync_res['files_copied']} file(s)"
+                                )
+                            except Exception as exc:
+                                typer.echo(
+                                    f"[sync-results] WARN auto-collect after `{tid}` failed: {exc}", err=True
+                                )
                 if failed_hard:
                     break
     finally:
@@ -1787,6 +1806,40 @@ def run(
     )
     if failed_hard:
         raise typer.Exit(code=1)
+
+
+@app.command("sync-results")
+def sync_results_cmd(
+    topology: Annotated[
+        Path,
+        typer.Option("--topology", help="Topology TOML (every enabled SSH node is queried)."),
+    ] = Path("configs/topology-spark-5090.toml"),
+    tag: Annotated[
+        str, typer.Option("--tag", help="Evaluation tag whose rows/artifacts to collect (exact tag match).")
+    ] = "",
+    run_name: Annotated[
+        str, typer.Option("--run-name", help="Run name, used for runs/train/<run_name>/loop-diag-64k.json.")
+    ] = "",
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="List what would be merged/copied without writing local files.")
+    ] = False,
+) -> None:
+    """Collect tag/run-scoped eval & gate artifacts from all remote SSH nodes into local runs/ losslessly."""
+    if not tag.strip():
+        typer.echo("[sync-results] --tag is required (an empty tag would match unrelated ledger rows)", err=True)
+        raise typer.Exit(code=2)
+    cfg = load_multi_topology(resolve_path(topology))
+    from refinedml.result_sync import sync_results_from_remote
+
+    try:
+        summary = sync_results_from_remote(cfg, tag=tag, run_name=run_name, dry_run=dry_run, emit=typer.echo)
+    except Exception as exc:
+        typer.echo(f"[sync-results] FAILED: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(
+        f"[sync-results] done: tag={tag} run_name={run_name or '-'} "
+        f"rows_added={summary['rows_added']} files_copied={summary['files_copied']}"
+    )
 
 
 @app.command()
