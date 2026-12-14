@@ -110,6 +110,13 @@ def _trainer_args(
     if hp.kl_anchor > 0.0:
         args += ["--kl-anchor", str(hp.kl_anchor), "--kl-mode", hp.kl_mode]
         args.append("--kl-exempt-focus" if hp.kl_exempt_focus else "--no-kl-exempt-focus")
+    if hp.optimizer != "auto":
+        args += ["--optimizer", hp.optimizer]
+    if hp.lora_dtype != "fp32":
+        args += ["--lora-dtype", hp.lora_dtype]
+    args.append("--blackwell-fuse" if hp.blackwell_fuse else "--no-blackwell-fuse")
+    if hp.triton_grouped_mm is not None:
+        args.append("--triton-grouped-mm" if hp.triton_grouped_mm else "--no-triton-grouped-mm")
     if resume is not None:
         args += ["--resume", str(resume)]
     return args

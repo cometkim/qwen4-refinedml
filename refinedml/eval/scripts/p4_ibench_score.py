@@ -151,6 +151,9 @@ def _judge_meme(tag: str, workers: int = 4, limit: int = 1200) -> int:
         lim_path.write_text("\n".join(lines[:limit]) + "\n", encoding="utf-8")
         pred_for_eval = lim_path
     out_dir = mm_dir / f"judge.{nd}"
+    base_url = TEACHER_URL.rstrip("/")
+    if not base_url.endswith("/v1"):
+        base_url += "/v1"
     cmd = [
         sys.executable,
         str(mm_eval),
@@ -163,12 +166,15 @@ def _judge_meme(tag: str, workers: int = 4, limit: int = 1200) -> int:
         "--judge-model",
         TEACHER_MODEL,
         "--judge-base-url",
-        TEACHER_URL,
+        base_url,
         "--num-processes",
         str(workers),
     ]
-    print(f"[ibench] Running MEME-{limit} judge for {nd} via {TEACHER_URL} ({TEACHER_MODEL})...")
-    return subprocess.run(cmd, check=False).returncode
+    env = dict(os.environ)
+    if not env.get("JUDGE_API_KEY"):
+        env["JUDGE_API_KEY"] = env.get("TEACHER_API_KEY") or "local"
+    print(f"[ibench] Running MEME-{limit} judge for {nd} via {base_url} ({TEACHER_MODEL})...")
+    return subprocess.run(cmd, check=False, env=env).returncode
 
 
 def _read_json(path: Path) -> dict | None:

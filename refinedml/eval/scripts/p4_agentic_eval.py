@@ -1587,7 +1587,7 @@ def build_tasks_70k():
         print(f"  {t['id']:16s}: ~{chars // 3:,} est tokens ({chars:,} chars, {len(t['turns'])} turns)")
 
 
-def run_task(task, tag, seed):
+def run_task(task, tag, seed, preserve_thinking=True):
     t0 = time.time()
     sb = os.path.join(SANDBOX, f"{tag}_{task['id']}")
     shutil.rmtree(sb, ignore_errors=True)
@@ -1681,7 +1681,7 @@ def run_task(task, tag, seed):
 
     for rnd in range(max_rounds):
         reply = student(
-            messages_of(conv),
+            messages_of(conv, with_reasoning=preserve_thinking),
             effort=task.get("effort", "high"),
             seed=(seed + 13 * rnd) % 2**31,
             temperature=0.7,
@@ -2006,6 +2006,8 @@ def main():
     ap.add_argument("--run", default="", help="run tasks against STUDENT_API_BASE under TAG")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--score", default="", help="comma-separated tags to score")
+    ap.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction, default=True, help="carry reasoning_content across multi-turn tool calls (TITO / KV cache preservation)")
+    ap.add_argument("--audit-verifiers", action="store_true", help="run Halo-style oracle-pass + adversarial-shortcut verifier hardening audit")
     a = ap.parse_args()
     is_70k = a.suite == "70k"
     t_path = TASKS_70K_PATH if is_70k else TASKS_PATH
@@ -2017,14 +2019,31 @@ def main():
             build_tasks_70k()
         else:
             build_tasks()
+    if a.audit_verifiers:
+        from refinedml.data.verifier_hardening import audit_agentic_verifiers
+
+        tasks = jsonl(t_path)
+        rep = audit_agentic_verifiers(tasks)
+        print(json.dumps(rep, ensure_ascii=False, indent=2), flush=True)
+        if not rep["hardened"]:
+            sys.exit(1)
     if a.run:
         if not os.path.isfile(t_path):
             build_tasks_70k() if is_70k else build_tasks()
         tasks = jsonl(t_path)
         have = {r["id"] for r in jsonl(r_path) if r.get("tag") == a.run}
         todo = [t for t in tasks if t["id"] not in have]
-        log(f"agentic-{a.suite} {a.run}: {len(todo)} to run ({len(have)} already done)")
-        for rec in poolmap(lambda t: run_task(t, a.run, sum((i + 1) * ord(c) for i, c in enumerate(t["id"])) % 999983), todo, a.workers):
+        log(f"agentic-{a.suite} {a.run}: {len(todo)} to run ({len(have)} already done, preserve_thinking={a.preserve_thinking})")
+        for rec in poolmap(
+            lambda t: run_task(
+                t,
+                a.run,
+                sum((i + 1) * ord(c) for i, c in enumerate(t["id"])) % 999983,
+                preserve_thinking=a.preserve_thinking,
+            ),
+            todo,
+            a.workers,
+        ):
             if rec:
                 jsonl(r_path, [rec])
                 sc = score_run(next(x for x in tasks if x["id"] == rec["id"]), rec)

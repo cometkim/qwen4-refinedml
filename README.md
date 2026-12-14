@@ -34,7 +34,8 @@ qwen4-refinedml/
 │   ├── train-refinedml.toml            # Legacy decoupled CoT/Answer script-hinge recipe
 │   ├── train-int8-lowmem.toml          # Low-memory recipe (~52 GiB peak, int8 experts)
 │   ├── eval-standard.toml              # Engine-neutral evaluation defaults
-│   ├── topology-spark-5090-r2.toml     # Ready-to-run r2 DAG (clean filter + 64K/70K gates + ibench/QE, HEFT optimal)
+│   ├── topology-spark-5090-r2-basalt.toml # Primary hardware-agnostic Basalt-only r2 DAG (`node_types` + `work_units` + live EWMA)
+│   ├── topology-spark-5090-r2.toml     # Legacy Strata r2 DAG (clean filter + 64K/70K gates + ibench/QE)
 │   ├── topology-spark-5090.toml        # Mutable multi-node DAG topology (4-shard eval + auto engine ensure)
 │   ├── topology-single-basalt-24h.toml # Single-node 24h loop using unified Basalt multi-model router
 │   ├── topology-single-spark-24h.toml  # Single-node 24h loop using Strata (student) + Basalt (teacher)
@@ -45,10 +46,10 @@ qwen4-refinedml/
 │   ├── models/                      # Pydantic v2 domain models (`RefinedMLSettings`, scheduler & telemetry schemas)
 │   ├── client.py                    # Engine-neutral OpenAI-compatible HTTP client (Student & Teacher)
 │   ├── preflight.py                 # Memory/disk/dataset checks, bandwidth probe & ETA planner
-│   ├── train/                       # Stage 1 KL-SFT (`train_lora.py`), Stage 2 DPO (`train_dpo.py`), CLI & `--history`
-│   ├── eval/                        # Engine-neutral eval runners (`agentic`, 4-shard `pfgen`/`jaclean`, `p4_qe.py`, scorecards)
+│   ├── train/                       # Stage 1 KL-SFT (`train_lora.py`), Stage 2 DPO (`train_dpo.py`), Blackwell `adamw_bf16.py` & `triton_kernels.py`, `router_lora.py`
+│   ├── eval/                        # Engine-neutral eval runners (`agentic`, `tito_probe.py`, sharded `pfgen`/`jaclean`/`ibench`, `gsm8k`, `p4_qe.py`)
 │   ├── teacher/                     # OpenAI-API Teacher workflows (draft, review, judge, Teacher's Eye spans)
-│   ├── data/                        # Dataset partitioning, assembly, Stage 2 DPO pair builder & leakage verifier
+│   ├── data/                        # Dataset partitioning, assembly, Stage 2 DPO builder, `difficulty_filter.py` (`pass@k`), `verifier_hardening.py`
 │   ├── scheduler.py                 # Controller-agnostic HEFT + 2-opt multi-node DAG scheduler & live rebalancer
 │   ├── dashboard.py                 # Attachable in-place TUI & scrollable 2-row Gantt Web dashboard + energy meter
 │   └── sync.py                      # Dry-run-by-default Hugging Face Hub sync helper
@@ -78,7 +79,9 @@ uv sync --extra merge    # GGUF PEFT + Router LoRA merging (`engines/strata/merg
 uv sync --extra sync     # Hugging Face Hub push (`refinedml-sync --push`)
 ```
 
-> **GPU Training Acceleration (Blackwell / GB10 / Ampere+):** On Linux CUDA training nodes, installing `flash-linear-attention`, `fla-core`, `einops`, and `triton>=3.9` (with `TRITON_DEFAULT_FP_FUSION=1`) delivers ~2× higher throughput (`~310 tok/s` on GB10 UMA vs ~154 tok/s fallback) at `token_cap=8192, batch=16, checkpoint=true, mem_cap=0.85` with `0` OOMs.
+> **GPU Training Acceleration (Blackwell SM120/SM121 / GB10 / Ampere+):**
+> - Installing `flash-linear-attention`, `fla-core`, `einops`, and `triton>=3.9` (`TRITON_DEFAULT_FP_FUSION=1`) enables DeltaNet Triton kernels (`~2×` baseline speedup, `0` OOMs).
+> - Built-in Blackwell SM120/SM121 optimizations (`--blackwell-fuse`, `--triton-grouped-mm`, `--optimizer auto|adamw_bf16`, `--lora-dtype fp32|bf16`, `--tito-probe`): one-shot `precompute_live_rows()` eliminates per-layer `aten::nonzero` sync stalls, persistent zero-sync `TritonFrozenGroupedMM` replaces PyTorch's SM121 CPU-loop fallback, selective `torch.compile(dynamic=True)` fuses 4-stream `mHC`/`RMSNorm`, `fp32_router` prevents BF16 small-LR stall, and `AdamWBF16` provides 256-tensor fused stochastic-rounding updates on SM90/SM100/SM120/SM121.
 
 Copy `.env.example` to `.env` (never commit `.env`):
 ```bash
@@ -142,10 +145,11 @@ Stage 2 collects on-policy failures from Stage 1 on strictly disjoint clean-room
 # 1) Build disjoint clean-room prompt pool & sample Stage 1 rollouts via STUDENT_API_BASE
 uv run python -m refinedml.data.build_r1_dpo --build-prompts --out-dir runs/r1_dpo
 uv run python -m refinedml.data.build_r1_dpo --sample-rollouts --out-dir runs/r1_dpo --workers 4
+uv run python -m refinedml.data.build_r1_dpo --passk-report --out-dir runs/r1_dpo
 
-# 2) Collect Gemma-4 minimal-edit candidates (TEACHER_API_BASE) & run Dual-Judge calibration
+# 2) Collect Gemma-4 minimal-edit candidates (TEACHER_API_BASE) & run variance-filtered Dual-Judge calibration
 uv run python -m refinedml.data.build_r1_dpo --gemma-edits --out-dir runs/r1_dpo --workers 4
-uv run python -m refinedml.data.build_r1_dpo --judge --out-dir runs/r1_dpo --workers 4
+uv run python -m refinedml.data.build_r1_dpo --judge --variance-filter --out-dir runs/r1_dpo --workers 4
 
 # 3) Train 1-epoch length-normalized DPO + chosen-NLL anchor on training node (positional: weights pairs)
 uv run --extra train python -m refinedml.train.train_dpo \
@@ -187,7 +191,10 @@ uv run python engines/basalt/serve_basalt.py stop
 ### 5. Evaluation Suites, 4-Shard Parallel Eval & Scoring
 
 ```bash
-# 1) Mandatory pre-deploy multilingual coding-agent gates
+# 1) Mandatory pre-deploy multilingual coding-agent gates (with --preserve-thinking TITO carry & --audit-verifiers)
+#    Audit oracle 100% pass / 0% adversarial shortcut leaks before running:
+uv run python refinedml/eval/scripts/p4_agentic_eval.py --audit-verifiers --suite 32k
+uv run python refinedml/eval/scripts/p4_agentic_eval.py --audit-verifiers --suite 70k
 #    Tier 1 (32K fast gate, 33 multilingual tasks: EN/KO/JA/DE·Cyrillic, RTX 5090 ~2.5m)
 uv run --extra eval refinedml-eval --suites agentic --tag r2a0 --workers 4
 #    Tier 2 (68K-70K true long-horizon gate, 6 multilingual tasks, Spark >=96K ctx ~6m)
@@ -236,18 +243,20 @@ uv run python refinedml/eval/scripts/p4_loop_diag.py --weights "$BASE_MODEL_DIR"
 
 ```bash
 # Inspect auto-resolved node transports (local GPU via match_gpu vs SSH vs offline)
-uv run refinedml-schedule nodes --topology configs/topology-spark-5090.toml
+uv run refinedml-schedule nodes --topology configs/topology-spark-5090-r2-basalt.toml
 
-# Audit current placement vs HEFT + 2-opt (1-move & 2-swap) optimal schedule & preview ETA
-uv run refinedml-schedule audit --topology configs/topology-spark-5090.toml
-uv run refinedml-schedule plan --topology configs/topology-spark-5090.toml --run-name r2a
+# Audit dynamic HEFT + 2-opt placement (hardware-agnostic node_types + work_units + empirical EWMA calibration)
+uv run refinedml-schedule audit --topology configs/topology-spark-5090-r2-basalt.toml
+uv run refinedml-schedule audit --topology configs/topology-spark-5090-r2-basalt.toml --drop-node rtx5090
+uv run refinedml-schedule audit --topology configs/topology-spark-5090-r2-basalt.toml --node-var rtx5090:vram_reserve_mib=256
+uv run refinedml-schedule plan --topology configs/topology-spark-5090-r2-basalt.toml --run-name r2a
 
 # Dynamically rebalance remaining steps if a task finishes early/late or a node drops/joins
-uv run refinedml-schedule rebalance --topology configs/topology-spark-5090.toml --run-name r2a --probe-live
-uv run refinedml-schedule rebalance --topology configs/topology-spark-5090.toml --run-name r2a --drop-node rtx5090
+uv run refinedml-schedule rebalance --topology configs/topology-spark-5090-r2-basalt.toml --run-name r2a --probe-live
+uv run refinedml-schedule rebalance --topology configs/topology-spark-5090-r2-basalt.toml --run-name r2a --drop-node rtx5090
 
-# Execute full DAG unattended (auto-ensures Strata/Basalt engines, tracks segments & energy)
-uv run refinedml-schedule run --topology configs/topology-spark-5090.toml --run-name r2a --tag r2a0
+# Execute full DAG unattended (auto-prepares Basalt packs & configs, tracks segments & energy)
+uv run refinedml-schedule run --topology configs/topology-spark-5090-r2-basalt.toml --run-name r2a --tag r2a0
 uv run refinedml-schedule timeline --run-name r2a
 uv run refinedml-schedule history
 ```

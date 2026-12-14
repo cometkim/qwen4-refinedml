@@ -64,6 +64,12 @@ class TrainHyperparams(BaseModel, extra="forbid"):
     kl_mode: Literal["forward", "reverse"] = "forward"
     kl_exempt_focus: bool = True
 
+    # Blackwell SM120/SM121 optimization knobs
+    optimizer: Literal["auto", "adamw_fused", "adamw_bf16"] = "auto"
+    lora_dtype: Literal["fp32", "bf16"] = "fp32"
+    blackwell_fuse: bool = True
+    triton_grouped_mm: bool | None = None
+
 
 class TrainRecipeConfig(BaseModel, extra="forbid"):
     run: RunMeta = Field(default_factory=RunMeta)

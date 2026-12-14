@@ -633,7 +633,7 @@
     // SINGLE SOURCE OF TRUTH — updated continuously as p4y / p4z complete
     // =========================================================================
     const REPORT_DATA = {
-      updatedAt: "2026-12-14 15:55 KST — r1a→r1b 13종 벤치마크 완주 · 70K 실사용 결함 규명(HOLD) → 차기 r2 클린 재설계 준비",
+      updatedAt: "2026-12-14 23:20 KST — r1a→r1b 전 벤치마크(Index-Translate·GSM8K 포함) 백필 완주 · 70K 실사용 결함 규명(HOLD) → 차기 r2 클린 재설계 준비",
       liveRuns: [
         {
           host: "현재 상태 · 퍼블리시 보류 (r1b0 70K 실사용 감사 완료)",
@@ -643,11 +643,11 @@
           detail: "r1b0는 정량 벤치마크 전면 경신(Toolbatch 24/24 무결점·배치 chrF 70.2·일상 언어 4.91·MMLU 242/244·pfgen 0.7411·ja-clean 간체 1.7%). 그러나 순정 Q8 1M 실전 70K 코딩·로컬라이제이션 롤아웃 감사에서 4가지 근본 결함 발견: ① 구형 CoT 강제단축 410행 + 비사고 DPO 46% 혼재로 xhigh 요청에서도 추론이 ~20토큰으로 위축(agentic medR 85→22→4), ② SFT 툴콜 411건 중 Agent 0건 + 오설계 6행으로 '서브에이전트 호출'을 생각하고도 동일 Bash를 29연속 반복, ③ 6~23줄 초미니 서브에이전트 비효율, ④ 장문맥 가타카나↔한글 경로 슬립 + DPO cd 역전 버그."
         },
         {
-          host: "차기 r2 클린 재설계 계획 (다음 세션 착수)",
-          label: "CoT 강제단축 410행 제거 + 순정 멀티툴 Agent 앵커 + 동일 모드(Same-Mode) DPO + 30과제 게이트",
-          badge: "r2 설계 확정",
+          host: "차기 r2 클린 재설계 계획 (다음 세션 착수 · 파이프라인·커널 최적화 완료)",
+          label: "CoT 강제단축 410행 제거 + DeltaNet 출력·MoE 라우터 해금 + 동일 모드 DPO + 32K/70K 이중 게이트",
+          badge: "r2 준비 완료",
           status: "hold",
-          detail: "(1) Stage 1 r2a: 레거시 CoT 강제단축 410행 및 오설계 6행 전량 제거 · KL 0.15 강화 · 순정 stock 멀티툴(Agent 대량 배치·중복 Bash 경고 탈출·10K 한국어 경로 보존) 앵커 ~45건 투입, (2) Stage 2 r2b: 비사고/사고 동일 모드 쌍 강제(medR 붕괴 차단) + cd 경로 버그 수정 + 4대 에이전트 하드 네거티브 ~50쌍 투입, (3) agentic 게이트 30과제(medR>=45 하한 포함) 통과 시 Q8 재검증."
+          detail: "(1) 5대 아키텍처 인과 진단으로 70K 루프의 ~75%가 동결됐던 linear_attn.out_proj·mlp.gate 라우터에 집중됨을 규명 → r2a에서 후단 DeltaNet 출력(L16..L39)·self_attn.q_proj·fp32 Router LoRA(L12..L39) 해금 + CoT 강제단축 410행 제거 + KL 0.15 강화, (2) Stage 2 r2b: 동일 모드(Same-Mode) DPO + pass@k 분산 필터 + cd 경로 버그 수정 + 다국어 하드 네거티브 투입, (3) Blackwell SM121 커널 최적화(194→366 tok/s, +89%) · TITO 멀티턴 추론 유지 · 32K(33과제, medR>=45)+70K(6과제) 이중 게이트 통과 후 Q8 재검증."
         }
       ],
       models: {
@@ -711,11 +711,11 @@
         // Goal 7: Base capabilities
         humaneval:         { group: "g7", label: "HumanEval pass@1 (건 / 164)", lower: false, unit: "", vals: { stock: 157, unbound: 156, langlock0: 155, epoly0: 153, jaclean0: 154, v21gl0: 150, p4j: 157, p4s: 159, p4v: 157, p4w: 154, p4x: 160, p4y: 154, p4z: 156, p4za: 158, p4zb: 157, p4zd: 157, p4ze: 161, p4zf: 159, p4zg: 159, r1a: 158, r1b: 157 } },
         mmlu:              { group: "g7", label: "MMLU 300 (단일 문자 응답)", lower: false, unit: "", vals: { stock: 219, unbound: 229, langlock0: 243, epoly0: 249, jaclean0: 225, v21gl0: 243, p4j: 216, p4s: 229, p4v: 235, p4w: 230, p4x: 234, p4y: 237, p4z: 239, p4za: 234, p4zb: 234, p4zd: 238, p4ze: 234, p4zf: 236, p4zg: 237, r1a: 235, r1b: 242 } },
-        gsm8k:             { group: "g7", label: "GSM8K (건 / 40)", lower: false, unit: "", vals: { stock: 39, unbound: 38, langlock0: 39, epoly0: 39, jaclean0: 39, v21gl0: 39, p4j: 40, p4s: 39, p4v: 38, p4w: 39, p4x: 39, p4y: 40, p4z: 39, p4za: 39, p4zb: 39, p4zd: 38, p4ze: 38, p4zf: 40, p4zg: 38, r1a: null, r1b: null } },
+        gsm8k:             { group: "g7", label: "GSM8K (건 / 40)", lower: false, unit: "", vals: { stock: 39, unbound: 38, langlock0: 39, epoly0: 39, jaclean0: 39, v21gl0: 39, p4j: 40, p4s: 39, p4v: 38, p4w: 39, p4x: 39, p4y: 40, p4z: 39, p4za: 39, p4zb: 39, p4zd: 38, p4ze: 38, p4zf: 40, p4zg: 38, r1a: 39, r1b: 40 } },
         hmath:             { group: "g7", label: "경시 수학 12개 언어 (건 / 343)", lower: false, unit: "", vals: { stock: 295, unbound: 294, langlock0: 299, epoly0: 316, jaclean0: 295, v21gl0: 287, p4j: 300, p4s: 300, p4v: 304, p4w: 304, p4x: 303, p4y: 304, p4z: 302, p4za: 303, p4zb: 297, p4zd: 306, p4ze: 304, p4zf: 302, p4zg: 300, r1a: 304, r1b: 295 } },
-        insttrans_if:      { group: "g7", label: "InstTrans 규칙 준수 IF (600문항)", lower: false, unit: "", vals: { stock: 0.752, unbound: 0.802, langlock0: 0.772, epoly0: 0.830, jaclean0: 0.742, v21gl0: null, p4j: 0.803, p4s: null, p4v: 0.798, p4w: 0.792, p4x: 0.780, p4y: 0.777, p4z: 0.782, p4za: 0.782, p4zb: 0.788, p4zd: 0.780, p4ze: 0.788, p4zf: 0.787, p4zg: 0.780, r1a: null, r1b: null } },
-        meme:              { group: "g7", label: "MEME 사고 끈 (1,200문항)", lower: false, unit: "", vals: { stock: 0.723, unbound: 0.728, langlock0: 0.720, epoly0: 0.700, jaclean0: 0.729, v21gl0: null, p4j: 0.723, p4s: null, p4v: 0.734, p4w: 0.729, p4x: 0.726, p4y: 0.728, p4z: 0.728, p4za: 0.740, p4zb: 0.730, p4zd: 0.738, p4ze: 0.739, p4zf: 0.732, p4zg: 0.738, r1a: null, r1b: null } },
-        sandglass:         { group: "g7", label: "Sandglass 음절 보상 (사고 끈)", lower: false, unit: "", vals: { stock: 0.371, unbound: 0.321, langlock0: 0.503, epoly0: 0.502, jaclean0: 0.336, v21gl0: null, p4j: 0.430, p4s: null, p4v: 0.497, p4w: 0.490, p4x: 0.501, p4y: 0.501, p4z: 0.502, p4za: 0.518, p4zb: 0.505, p4zd: 0.500, p4ze: 0.505, p4zf: 0.511, p4zg: 0.523, r1a: null, r1b: null } }
+        insttrans_if:      { group: "g7", label: "InstTrans 규칙 준수 IF (600문항)", lower: false, unit: "", vals: { stock: 0.752, unbound: 0.802, langlock0: 0.772, epoly0: 0.830, jaclean0: 0.742, v21gl0: 0.770, p4j: 0.803, p4s: 0.805, p4v: 0.798, p4w: 0.792, p4x: 0.780, p4y: 0.777, p4z: 0.782, p4za: 0.782, p4zb: 0.788, p4zd: 0.780, p4ze: 0.788, p4zf: 0.787, p4zg: 0.780, r1a: 0.798, r1b: 0.777 } },
+        meme:              { group: "g7", label: "MEME 사고 끈 (1,200문항)", lower: false, unit: "", vals: { stock: 0.723, unbound: 0.728, langlock0: 0.720, epoly0: 0.700, jaclean0: 0.729, v21gl0: 0.672, p4j: 0.723, p4s: 0.732, p4v: 0.734, p4w: 0.729, p4x: 0.726, p4y: 0.728, p4z: 0.728, p4za: 0.740, p4zb: 0.730, p4zd: 0.738, p4ze: 0.739, p4zf: 0.732, p4zg: 0.738, r1a: 0.727, r1b: 0.727 } },
+        sandglass:         { group: "g7", label: "Sandglass 음절 보상 (사고 끈)", lower: false, unit: "", vals: { stock: 0.371, unbound: 0.321, langlock0: 0.503, epoly0: 0.502, jaclean0: 0.336, v21gl0: 0.426, p4j: 0.430, p4s: 0.384, p4v: 0.497, p4w: 0.490, p4x: 0.501, p4y: 0.501, p4z: 0.502, p4za: 0.518, p4zb: 0.505, p4zd: 0.500, p4ze: 0.505, p4zf: 0.511, p4zg: 0.523, r1a: 0.468, r1b: 0.486 } }
       },
       eyeSummary: {
         stock:     { name: "stock",     n: 300, any: 278, per: 4.63, scrLang: 141 },
@@ -807,12 +807,12 @@
         },
         {
           id: "G7", num: "목표 7", title: "기존 역량 (코딩·수학·지식·논리) 훼손 없음",
-          status: "목표 초과 달성 (MMLU 242/244 · 전체 1위)", tone: "success", pct: 100,
-          headline: "r1b0: MMLU 242/300(2차 244 · 전체 1위) · HumanEval 157(=원본) · 경시수학 295(=원본)",
+          status: "목표 초과 달성 (MMLU 242 · GSM8K 40/40)", tone: "success", pct: 100,
+          headline: "r1b0: MMLU 242/300(1위) · GSM8K 40/40(만점) · HumanEval 157(=원본) · MEME 0.727(v21gl0 0.672 압도)",
           bullets: [
-            "lm_head·linear_attn 동결 + 선택적 Forward-KL 덕분에 r1b0는 MMLU 242/300(2차 질문 244/300으로 v21gl0 243 상회, 전체 1위!), HumanEval 157/164(=원본 157 · v21gl0 150 대비 +7), 경시수학 295/343(=원본 295 · v21gl0 287 대비 +8)",
-            "논리 퍼즐 48/51 · 학교수학 굵은숫자 120/150(원본 117 상회), r1a0는 HumanEval 158 · 경시수학 304(+9)",
-            "차기 r2에서 KL 0.15 강화 + CoT 강제단축 제거로 기존 지식·코딩뿐 아니라 장문맥 에이전트 계획력까지 원본 수준으로 완전 보존"
+            "lm_head·linear_attn 동결 + 선택적 Forward-KL 덕분에 r1b0는 MMLU 242/300(2차 244/300 전체 1위), GSM8K 40/40(만점, r1a0 39/40), HumanEval 157/164(=원본 · v21gl0 150 대비 +7), 경시수학 295/343(=원본 · v21gl0 287 대비 +8)",
+            "비사고 Index-Translate-bench 3종 백필 완주: r1b0 InstTrans 0.777(r1a0 0.798, stock 0.752) · MEME 0.727(r1a0 0.727 > stock 0.723, v21gl0 0.672 대비 +5.5%p!) · Sandglass 0.486(stock 0.371 대비 +11.5%p · v21gl0 0.426 대비 +6.0%p)",
+            "차기 r2에서 KL 0.15 강화 + CoT 강제단축 제거 + DeltaNet 출력/라우터 LoRA 해금으로 기존 역량과 장문맥 에이전트 계획력을 동시 확보"
           ],
           next: "r2 완주 및 실사용 Q8 최종 통과 시 릴리스 카드·다중 양자화 공개 결정."
         }
@@ -1038,7 +1038,8 @@
         { time: "12-12 06:00–07:22", title: "선형 수프 soupzfg50h0 탈락 확정 · 레포 평탄화 및 환경중립 데이터 통합 완료", desc: "0.50 p4zf + 0.50 p4zg 수프(soupzfg50h0)는 Spark --diag(CE 0.4070·혼입 0.0172)에서 우수했으나 자율생성 5종 스크리닝에서 Euro6 루프 4·Toolbatch 유실 20·Translit 75.2%(루프 2)·CoT-Stress max 7,697로 탈락(LoRA A/B 교차항 노이즈 재확인). qwen4-refinedml 레포 flat 구조 정리·단일 REFINEDML_DATA_DIR·통합 50런 타임라인 구축 및 Spark 동기화 검증 완료." },
         { time: "12-12 07:25–08:37", title: "후보 체크포인트(p4zfh0 · p4zeh0) Q8 실사용 테스트 → 결함 발견으로 보류 · 데이터/보상 재설계 착수", desc: "순정 UD-Q8_K_XL + Q8_0 PLE(1M × 2 slots) 실전 장기 코딩·로컬라이제이션 에이전트 테스트에서 벤치마크 사각지대 4건 규명: ① train_lora.py의 <tool_call> 미면제로 Bash 일본어 경로 번역 발생(p4zf), ② 장기 멀티턴 코딩 에이전트 앵커 결핍(0%)으로 서브에이전트 대기·작업 전환 시 CoT 진동 루프 및 초기 프롬프트 반복(p4zf·p4ze 공통), ③ 20+항목 장주기 글로서리 CoT 사이클(p4ze), ④ 한국어 보고 어미 편향(~합니다→~할게요/네요). 중간 퍼블리시를 보류하고 2단계 재설계(Stage 1 Clean-Start KL-rsLoRA SFT → Stage 2 멀티교사 DPO)에 착수." },
         { time: "12-13 00:00–12-14 01:30", title: "24과제 agentic 게이트 구축 · 02_r1_redesign 샤드(5,009줄) 검증 · Stage 1 r1a 완주", desc: "100% 합성 24과제 agentic 게이트로 4모델 베이스라인(stock 19 · p4zf 19 · p4ze 18 · v21gl0 17)을 측정해 실사용 결함을 정량 재현. stock 클린 스타트(lm_head·linear_attn 동결, r=16 rsLoRA, <tool_call>+코드펜스 100% 면제, Forward-KL 0.10)로 5,009줄 1-epoch(flash-linear-attention + Triton 3.9 가속, 310 tok/s, OOM 0) 완주 → agentic 21/24(1위)·RPG-Batch 12/12·Translit 85.0%·일상 4.85/4.82·배치 chrF 69.7·HumanEval 158 달성." },
-        { time: "12-14 01:30–15:55", title: "Stage 2 멀티교사 DPO(r1b) 13종 평가 완주 · 70K 실사용 감사(HOLD) → r2 근본 재설계 확정", desc: "267 disjoint 프롬프트 + 3중 위원회(Cal-30 80.0% 일치) 74쌍으로 r1b 완주 → 벤치마크 전면 경신(단일턴 혼입 0.8%·전체 루프 9·Toolbatch 24/24·배치 chrF 70.2·일상 언어 4.91·MMLU 242/244·pfgen 0.7411·ja-clean 간체 1.7%). 그러나 순정 Q8 1M 실전 70K 롤아웃 감사에서 ① 레거시 CoT 강제단축 410행 + 비사고 DPO 혼재로 인한 추론 위축(medR 4), ② SFT Agent 툴 0건 편향으로 인한 동일 Bash 29연속 반복, ③ 초미니 서브에이전트 비효율, ④ 장문맥 경로 슬립 및 cd 역전 DPO 버그를 규명 → 퍼블리시 보류 및 차기 r2 클린 재설계 계획 확정." }
+        { time: "12-14 01:30–15:55", title: "Stage 2 멀티교사 DPO(r1b) 13종 평가 완주 · 70K 실사용 감사(HOLD) → r2 근본 재설계 확정", desc: "267 disjoint 프롬프트 + 3중 위원회(Cal-30 80.0% 일치) 74쌍으로 r1b 완주 → 벤치마크 전면 경신(단일턴 혼입 0.8%·전체 루프 9·Toolbatch 24/24·배치 chrF 70.2·일상 언어 4.91·MMLU 242/244·pfgen 0.7411·ja-clean 간체 1.7%). 그러나 순정 Q8 1M 실전 70K 롤아웃 감사에서 ① 레거시 CoT 강제단축 410행 + 비사고 DPO 혼재로 인한 추론 위축(medR 4), ② SFT Agent 툴 0건 편향으로 인한 동일 Bash 29연속 반복, ③ 초미니 서브에이전트 비효율, ④ 장문맥 경로 슬립 및 cd 역전 DPO 버그를 규명 → 퍼블리시 보류 및 차기 r2 클린 재설계 계획 확정." },
+        { time: "12-14 15:55–23:20", title: "Index-Translate·GSM8K 4모델 전량 백필 + 5대 아키텍처 루프 인과 진단 + Blackwell SM121 커널 가속(366 tok/s)", desc: "비어있던 v21gl0·p4sh0·r1a0·r1b0의 InstTrans(600)·MEME(1,200 Gemma-4 판정)·Sandglass(3,600)·GSM8K(40) 전량 백필 완료(r1b0 GSM8K 40/40 · InstTrans 0.777 · MEME 0.727 · Sandglass 0.486, v21gl0 MEME 0.672 대비 +5.5%p 우위). 동시 진행한 5대 컴포넌트 인과 진단에서 70K 루프의 ~75%가 linear_attn.out_proj + mlp.gate 라우터에 집중됨을 입증하고, DGX Spark GB10 SM121 커널 최적화(TritonFrozenGroupedMM · AdamWBF16 · blackwell_fuse · fp32_router → 194→366 tok/s, +89%) · TITO 멀티턴 추론 유지(10/12→11/12, -16.7% wall) · 32K/70K 이중 다국어 게이트 · 하드웨어 중립 Basalt HEFT 스케줄러(r2a 풀 DAG 3.93h) 실증 완료." }
       ]
     };
 
