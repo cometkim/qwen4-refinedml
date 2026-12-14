@@ -306,7 +306,8 @@ def test_hardware_agnostic_node_types_and_dynamic_scaling():
     # 3) Dual-GPU single host: GPU 0 and GPU 1 auto-isolate port, PID, log, and student_api
     dual_gpu, _ = apply_topology_overrides(
         base_cfg,
-        add_nodes=["id=local-gpu0,type=blackwell-16g,gpu_index=0,transport=local"],
+        add_nodes=["id=local-gpu0,type=blackwell-24g,gpu_index=0,transport=local,reserve=1024"],
+        node_vars=["rtx5090:vram_reserve_mib=256"],
     )
     nodes_by_id = {n.id: n for n in dual_gpu.nodes}
     t_meme = next(t for t in dual_gpu.tasks if t.id == "eval-meme")
@@ -315,4 +316,41 @@ def test_hardware_agnostic_node_types_and_dynamic_scaling():
     cmd_g1 = render_task_cmd(t_meme, nodes_by_id["rtx5090"], vars_all)
     assert "--port 8095" in cmd_g0 and "http://127.0.0.1:8095/v1" in cmd_g0
     assert "--port 8096" in cmd_g1 and "http://127.0.0.1:8096/v1" in cmd_g1
+    assert "--vram-reserve-mib 1024" in cmd_g0 and "--vram-reserve-mib 256" in cmd_g1
     assert "basalt-local-gpu0.pid" in cmd_g0 and "basalt-rtx5090.pid" in cmd_g1
+
+
+def test_empirical_speed_calibration_overrides_static_priors(tmp_path: Path):
+    from refinedml.models.scheduler import HistoryRecord
+    from refinedml.scheduler import compute_schedule, load_empirical_speed_scales, load_multi_topology
+
+    repo = Path(__file__).resolve().parent.parent
+    cfg = load_multi_topology(repo / "configs" / "topology-spark-5090-r2-basalt.toml")
+    hp = tmp_path / "history.jsonl"
+    # Simulate RTX 5090 suffering 3.0x slowdown on memory_heavy (e.g. dual-GPU host contention)
+    rec = HistoryRecord(
+        at_utc="2026-12-14T12:00:00Z",
+        run_name="r2-test",
+        topology=cfg.topology.name,
+        task_id="eval-pfgen-a",
+        node_id="rtx5090",
+        role="eval",
+        workload="memory_heavy",
+        est_min=11.0,
+        actual_min=33.0,
+        drift_pct=200.0,
+        exit_code=0,
+        work_units=41.8,
+        effective_speed=41.8 / 33.0,
+        concurrent_peers=2,
+    )
+    hp.write_text(rec.model_dump_json() + "\n", encoding="utf-8")
+    scales = load_empirical_speed_scales(cfg, path=hp)
+    assert scales["rtx5090:memory_heavy"] == pytest.approx(3.0, rel=1e-2)
+    # Schedule using empirical scales must reflect ~3x slower memory_heavy on rtx5090
+    _slots_prior, ms_prior = compute_schedule(cfg, optimize=True)
+    slots_emp, ms_emp = compute_schedule(cfg, optimize=True, speed_scale=scales)
+    assert ms_emp > ms_prior
+    # And compute_heavy on rtx5090 keeps its workload-specific separation (not polluted by memory_heavy scale)
+    s_pf = next(s for s in slots_emp if s.task_id == "eval-pfgen-a")
+    assert s_pf.est_min >= 25.0

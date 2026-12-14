@@ -44,7 +44,35 @@ TABLE = {  # a module of a block, after "layers.N.", -> its tensor in blk.N
     "mlp_hyper_connection.block_inject_weight": "hc_ffn_inject.weight",
     "ple.key_proj": "ple_key.weight", "ple.value_proj": "ple_value.weight",
     "self_attn.indexer.index_qk_proj": ("indexer.q_proj.weight", "indexer.k_proj.weight")}
+FUSED_VIEWS = {  # fused GGUF tensor suffix -> ((sub_suffix, rows), ...) stacked contiguously along dim 1
+    "attn_qkv_gate.weight": (("attn_qkv.weight", 8192), ("attn_gate.weight", 4096)),
+    "ssm_beta_alpha.weight": (("ssm_beta.weight", 32), ("ssm_alpha.weight", 32)),
+    "hc_attn_down_inject.weight": (("hc_attn_down.weight", 256), ("hc_attn_inject.weight", 4)),
+    "hc_ffn_down_inject.weight": (("hc_ffn_down.weight", 256), ("hc_ffn_inject.weight", 4)),
+}
 rng = np.random.default_rng(2026)
+
+
+def _expand_fused_views(tensors):
+    """Add contiguous row-slice views for Unsloth fused Qwen4 GGUF tensors (self-verified against HF weights)."""
+    for name, (ttype, dims, offset) in list(tensors.items()):
+        if not name.startswith("blk.") or len(dims) != 2:
+            continue
+        prefix, _, suffix = name.partition(".")
+        blk_num, _, tail = suffix.partition(".")
+        spec = FUSED_VIEWS.get(tail)
+        if not spec:
+            continue
+        fmt = MG.NAMES.get(ttype)
+        if fmt is None or sum(r for _, r in spec) != dims[1]:
+            continue
+        rb = MG.row_bytes_of(fmt, dims[0])
+        cur = offset
+        for sub_tail, sub_rows in spec:
+            sub_name = f"blk.{blk_num}.{sub_tail}"
+            if sub_name not in tensors:
+                tensors[sub_name] = (ttype, [dims[0], sub_rows], cur)
+            cur += sub_rows * rb
 
 
 def log(msg):
@@ -211,6 +239,7 @@ def main():
         return handles[shard].get_tensor(ck).to(torch.float32).numpy()
 
     version, data_start, tensors = read_gguf_header(a.src_trunk)
+    _expand_fused_views(tensors)
     log("%s: GGUF v%d, %d tensors; the adapter: %d modules, r %s, alpha %s%s%s%s" % (
         os.path.basename(a.src_trunk), version, len(tensors), len(lora), cfg["r"], cfg["lora_alpha"], ", rsLoRA" if rs else "",
         ", ranks by module" if rank_pattern else "", ", alphas by module" if alpha_pattern else ""))
