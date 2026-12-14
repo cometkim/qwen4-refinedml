@@ -81,7 +81,7 @@ uv sync --extra sync     # Hugging Face Hub push (`refinedml-sync --push`)
 
 > **GPU Training Acceleration (Blackwell SM120/SM121 / GB10 / Ampere+):**
 > - Installing `flash-linear-attention`, `fla-core`, `einops`, and `triton>=3.9` (`TRITON_DEFAULT_FP_FUSION=1`) enables DeltaNet Triton kernels (`~2×` baseline speedup, `0` OOMs).
-> - Built-in Blackwell SM120/SM121 optimizations (`--blackwell-fuse`, `--triton-grouped-mm`, `--optimizer auto|adamw_bf16`, `--lora-dtype fp32|bf16`, `--tito-probe`): one-shot `precompute_live_rows()` eliminates per-layer `aten::nonzero` sync stalls, persistent zero-sync `TritonFrozenGroupedMM` replaces PyTorch's SM121 CPU-loop fallback, selective `torch.compile(dynamic=True)` fuses 4-stream `mHC`/`RMSNorm`, `fp32_router` prevents BF16 small-LR stall, and `AdamWBF16` provides 256-tensor fused stochastic-rounding updates on SM90/SM100/SM120/SM121.
+> - Built-in Blackwell SM120/SM121 optimizations (`--blackwell-fuse`, `--triton-grouped-mm`, `--fla-conv1d`, `--optimizer auto|adamw_bf16`, `--lora-dtype fp32|bf16`, `--tito-probe`): one-shot `precompute_live_rows()` eliminates per-layer `aten::nonzero` sync stalls, persistent zero-sync `TritonFrozenGroupedMM` replaces PyTorch's SM121 CPU-loop fallback, selective `torch.compile(dynamic=True)` fuses 4-stream `mHC`/`RMSNorm`, `--fla-conv1d` routes the DeltaNet causal conv1d through `fla.modules.causal_conv1d` instead of the `F.conv1d` reference fallback (`+9.4%` SFT / `+3.1%` DPO optimizer steps on GB10, parity-tested in `tests/test_fla_causal_conv1d.py`), `fp32_router` prevents BF16 small-LR stall, and `AdamWBF16` provides 256-tensor fused stochastic-rounding updates on SM90/SM100/SM120/SM121.
 
 Copy `.env.example` to `.env` (never commit `.env`):
 ```bash
