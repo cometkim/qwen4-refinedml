@@ -14,7 +14,7 @@ Instead of engine-level token blocking, aggressive sampling penalties, or modify
    - **Tool-Call & Code-Fence Script-Hinge Exemption** (`--exempt-tool-calls`, default `True`): prose-only answer script-ban hinge (`0.50 / 0.50`) with **100% exemption** inside `<tool_call>...</tool_call>` and fenced ```` ```...``` ```` blocks so non-ASCII paths and code literals are never penalized.
 2. **Stage 2 — On-Policy Preference Refinement (`build_r1_dpo.py` + `build_r2_dpo.py` + `train_dpo.py`)**:
    - Collects on-policy boundary rollouts from Stage 1 on strictly disjoint clean-room prompts with **multi-turn reasoning preserved (`with_reasoning=True`)** and strict non-empty `chosen` CoT checks (`_same_mode_think_ok`).
-   - Supports both legacy multilingual Dual-Judge DPO (`--prompt-set r1`: deterministic Rule Gate + Gemma-4-31B-IT + Stock Qwen4 Q8 veto) and `r2b` clean-room agentic hard-negative DPO (`--prompt-set r2b --accept-rule-split --skip-teacher-rescue --variance-filter`).
+   - Supports both legacy multilingual Dual-Judge DPO (`--prompt-set r1`: deterministic Rule Gate + Gemma-4-31B-IT + Stock Qwen4 Q8 veto) and `r2b` clean-room agentic hard-negative DPO (`--prompt-set r2b --accept-rule-split --skip-teacher-rescue --variance-filter`, with `--negative-pool` borrowing oracle-verified unmodified-stock rollouts for prompts Stage 1 always passes and `--max-pairs-per-group` balancing the hard-negative families).
    - Trains 1-epoch length-normalized preference optimization (`--avg-logp --beta 2.0 --sft-weight 0.15 --router-lr-mult 0.25`) with **no artificial brevity penalty**.
 3. **Hard-Gate Evaluation (`refinedml-eval` + Two-Tier `32K`/`70K` Agentic Gates)**:
    - Evaluates 14+ held-out suites (`core` 1,106 tasks, `euro6`, `toolbatch`, `translit`, `rpgbatch`, `cotstress`, `pfgen-bench`, `ja-clean 300`, `GSM8K`, `Index-Translate-bench` (`InstTrans`/`MEME`/`Sandglass`), `MetricX-24`, `Gemma-4 Judge`, `Teacher's Eye 300`, `HumanEval`, `MMLU`) plus Two-Tier clean-room multilingual coding-agent gates (`agentic` 33-task 32K w/ `medR >= 45` floor + `agentic-70k` 6-task 70K + `p4_loop_diag.py --ctx 64k`) before any release.
@@ -142,10 +142,21 @@ Stage 2 collects on-policy failures from Stage 1 on strictly disjoint clean-room
 
 ```bash
 # 1a) r2b Clean-Room Agentic Hard-Negative Pool (58 prompts: dupescape, microbatch, verbatimpath, oscillate, eos)
+#     At the trainable context length these prompts pass ~97% of rollouts, so draw enough of them (K=32) and read the
+#     pass/fail split from --passk-report before judging; --rollout-seed-base draws further independent batches.
 uv run python -m refinedml.data.build_r1_dpo --prompt-set r2b --build-prompts --out-dir runs/r2b_dpo
-uv run python -m refinedml.data.build_r1_dpo --prompt-set r2b --sample-rollouts --out-dir runs/r2b_dpo --workers 4
+uv run python -m refinedml.data.build_r1_dpo --prompt-set r2b --sample-rollouts --rollouts-k 32 --out-dir runs/r2b_dpo --workers 8
 uv run python -m refinedml.data.build_r1_dpo --prompt-set r2b --passk-report --out-dir runs/r2b_dpo
-uv run python -m refinedml.data.build_r1_dpo --prompt-set r2b --judge --variance-filter --accept-rule-split --skip-teacher-rescue --out-dir runs/r2b_dpo --workers 4
+
+#     Prompts Stage 1 passes every time still carry a contrast: borrow oracle-verified failures from rollouts the
+#     unmodified stock model drafted on the same prompts (repeat --negative-pool per batch). Same prompts (verified),
+#     same rule gate, never pool-vs-pool, and every pair keeps same-mode non-empty chosen CoT. --pairs-per-prompt emits
+#     several verified contrasts per prompt and --max-pairs-per-group balances the hard-negative families (own
+#     on-policy contrasts first). Always audit the emitted pairs before training.
+uv run python -m refinedml.data.build_r1_dpo --prompt-set r2b --sample-rollouts --rollouts-k 32 --out-dir runs/r2b_dpo_stock --workers 8
+uv run python -m refinedml.data.build_r1_dpo --prompt-set r2b --judge --variance-filter --accept-rule-split --skip-teacher-rescue \
+  --negative-pool runs/r2b_dpo_stock/rollouts.jsonl --pairs-per-prompt 4 --max-pairs-per-group 10 --out-dir runs/r2b_dpo --workers 4
+uv run python -m refinedml.data.build_r2_dpo --audit-pairs runs/r2b_dpo/dpo_pairs.jsonl
 
 # 1b) Legacy r1 Multilingual Dual-Judge Pool (Rule Gate + Gemma-4 minimal edits + Stock Qwen4 veto)
 uv run python -m refinedml.data.build_r1_dpo --prompt-set r1 --build-prompts --out-dir runs/r1_dpo
@@ -233,8 +244,9 @@ uv run --extra eval refinedml-eval --score goals,agentic,euro6,toolbatch,transli
 uv run --extra eval refinedml-eval --score paired --tags r1a0,r1b0
 
 # 7) Multilingual long-context loop, verbatim-path & MoE Router lock-in diagnostic
-#    Supports --ctx 11k (fast ~11K) or --ctx 64k (true ~68K-70K Spark stress) + test-time k=16 Eq. 4 check
-uv run python refinedml/eval/scripts/p4_loop_diag.py --weights "$BASE_MODEL_DIR" --adapter runs/train/r2a/final --ctx 64k --test-k16 --rollout
+#    Supports --ctx 11k (fast ~11K) or --ctx 64k (true ~68K-70K Spark stress) + test-time k=16 Eq. 4 check.
+#    --chunk 2048 prefills in slices so a ~68K probe fits on a 128 GB Spark; the DAG runs it with allow_fail.
+uv run python refinedml/eval/scripts/p4_loop_diag.py --weights "$BASE_MODEL_DIR" --adapter runs/train/r2a/final --ctx 64k --test-k16 --rollout --chunk 2048
 ```
 
 ---
