@@ -175,6 +175,32 @@ def test_load_negative_pool_reverifies_rollouts_with_the_same_oracle(tmp_path) -
     assert pool["p-01"][1]["rule_reasons"] == ["answer_lines:6>5"]
 
 
+def test_pair_audit_resolves_borrowed_and_ordinal_pair_ids() -> None:
+    from refinedml.data.build_r2_dpo import audit_pairs
+
+    turns = [{"role": "user", "content": "최종 보고를 한 번만 출력하세요."}]
+    prompt = _text_prompt(turns)
+    clean = {"think": THINK, "answer": "모든 파일의 검증과 패치 적용을 마쳤습니다.", "tool_calls": []}
+    rambling = {"think": THINK, "answer": "\n".join(f"검증 결과 {i}단계를 보고합니다." for i in range(6)), "tool_calls": []}
+
+    def pair(pair_id: str, chosen: dict, rejected: dict) -> dict:
+        return {
+            "id": pair_id,
+            "group": prompt["group"],
+            "effort": "high",
+            "tools": False,
+            "prompt_turns": turns,
+            "chosen": chosen,
+            "rejected": rejected,
+            "meta": {"source": "stockneg", "rule_reasons_rejected": ["answer_lines:6>5"]},
+        }
+
+    # Borrowed and numbered contrasts must still map back to their prompt for oracle re-verification.
+    assert audit_pairs([pair("p-01-stockneg", clean, rambling), pair("p-01-onpolicy2", clean, rambling)], [prompt]) == []
+    problems = audit_pairs([pair("p-01-stockpos", rambling, rambling)], [prompt])
+    assert any("chosen fails the rule gate" in p for p in problems)
+
+
 def test_load_negative_pool_refuses_a_different_conversation(tmp_path) -> None:
     turns = [{"role": "user", "content": "최종 보고를 한 번만 출력하세요."}]
     rollout = {"think": THINK, "answer": "검증을 마쳤습니다.", "tool_calls": [], "finish": "stop", "rule_ok": True}
