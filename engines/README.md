@@ -1,87 +1,83 @@
-# Inference Engines (Standalone Setup & Zero-Config Lifecycle Managers)
+# Inference Engines (Basalt Primary + Strata Legacy)
 
-Evaluation (`refinedml-eval`) and Teacher workflows (`refinedml-teacher`) are **strictly engine-neutral**:
+Evaluation (`refinedml-eval`) and Teacher workflows (`refinedml-teacher`) are **engine-neutral**:
 they communicate exclusively over standard OpenAI-compatible HTTP endpoints:
 
 - **Student**: `STUDENT_API_BASE` (default `http://127.0.0.1:8095/v1`), `STUDENT_MODEL`
 - **Teacher**: `TEACHER_API_BASE` (default `http://127.0.0.1:8085/v1`), `TEACHER_MODEL`
 
 Neither `refinedml-eval` nor `refinedml-teacher` imports any engine library directly.
-Use the standalone managers below (also wired automatically into `configs/topology-spark-5090.toml` and `configs/topology-spark-5090-r2.toml` via `ensure`) or point the env vars at any OpenAI-compatible server.
+Use the standalone managers below (also wired automatically into `configs/topology-spark-5090-r2-basalt.toml`) or point the env vars at any OpenAI-compatible endpoint.
 
 ## Directory Layout
 
 | Directory | Engine | Role |
 |---|---|---|
-| [`strata/`](strata/) | Strata (`0.1.79+`) | Deterministic 1-command eval preparation (`prepare_eval.py`: sync LoRA -> `merge_peft_gguf.py` -> `iq_pack.py --compat-bf16` -> `make_gguf_cfg.py --kv int8`), GGUF mergers (`merge_peft_gguf.py`, `merge_lora_gguf.py`), and `serve_strata.py ensure/start/stop`. |
-| [`basalt/`](basalt/) | Basalt (`0.7.3+`) | Unified Student + Teacher Basalt v2 bridge (`prepare_eval.py`: LoRA -> `.basalt` pack -> v2 JSON configs, `serve_basalt.py ensure/start/stop`, `configs/topology-spark-5090-r2-basalt.toml`) supporting Windows x64 (`sm_120`) and Spark ARM64 (`sm_121`). |
-| [`vllm/`](vllm/) | vLLM / SGLang | Reference OpenAI-compatible launch scripts for serving Qwen4 Student (`--enable-lora`) or Gemma-4 Teacher on standard CUDA nodes. |
+| [`basalt/`](basalt/) | **Basalt (`0.7.3+`, Primary)** | Unified Student + Teacher Basalt v2 bridge (`prepare_eval.py`: lock-safe LoRA merge -> standalone 2-shard `.basalt` pack + optional DFlash 2 drafter -> per-worker v2 JSON config -> `--serve`; `serve_basalt.py ensure/start/stop`). Supports Windows x64 (`sm_120`), Linux ARM64 (`sm_121`), and multi-GPU single-host isolation (`--port`, `--pid-file`, `--log-file`). |
+| [`strata/`](strata/) | Strata (`0.1.79+`, Legacy & GGUF Merger) | Universal PEFT/Router/DeltaNet GGUF merger (`merge_peft_gguf.py`, used by both Basalt & Strata workflows, including Unsloth fused tensor views), plus legacy Strata config/pack helpers (`prepare_eval.py`, `make_gguf_cfg.py`, `serve_strata.py`). |
 
 ## Quick Examples
 
-### 1. Deterministic 1-Command Eval Preparation (Strata OR Basalt-Only)
+### 1. Recommended — Basalt-Only Deterministic Prep & Serving (`ple-io=direct`, `--kv int8`)
 
-All engine helpers resolve relative `runs/...` paths consistently through `$REFINEDML_DATA_DIR` (`RefinedMLSettings.resolve()`), auto-pull missing ~25 MB LoRA adapters from a peer training host (`--sync-lora-from-env SPARK_SSH_HOST`), cache via SHA-256 stamps, and emit `--kv int8` configs before `ensure` starts:
+Install `basalt` on `PATH` (e.g., `mise use -g github:jesdga95/basalt`) and configure `BASALT_BIN=basalt`, `BASALT_DIR`, `BASALT_SRC_GGUF`, `BASALT_CONVERT_PY`, and optional `BASALT_DFLASH2_DIR` in `.env`.
+All `runs/...` paths resolve through `$REFINEDML_DATA_DIR`, cache packs via SHA-256 stamps, and use a cross-platform lockfile so multiple GPUs on one host safely share one `.basalt` pack:
 
 ```bash
-# Option A — Strata (immediately ready on Windows + Spark; rebuilds dense.bin so r2 mlp.gate Router LoRA is live!)
-uv run --extra merge python engines/strata/prepare_eval.py \
-  --tag r2a0 --lora runs/train/r2a/final --sync-lora-from-env SPARK_SSH_HOST --ctx 32768 --kv int8 --gpu 1
-# Spark (emits both 32K and 96K int8 configs for agentic-70k):
-uv run --extra merge python engines/strata/prepare_eval.py \
-  --tag r2a0 --lora runs/train/r2a/final --suffix -q4 --ctx 32768 --extra-ctx 98304 --kv int8 --gpu 0 --host 0.0.0.0
-
-# Option B — Basalt-Only Unified Bridge (requires Basalt v0.7.3 + BASALT_BASE_PACK + BASALT_CONVERT_PY in .env)
+# High-bandwidth discrete 32 GB GPU (e.g. RTX 5090): batch-optimal `spec=0, max-running=12`, short suites `workers=6`
 uv run --extra merge python engines/basalt/prepare_eval.py \
-  --tag r2a0 --lora runs/train/r2a/final --ctx 32768 --extra-ctx 98304 --kv int8 --gpu 0
-```
+  --tag r2a0 --lora runs/train/r2a/final --sync-lora-from-env SPARK_SSH_HOST \
+  --ctx 32768 --kv int8 --vram-reserve-mib 256 --max-running 12 --spec 0 --gpu 1 --serve
 
-Lower-level direct GGUF merge (used automatically by `prepare_eval.py` above):
+# Bandwidth-bound 128 GB UMA ARM64 (e.g. DGX Spark GB10): DFlash 2 drafter wins across c=1..12; UMA requires reserve>=4096
+uv run --extra merge python engines/basalt/prepare_eval.py \
+  --tag r2a0 --lora runs/train/r2a/final --suffix -spark \
+  --ctx 32768 --extra-ctx 98304 --kv int8 --vram-reserve-mib 4096 \
+  --max-running 12 --extra-max-running 2 --spec 8 --drafter dflash2 --gpu 0 --host 0.0.0.0 --serve
 
-`merge_peft_gguf.py` reads `adapter_config.json` automatically (including `rank_pattern`/`alpha_pattern` and `use_rslora`), resolves Qwen4 DeltaNet `16×2` V-head column permutations (`ssm_out.weight`), merges `mlp.gate` (`ffn_gate_inp.weight`) losslessly in `F32`, verifies mapping error (`--check-only`), and records per-tensor RMS deltas (`merge_lora_gguf.py` remains available for legacy `r1` 5-module adapters):
-
-```bash
-uv run --extra merge python engines/strata/merge_peft_gguf.py \
-  --lora runs/train/r2a/final \
-  --weights "$BASE_MODEL_DIR" \
-  --src-trunk "$STRATA_BASE_GGUF" \
-  --out-trunk runs/engines/trunk40-UD-Q4_K_XL.r2a0.gguf \
-  --records runs/train/r2a/merge-q4-r2a0.json
-```
-
-### 2. Zero-Config Idempotent Engine Lifecycle (`ensure`)
-
-Set `STRATA_BIN`, `BASALT_BIN`, `BASALT_DIR`, and `BASALT_CONFIG` / `BASALT_JUDGE_CONFIG` once in `.env`.
-Then `ensure` checks `/health` first, waits automatically if the server is still `starting`, or starts it cleanly using the resolved binary & venv PATH:
-
-```bash
-# Student (Strata on :8095; stateless eval configs default to --conversation-cache-mib 0)
-uv run python engines/strata/serve_strata.py ensure \
-  --config "$STRATA_CONFIG" --parallel 6 --access lan --port 8095
-uv run refinedml-eval --health
-uv run python engines/strata/serve_strata.py stop
-
-# Teacher (Basalt Gemma-4 on :8085)
+# Teacher (Gemma-4-31B-IT on :8085)
 uv run python engines/basalt/serve_basalt.py ensure --config "$BASALT_JUDGE_CONFIG" --port 8085
 uv run refinedml-teacher health
 uv run python engines/basalt/serve_basalt.py stop
 ```
 
-### 3. Strata `0.1.79+` Isolated Production Q8 `1M × 2` LAN Preset Recipe
+#### Empirically Tuned Per-Host Basalt Defaults (`UD-Q4_K_XL`, `kv=int8`, `ple-io=direct`)
 
-Strata shares `models/qwen4-35b-a3b/prepared/` across default runs and verifies prepared stamps before launching. To serve a custom merged `UD-Q8_K_XL` + `Q8_0` PLE (`--ple-io direct`) variant cleanly without overwriting stock files or triggering re-downloads:
+| Hardware Class (`node_type`) | `vram-reserve-mib` | `max-running` | Drafter (`spec`) | Workers (long / short) | Measured Throughput |
+|---|---:|---:|---|---|---|
+| `blackwell-32g` (32 GB discrete) | `512` (override `0`–`256` on eGPU) | `12` | `spec=0` (batch) / `dflash2` (c=1–4) | `12` / `6` | `290–302 t/s` (`c=1`), `800–932 t/s` (`c=8–16`) |
+| `blackwell-24g` (24 GB laptop GPU) | `512` | `6` | `dflash2` (`spec=8`) | `6` / `6` | Short/medium evals alongside sibling GPU |
+| `uma-128g` (128 GB UMA ARM64) | `4096` (required on iGPU) | `12` (32K) / `2` (96K) | `dflash2` (`spec=8`) | `12` / `8` | `82.6 t/s` (`c=1`), `218.1 t/s` (`c=12`) |
 
-1. Create an isolated model directory (e.g., `models/qwen4-35b-a3b-refinedml-<tag>/`), symlink the unmodified stock PLE shard (`*-00002-of-00002.gguf`), `mmproj-BF16.gguf`, `mtp-rt`, `expert-profile-40x256.bin`, and `*-00001-of-00002.gguf`, and merge `trunk40-UD-Q8_K_XL.gguf` into that isolated directory.
-2. Pack `dense.bin` into `packs/qwen4-35b-a3b-custom-refinedml-ud-q8-k-xl-<tag>` via Strata's `iq_pack.py --skip-experts --compat-bf16` and copy the stock `tokenizer/` folder.
-3. Stamp **both** `trunk40-UD-Q8_K_XL.gguf` (keyed to the `00001` symlink) and the pack directory with Strata's own `prepared_files.stamp()` so `source_state(pack_dir, trunk) == "same"`.
-4. Install the Strata config JSON + launch preset JSON (`--access lan`, `--max-context 1048576`, `--kv int8`, `--ple-io direct`, `--mtp`, `--spec 3 --spec-min-p 0.5`) and launch via:
-   ```bash
-   strata launch --preset "<preset-name>" --restart
-   strata launch --show-key --preset "<preset-name>"
-   strata launch --stop   # always stop before starting GPU training on the same host
-   ```
+> **Short-reply concurrency note:** Suites with short replies (12–20 tokens) and uncached prompts (`sandglass`, `meme`) suffer prefill serialization if concurrency is set too high on PCIe/eGPU links (`workers=6` avoids prefill thrashing; long-output suites like `insttrans`, `core`, `pfgen` scale cleanly to `workers=12`).
 
-### 4. Use vLLM or Any Remote OpenAI API Instead
+### 2. Universal GGUF LoRA Merger (`merge_peft_gguf.py`)
+
+Used automatically by `engines/basalt/prepare_eval.py` (and Strata). Reads `adapter_config.json` (`rank_pattern`, `alpha_pattern`, `use_rslora`), resolves Qwen4 DeltaNet `16×2` V-head permutations, expands Unsloth fused tensor views (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), merges `mlp.gate` Router LoRA losslessly in `F32`, and self-verifies every tensor against BF16:
+
+```bash
+uv run --extra merge python engines/strata/merge_peft_gguf.py \
+  --lora runs/train/r2a/final \
+  --weights "$BASE_MODEL_DIR" \
+  --src-trunk "$BASALT_SRC_GGUF" \
+  --out-trunk runs/engines/qwen4-r2a0-00001-of-00002.gguf \
+  --check-only
+```
+
+### 3. Legacy Strata Lifecycle (`engines/strata/`)
+
+Kept for reproducing earlier Strata runs (`configs/topology-spark-5090-r2.toml`):
+
+```bash
+uv run --extra merge python engines/strata/prepare_eval.py \
+  --tag r2a0 --lora runs/train/r2a/final --sync-lora-from-env SPARK_SSH_HOST --ctx 32768 --kv int8 --gpu 1
+uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-r2a0.json --parallel 6 --port 8095
+uv run python engines/strata/serve_strata.py stop
+```
+
+### 4. Any External OpenAI-Compatible Endpoint
+
+Because `refinedml-eval` and `refinedml-teacher` speak standard OpenAI HTTP, you can also target any external server directly without using `engines/`:
 
 ```bash
 export STUDENT_API_BASE="http://<inference-host>:8000/v1"
