@@ -8,7 +8,7 @@
     {
       "alias": "qwen4-refinedml",
       "model": "qwen4-refinedml-ud-q4_k_xl.basalt",
-      "kv": "k8v4",
+      "kv": "int8",
       "max-context": 32768,
       "parallel": 6,
       "vision": "off"

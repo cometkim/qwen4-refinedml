@@ -32,7 +32,10 @@ def generate(
     ple_gguf: Annotated[str | None, typer.Option("--ple-gguf", help="Path to shard-2 PLE GGUF.")] = None,
     model_name: Annotated[str | None, typer.Option("--model-name")] = None,
     ctx: Annotated[int, typer.Option("--ctx", min=1024)] = 32768,
-    kv: Annotated[str, typer.Option("--kv")] = "k8v4",
+    kv: Annotated[
+        str,
+        typer.Option("--kv", help="KV cache precision (default int8 = K8V8, matching Q8 1M production and avoiding k8v4 V4 degradation on GGUF)."),
+    ] = "int8",
     prefill: Annotated[int, typer.Option("--prefill", min=256)] = 2048,
     reserve_mib: Annotated[int, typer.Option("--reserve-mib", min=0)] = 512,
     host: Annotated[str | None, typer.Option("--host")] = None,
