@@ -132,6 +132,7 @@ class RefinedMLSettings(BaseSettings, env_file=REPO_ROOT / ".env", env_file_enco
     basalt_config: Path = Field(default=Path("basalt/gemma4-31b.json"), validation_alias=AliasChoices("BASALT_CONFIG"))
     basalt_src_gguf: str = Field(default="", validation_alias=AliasChoices("BASALT_SRC_GGUF"))
     basalt_base_pack: str = Field(default="", validation_alias=AliasChoices("BASALT_BASE_PACK"))
+    basalt_dflash2_dir: str = Field(default="", validation_alias=AliasChoices("BASALT_DFLASH2_DIR"))
     basalt_convert_py: str = Field(default="", validation_alias=AliasChoices("BASALT_CONVERT_PY"))
     basalt_teacher_pack: str = Field(default="", validation_alias=AliasChoices("BASALT_TEACHER_PACK"))
     basalt_port: Annotated[int, Field(ge=1, le=65535)] = Field(

@@ -154,6 +154,7 @@ def prepare(
     lora: Annotated[Path | None, typer.Option("--lora", help="LoRA adapter dir (omit for unmodified stock GGUF).")] = None,
     pack: Annotated[Path | None, typer.Option("--pack", help="Prebuilt .basalt pack (for config-only mode).")] = None,
     base_pack: Annotated[Path | None, typer.Option("--base-pack", help="Optional base .basalt pack for --sections-from (drafter/vision).")] = None,
+    dflash2_dir: Annotated[Path | None, typer.Option("--dflash2-dir", help="Optional DFlash 2 drafter dir to embed into .basalt pack.")] = None,
     convert_py: Annotated[Path | None, typer.Option("--convert-py", help="Basalt v0.7.3 tools/convert/convert.py path.")] = None,
     weights: Annotated[Path | None, typer.Option("--weights", help="Base HF Qwen4 weights dir.")] = None,
     src_trunk: Annotated[Path | None, typer.Option("--src-trunk", help="Base 2-shard GGUF (`*-00001-of-00002.gguf`).")] = None,
@@ -162,12 +163,14 @@ def prepare(
     ctx: Annotated[int, typer.Option("--ctx", min=1024)] = 32768,
     extra_ctx: Annotated[list[int] | None, typer.Option("--extra-ctx", help="Additional context configs (e.g. 98304).")] = None,
     kv: Annotated[str, typer.Option("--kv", help="Basalt KV cache precision (default int8).")] = "int8",
-    max_running: Annotated[int, typer.Option("--max-running", min=1, max=64)] = 6,
+    max_running: Annotated[int, typer.Option("--max-running", min=1, max=64)] = 12,
     extra_max_running: Annotated[int, typer.Option("--extra-max-running", min=1, max=64)] = 2,
+    vram_reserve_mib: Annotated[int, typer.Option("--vram-reserve-mib", min=128, help="GPU memory reserve MiB (512 discrete; 4096+ UMA/Spark).")] = 512,
     gpu: Annotated[int | None, typer.Option("--gpu", min=0)] = None,
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int | None, typer.Option("--port", min=1, max=65535)] = None,
-    spec: Annotated[int, typer.Option("--spec", min=0, help="Speculative draft tokens (0 disables for strict eval).")] = 0,
+    spec: Annotated[int, typer.Option("--spec", min=0, help="Speculative draft window (0=off for max batch throughput; 8=DFlash 2).")] = 0,
+    drafter: Annotated[str, typer.Option("--drafter", help="Drafter type when --spec > 0 (dflash2 or mtp).")] = "dflash2",
     with_teacher: Annotated[bool, typer.Option("--with-teacher", help="Include Gemma-4 teacher in same Basalt router config.")] = False,
     keep_gguf: Annotated[bool, typer.Option("--keep-gguf", help="Keep intermediate merged shard-1 GGUF after .basalt conversion.")] = False,
     sync_lora_from_env: Annotated[str, typer.Option("--sync-lora-from-env")] = "",
@@ -195,9 +198,13 @@ def prepare(
         weights_dir = s.resolve(weights or s.base_model_dir)
         raw_trunk = src_trunk or (Path(s.basalt_src_gguf) if s.basalt_src_gguf else (Path(s.strata_base_gguf) if s.strata_base_gguf else None))
         raw_base = base_pack or (Path(s.basalt_base_pack) if s.basalt_base_pack else None)
+        raw_df2 = dflash2_dir or (Path(s.basalt_dflash2_dir) if s.basalt_dflash2_dir else None)
         raw_conv = convert_py or (Path(s.basalt_convert_py) if s.basalt_convert_py else None)
         trunk_src = s.resolve(raw_trunk) if raw_trunk else None
         base_pack_path = s.resolve(raw_base) if raw_base else None
+        df2_path = s.resolve(raw_df2) if raw_df2 else None
+        if df2_path is not None and not (df2_path / "config.json").is_file():
+            df2_path = None
         conv_path = s.resolve(raw_conv) if raw_conv else None
         shard2_src = _find_shard2(trunk_src, s) if trunk_src else None
         tmp_shard1 = engines_dir / f"qwen4-{tag}-00001-of-00002.gguf"
@@ -223,6 +230,7 @@ def prepare(
         typer.echo(f"  src_trunk   : {trunk_src or 'MISSING'} ({'OK' if trunk_src and trunk_src.is_file() else 'MISSING'})")
         typer.echo(f"  shard2_ple  : {shard2_src or 'none'}")
         typer.echo(f"  base_pack   : {base_pack_path or '(standalone --no-vision)'}")
+        typer.echo(f"  dflash2     : {df2_path or '(none)'}")
         typer.echo(f"  convert.py  : {conv_path or 'MISSING'} ({'OK' if conv_path and conv_path.is_file() else 'MISSING'})")
         typer.echo(f"  out_pack    : {out_pack}")
         typer.echo(f"  configs     : {cfg_primary.name}" + ("" if not extra_cfgs else ", " + ", ".join(p.name for _, p in extra_cfgs)))
@@ -258,6 +266,7 @@ def prepare(
             "src_trunk_size": trunk_src.stat().st_size,
             "src_trunk_name": trunk_src.name,
             "base_pack_name": base_pack_path.name if base_pack_path else "",
+            "dflash2": df2_path.name if df2_path else "",
         }
         cached = False
         if not force and stamp_path.is_file() and out_pack.is_file():
@@ -322,6 +331,28 @@ def prepare(
                 tmp_shard2.unlink(missing_ok=True)
             if rc != 0:
                 raise typer.Exit(code=rc)
+            if df2_path is not None and base_pack_path is None:
+                import shutil
+
+                undo_dir = engines_dir / f"_undo-{tag}"
+                if undo_dir.exists():
+                    shutil.rmtree(undo_dir, ignore_errors=True)
+                typer.echo(f"[prepare-basalt] Attaching DFlash 2 drafter -> {out_pack.name}")
+                rc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(conv_path),
+                        "--drafter",
+                        str(df2_path),
+                        "--into",
+                        str(out_pack),
+                        "--undo-dir",
+                        str(undo_dir),
+                    ]
+                ).returncode
+                shutil.rmtree(undo_dir, ignore_errors=True)
+                if rc != 0:
+                    raise typer.Exit(code=rc)
             stamp_path.write_text(json.dumps(want_stamp, indent=2) + "\n", encoding="utf-8")
     else:
         typer.echo(f"[prepare-basalt] mode=config-only tag={tag} pack={out_pack}")
@@ -343,7 +374,10 @@ def prepare(
         gpu=eff_gpu,
         host=host,
         port=eff_port,
+        ple_io="direct",
         spec=spec,
+        drafter=drafter,
+        vram_reserve_mib=vram_reserve_mib,
         teacher_pack=teacher_pack,
     )
     for c_val, c_path in extra_cfgs:
@@ -357,7 +391,10 @@ def prepare(
             gpu=eff_gpu,
             host=host,
             port=eff_port,
+            ple_io="direct",
             spec=spec,
+            drafter=drafter,
+            vram_reserve_mib=vram_reserve_mib,
             teacher_pack=teacher_pack,
         )
     typer.echo(f"[prepare-basalt] Ready for `{tag}`.")
