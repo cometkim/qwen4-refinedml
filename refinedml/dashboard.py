@@ -636,8 +636,9 @@ def probe_node(node: NodeProfile, timeout_s: float = 5.0, local_node_override: s
         f'free -m 2>/dev/null | awk \'NR==2{{print "MEM|"$3"|"$2}}\'; '
         f'svc=$(pgrep -af "strata.*serve|basalt.*serve" 2>/dev/null | grep -v pgrep | head -n 1 || true); '
         f'if [ -n "$svc" ]; then '
+        f'eng="strata"; echo "$svc" | grep -qi basalt && eng="basalt"; '
         f'cfg=$(echo "$svc" | sed -n "s/.*--config \\([^ ]*\\).*/\\1/p"); '
-        f'if [ -n "$cfg" ]; then echo "SVC|strata ($(basename "$cfg" .json))"; else echo "SVC|strata serve"; fi; '
+        f'if [ -n "$cfg" ]; then echo "SVC|$eng ($(basename "$cfg" .json))"; else echo "SVC|$eng serve"; fi; '
         f"fi; "
         f"cd {workdir} 2>/dev/null && "
         f'proc=$(pgrep -af "python.*train_(lora|dpo)\\.py" 2>/dev/null | grep -v pgrep | head -n 1 || true); '
