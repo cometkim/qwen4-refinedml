@@ -37,15 +37,22 @@ app = typer.Typer(
 
 def _health(url: str, timeout: float = 3.0) -> tuple[bool, str]:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for suffix in ("/health", "/v1/models"):
-        try:
-            with opener.open(url.rstrip("/") + suffix, timeout=timeout) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
-                if '"loaded": false' not in body and '"value": "starting"' not in body:
-                    return True, body
-        except Exception:
-            continue
-    return False, f"unreachable: {url}"
+    try:
+        with opener.open(url.rstrip("/") + "/health", timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(body)
+                return bool(data.get("loaded") is True), body
+            except Exception:
+                return ('"loaded": true' in body), body
+    except Exception:
+        pass
+    try:
+        with opener.open(url.rstrip("/") + "/v1/models", timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            return ('"value": "loaded"' in body), body
+    except Exception:
+        return False, f"unreachable: {url}"
 
 
 def _stop(pid_file: Path) -> int:
@@ -133,15 +140,24 @@ def manage(
 
     raw_bin = basalt_bin or s.basalt_bin
     exe = shutil.which(raw_bin) or raw_bin
-    cmd = (["cmd.exe", "/c", exe] if os.name == "nt" else [exe]) + ["serve", "--config", str(cfg_path)]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     env = os.environ.copy()
-    eff_cwd = Path(cwd or s.basalt_dir).resolve()
-    for venv_dir in sorted(eff_cwd.glob("venv*")):
+    eff_cwd = Path(cwd or s.basalt_dir).expanduser().resolve()
+    venv_py: Path | None = None
+    for venv_dir in [*sorted(eff_cwd.glob("venv*")), *sorted(eff_cwd.glob(".venv*"))]:
         scripts = venv_dir / ("Scripts" if os.name == "nt" else "bin")
-        if scripts.is_dir():
+        py_cand = scripts / ("python.exe" if os.name == "nt" else "python")
+        if py_cand.is_file():
             env["PATH"] = f"{scripts}{os.pathsep}{env.get('PATH', '')}"
+            venv_py = py_cand
             break
+    cmd = (["cmd.exe", "/c", exe] if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")) else [exe]) + [
+        "serve",
+        "--config",
+        str(cfg_path),
+    ]
+    if venv_py is not None:
+        cmd += ["--python", str(venv_py)]
     with log_file.open("wb") as fh:
         proc = subprocess.Popen(
             cmd,

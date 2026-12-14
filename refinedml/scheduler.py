@@ -982,7 +982,7 @@ def _run_on_node(
         host = detail
         exports = " ".join(f"{k}={json.dumps(v)}" for k, v in env_extra.items())
         remote_cmd = (
-            f'export PATH="$HOME/.local/bin:$PATH"; '
+            f'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"; '
             f"{('export ' + exports + '; ') if exports else ''}"
             f"cd {node.remote_workdir or '.'} && {cmd_str}"
         )

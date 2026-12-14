@@ -115,16 +115,48 @@ def write_basalt_config(
     return out_path
 
 
+def _link_or_copy(src: Path, dst: Path) -> None:
+    """Create a zero-copy hardlink (or symlink fallback) for unchanged GGUF shard-2 PLE files."""
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+        return
+    except OSError:
+        pass
+    try:
+        os.symlink(src, dst)
+        return
+    except OSError:
+        import shutil
+
+        shutil.copyfile(src, dst)
+
+
+def _find_shard2(shard1: Path, settings: RefinedMLSettings) -> Path | None:
+    """Locate sibling `-00002-of-00002.gguf` PLE shard for a 2-shard Unsloth GGUF."""
+    name = shard1.name
+    if "-00001-of-" in name:
+        cand = shard1.with_name(name.replace("-00001-of-", "-00002-of-"))
+        if cand.is_file():
+            return cand
+    if settings.strata_ple_gguf:
+        cand2 = settings.resolve(settings.strata_ple_gguf)
+        if cand2.is_file():
+            return cand2
+    return None
+
+
 @app.command()
 def prepare(
     tag: Annotated[str, typer.Option("--tag", help="Evaluation tag (e.g. r2a0, r2b0).")],
     mode: Annotated[BasaltPrepMode, typer.Option("--mode")] = BasaltPrepMode.auto,
-    lora: Annotated[Path | None, typer.Option("--lora", help="LoRA adapter dir (required in gguf mode).")] = None,
+    lora: Annotated[Path | None, typer.Option("--lora", help="LoRA adapter dir (omit for unmodified stock GGUF).")] = None,
     pack: Annotated[Path | None, typer.Option("--pack", help="Prebuilt .basalt pack (for config-only mode).")] = None,
-    base_pack: Annotated[Path | None, typer.Option("--base-pack", help="Base Qwen4 .basalt pack for --sections-from.")] = None,
+    base_pack: Annotated[Path | None, typer.Option("--base-pack", help="Optional base .basalt pack for --sections-from (drafter/vision).")] = None,
     convert_py: Annotated[Path | None, typer.Option("--convert-py", help="Basalt v0.7.3 tools/convert/convert.py path.")] = None,
     weights: Annotated[Path | None, typer.Option("--weights", help="Base HF Qwen4 weights dir.")] = None,
-    src_trunk: Annotated[Path | None, typer.Option("--src-trunk", help="Base stock GGUF trunk for gguf route.")] = None,
+    src_trunk: Annotated[Path | None, typer.Option("--src-trunk", help="Base 2-shard GGUF (`*-00001-of-00002.gguf`).")] = None,
     suffix: Annotated[str, typer.Option("--suffix", help="Config suffix (e.g. '' or '-spark').")] = "",
     alias: Annotated[str | None, typer.Option("--alias", help="OpenAI model alias (default STUDENT_MODEL).")] = None,
     ctx: Annotated[int, typer.Option("--ctx", min=1024)] = 32768,
@@ -137,6 +169,7 @@ def prepare(
     port: Annotated[int | None, typer.Option("--port", min=1, max=65535)] = None,
     spec: Annotated[int, typer.Option("--spec", min=0, help="Speculative draft tokens (0 disables for strict eval).")] = 0,
     with_teacher: Annotated[bool, typer.Option("--with-teacher", help="Include Gemma-4 teacher in same Basalt router config.")] = False,
+    keep_gguf: Annotated[bool, typer.Option("--keep-gguf", help="Keep intermediate merged shard-1 GGUF after .basalt conversion.")] = False,
     sync_lora_from_env: Annotated[str, typer.Option("--sync-lora-from-env")] = "",
     remote_workdir: Annotated[str, typer.Option("--remote-workdir")] = "~/Workspace/src/github.com/cometkim/qwen4-refinedml",
     force: Annotated[bool, typer.Option("--force")] = False,
@@ -158,20 +191,19 @@ def prepare(
     teacher_pack = s.resolve(s.basalt_teacher_pack) if (with_teacher and s.basalt_teacher_pack) else None
 
     if eff_mode == BasaltPrepMode.gguf:
-        if lora is None:
-            typer.echo("[prepare-basalt] --lora is required in gguf mode.", err=True)
-            raise typer.Exit(code=1)
-        lora_dir = s.resolve(lora)
+        lora_dir = s.resolve(lora) if lora is not None else None
         weights_dir = s.resolve(weights or s.base_model_dir)
-        raw_trunk = src_trunk or (Path(s.strata_base_gguf) if s.strata_base_gguf else None)
+        raw_trunk = src_trunk or (Path(s.basalt_src_gguf) if s.basalt_src_gguf else (Path(s.strata_base_gguf) if s.strata_base_gguf else None))
         raw_base = base_pack or (Path(s.basalt_base_pack) if s.basalt_base_pack else None)
         raw_conv = convert_py or (Path(s.basalt_convert_py) if s.basalt_convert_py else None)
         trunk_src = s.resolve(raw_trunk) if raw_trunk else None
         base_pack_path = s.resolve(raw_base) if raw_base else None
         conv_path = s.resolve(raw_conv) if raw_conv else None
-        out_trunk = engines_dir / f"trunk40-UD-Q4_K_XL.{tag}.gguf"
+        shard2_src = _find_shard2(trunk_src, s) if trunk_src else None
+        tmp_shard1 = engines_dir / f"qwen4-{tag}-00001-of-00002.gguf"
+        tmp_shard2 = engines_dir / f"qwen4-{tag}-00002-of-00002.gguf"
 
-        if sync_lora_from_env and not (lora_dir / "adapter_model.safetensors").is_file():
+        if lora_dir is not None and sync_lora_from_env and not (lora_dir / "adapter_model.safetensors").is_file():
             peer = os.environ.get(sync_lora_from_env, "").strip()
             if not peer:
                 typer.echo(f"[prepare-basalt] Peer env {sync_lora_from_env!r} unset.", err=True)
@@ -187,40 +219,45 @@ def prepare(
                     raise typer.Exit(code=rc)
 
         typer.echo(f"[prepare-basalt] mode=gguf tag={tag} kv={kv}")
-        typer.echo(f"  lora        : {lora_dir}")
-        typer.echo(f"  src_trunk   : {trunk_src or 'MISSING'}")
-        typer.echo(f"  base_pack   : {base_pack_path or 'MISSING'}")
-        typer.echo(f"  convert.py  : {conv_path or 'MISSING'}")
+        typer.echo(f"  lora        : {lora_dir or '(none — stock GGUF)'}")
+        typer.echo(f"  src_trunk   : {trunk_src or 'MISSING'} ({'OK' if trunk_src and trunk_src.is_file() else 'MISSING'})")
+        typer.echo(f"  shard2_ple  : {shard2_src or 'none'}")
+        typer.echo(f"  base_pack   : {base_pack_path or '(standalone --no-vision)'}")
+        typer.echo(f"  convert.py  : {conv_path or 'MISSING'} ({'OK' if conv_path and conv_path.is_file() else 'MISSING'})")
         typer.echo(f"  out_pack    : {out_pack}")
         typer.echo(f"  configs     : {cfg_primary.name}" + ("" if not extra_cfgs else ", " + ", ".join(p.name for _, p in extra_cfgs)))
 
         if dry_run:
             missing = []
-            if not weights_dir.is_dir():
+            if lora_dir is not None and not weights_dir.is_dir():
                 missing.append(f"weights={weights_dir}")
             if trunk_src is None or not trunk_src.is_file():
                 missing.append(f"src_trunk={trunk_src}")
-            if base_pack_path is None or not base_pack_path.is_file():
-                missing.append(f"base_pack={base_pack_path}")
             if conv_path is None or not conv_path.is_file():
                 missing.append(f"convert.py={conv_path}")
+            if base_pack_path is not None and not base_pack_path.is_file():
+                missing.append(f"base_pack={base_pack_path}")
             if missing:
                 typer.echo(f"[prepare-basalt] DRY-RUN WARNING — missing prerequisites: {', '.join(missing)}", err=True)
                 raise typer.Exit(code=1)
-            typer.echo("[prepare-basalt] DRY-RUN OK — all Basalt pack prerequisites resolved.")
+            typer.echo("[prepare-basalt] DRY-RUN OK — all Basalt pack prerequisites resolved cleanly.")
             return
 
-        if trunk_src is None or not trunk_src.is_file() or base_pack_path is None or not base_pack_path.is_file() or conv_path is None or not conv_path.is_file():
-            typer.echo("[prepare-basalt] Missing src_trunk, BASALT_BASE_PACK, or BASALT_CONVERT_PY.", err=True)
+        if trunk_src is None or not trunk_src.is_file() or conv_path is None or not conv_path.is_file():
+            typer.echo("[prepare-basalt] Missing BASALT_SRC_GGUF or BASALT_CONVERT_PY.", err=True)
+            raise typer.Exit(code=1)
+        if lora_dir is not None and not (lora_dir / "adapter_model.safetensors").is_file():
+            typer.echo(f"[prepare-basalt] Missing adapter_model.safetensors in {lora_dir}", err=True)
             raise typer.Exit(code=1)
 
-        adapter_sha = _sha256_file(lora_dir / "adapter_model.safetensors")
+        adapter_sha = _sha256_file(lora_dir / "adapter_model.safetensors") if lora_dir is not None else "stock"
         stamp_path = out_pack.with_suffix(".stamp.json")
         want_stamp = {
             "tag": tag,
             "adapter_sha256": adapter_sha,
             "src_trunk_size": trunk_src.stat().st_size,
-            "base_pack_name": base_pack_path.name,
+            "src_trunk_name": trunk_src.name,
+            "base_pack_name": base_pack_path.name if base_pack_path else "",
         }
         cached = False
         if not force and stamp_path.is_file() and out_pack.is_file():
@@ -232,42 +269,57 @@ def prepare(
         if cached:
             typer.echo(f"[prepare-basalt] Stamp match ({adapter_sha[:12]}): reusing {out_pack.name}.")
         else:
-            merge_script = Path(__file__).resolve().parents[1] / "strata" / "merge_peft_gguf.py"
-            typer.echo(f"[prepare-basalt] Step 1/3: Merging PEFT + Router LoRA -> {out_trunk.name}")
-            rc = subprocess.run(
-                [
-                    sys.executable,
-                    str(merge_script),
-                    "--lora",
-                    str(lora_dir),
-                    "--weights",
-                    str(weights_dir),
-                    "--src-trunk",
-                    str(trunk_src),
-                    "--out-trunk",
-                    str(out_trunk),
-                ]
-            ).returncode
-            if rc != 0:
-                raise typer.Exit(code=rc)
+            engines_dir.mkdir(parents=True, exist_ok=True)
+            gguf_for_convert = trunk_src
+            created_tmp = False
+            if lora_dir is not None:
+                merge_script = Path(__file__).resolve().parents[1] / "strata" / "merge_peft_gguf.py"
+                typer.echo(f"[prepare-basalt] Step 1/2: Merging PEFT + Router LoRA -> {tmp_shard1.name}")
+                rc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(merge_script),
+                        "--lora",
+                        str(lora_dir),
+                        "--weights",
+                        str(weights_dir),
+                        "--src-trunk",
+                        str(trunk_src),
+                        "--out-trunk",
+                        str(tmp_shard1),
+                        "--records",
+                        str(lora_dir.parent / f"merge-basalt-{tag}.json"),
+                    ]
+                ).returncode
+                if rc != 0:
+                    raise typer.Exit(code=rc)
+                if shard2_src is not None:
+                    _link_or_copy(shard2_src, tmp_shard2)
+                gguf_for_convert = tmp_shard1
+                created_tmp = True
 
-            typer.echo(f"[prepare-basalt] Step 2/3: Converting merged GGUF -> {out_pack.name}")
-            rc = subprocess.run(
-                [
-                    sys.executable,
-                    str(conv_path),
-                    "--gguf",
-                    str(out_trunk),
-                    "--compat-bf16",
-                    "--sections-from",
-                    str(base_pack_path),
-                    "--name",
-                    f"Qwen4-35B-A3B-RefinedML {tag}",
-                    "--out",
-                    str(out_pack),
-                    "--force",
-                ]
-            ).returncode
+            conv_cmd = [
+                sys.executable,
+                str(conv_path),
+                "--gguf",
+                str(gguf_for_convert),
+                "--compat-bf16",
+                "--name",
+                f"Qwen4-35B-A3B-RefinedML {tag}",
+                "--out",
+                str(out_pack),
+                "--force",
+            ]
+            if base_pack_path is not None and base_pack_path.is_file():
+                conv_cmd += ["--sections-from", str(base_pack_path)]
+            else:
+                conv_cmd += ["--no-vision"]
+
+            typer.echo(f"[prepare-basalt] Step 2/2: Converting GGUF -> {out_pack.name}")
+            rc = subprocess.run(conv_cmd).returncode
+            if created_tmp and not keep_gguf:
+                tmp_shard1.unlink(missing_ok=True)
+                tmp_shard2.unlink(missing_ok=True)
             if rc != 0:
                 raise typer.Exit(code=rc)
             stamp_path.write_text(json.dumps(want_stamp, indent=2) + "\n", encoding="utf-8")
