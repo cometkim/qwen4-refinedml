@@ -19,8 +19,8 @@ rebalance_min_delta_min = 2.0
 
 [vars]
 train_config = "configs/train-r2a-kl-sft.toml"
-student_workers_5090 = "6"
-student_workers_spark = "6"
+student_workers_5090 = "12"
+student_workers_spark = "12"
 teacher_workers = "4"
 
 [[nodes]]
@@ -48,8 +48,8 @@ label = "NVIDIA RTX 5090 (32 GB GDDR7 · Basalt x64)"
 mem_gib = 32.0
 bw_gbs = 1792.0
 tdp_w = 575.0
-compute_speed = 3.50
-memory_path_speed = 2.60
+compute_speed = 4.20
+memory_path_speed = 3.80
 max_concurrent = 1
 capabilities = ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu"]
 transport = "auto"
@@ -98,7 +98,7 @@ requires = ["cpu"]
 preferred_node = "spark"
 movable = false
 priority = 98
-cmd = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -spark --ctx 32768 --extra-ctx 98304 --kv int8 --max-running {student_workers_spark} --extra-max-running 2 --gpu 0 --host 0.0.0.0"
+cmd = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -spark --ctx 32768 --extra-ctx 98304 --kv int8 --vram-reserve-mib 4096 --max-running 12 --extra-max-running 2 --spec 8 --drafter dflash2 --gpu 0 --host 0.0.0.0"
 
 [[tasks]]
 id = "prepare-basalt-5090"
@@ -111,7 +111,7 @@ requires = ["merge"]
 preferred_node = "rtx5090"
 movable = false
 priority = 98
-cmd = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --sync-lora-from-env SPARK_SSH_HOST --ctx 32768 --kv int8 --max-running {student_workers_5090} --gpu 1"
+cmd = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --sync-lora-from-env SPARK_SSH_HOST --ctx 32768 --kv int8 --vram-reserve-mib 512 --max-running 16 --spec 0 --gpu 1"
 
 [[tasks]]
 id = "diag-loop-64k"
@@ -216,18 +216,18 @@ spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engin
 
 [[tasks]]
 id = "eval-code-mmlu"
-name = "HumanEval (164) + MMLU (300)"
+name = "HumanEval (164) + MMLU (300) + GSM8K (40)"
 role = "eval"
 workload = "compute_heavy"
-est_minutes = 5.0
+est_minutes = 5.5
 depends_on = ["gate-agentic", "prepare-basalt-spark"]
 requires = ["eval-short"]
 preferred_node = "rtx5090"
 movable = true
 priority = 75
-cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites humaneval,mmlu --tag {tag} --workers {student_workers_5090}"
+cmd = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}.json && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers_5090}"
 [tasks.cmd_by_node]
-spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites humaneval,mmlu --tag {tag} --workers {student_workers_spark}"
+spark = "uv run python engines/basalt/serve_basalt.py ensure --config runs/engines/basalt-{tag}-spark.json && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers_spark}"
 
 [[tasks]]
 id = "eval-jaclean-pp15"

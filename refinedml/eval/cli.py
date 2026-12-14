@@ -41,6 +41,7 @@ SUITE_INFO: dict[str, tuple[str, str, str]] = {
     ),
     "mmlu": ("student-api", "300 tasks", "MMLU 300 letter-only capability check"),
     "humaneval": ("student-api", "164 tasks", "HumanEval pass@1 (effort=high) coding regression check"),
+    "gsm8k": ("student-api", "40+16 tasks", "GSM8K (40) + everyday thinking-length (16) regression check"),
     "pfgen": ("student-api", "50x30", "Japanese pfgen-bench (Preferred Networks official N-gram score)"),
     "jaclean": ("student-api", "300x2", "qwen4-ja-clean 300 JA dev prompts (pp=1.5 & pp=0.0, charmix.py)"),
     "insttrans": ("student-api", "600 tasks", "Index-Translate-bench InstTrans IF (600 subset, effort=off default recipe)"),
@@ -207,7 +208,9 @@ def run(
             elif suite == "mmlu":
                 rc |= _run_script("mmlu2.py", [tag], env_extra)
             elif suite == "humaneval":
-                rc |= _run_script("humaneval.py", [tag], env_extra)
+                rc |= _run_script("humaneval.py", [tag, "--workers", str(workers)], env_extra)
+            elif suite == "gsm8k":
+                rc |= _run_script("gsm8k.py", [tag, "--workers", str(workers)], env_extra)
             elif suite == "pfgen":
                 rc |= _run_script("p4_pfgen_eval.py", ["--run", tag, "--pfgen", "--workers", str(workers)], env_extra)
             elif suite == "pfgen-a":

@@ -216,18 +216,18 @@ spark = "uv run python engines/strata/serve_strata.py ensure --config runs/engin
 
 [[tasks]]
 id = "eval-code-mmlu"
-name = "HumanEval (164) + MMLU (300)"
+name = "HumanEval (164) + MMLU (300) + GSM8K (40)"
 role = "eval"
 workload = "compute_heavy"
-est_minutes = 6.0
+est_minutes = 6.5
 depends_on = ["gate-agentic", "prepare-spark"]
 requires = ["eval-short"]
 preferred_node = "rtx5090"
 movable = true
 priority = 75
-cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites humaneval,mmlu --tag {tag} --workers {student_workers_5090}"
+cmd = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}.json --parallel {student_workers_5090} && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers_5090}"
 [tasks.cmd_by_node]
-spark = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites humaneval,mmlu --tag {tag} --workers {student_workers_spark}"
+spark = "uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-{tag}-q4.json --parallel {student_workers_spark} && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers_spark}"
 
 [[tasks]]
 id = "eval-jaclean-pp15"

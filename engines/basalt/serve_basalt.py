@@ -140,7 +140,7 @@ def manage(
 
     raw_bin = basalt_bin or s.basalt_bin
     exe = shutil.which(raw_bin) or raw_bin
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    flags = (subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS) if os.name == "nt" else 0
     env = os.environ.copy()
     eff_cwd = Path(cwd or s.basalt_dir).expanduser().resolve()
     venv_py: Path | None = None
