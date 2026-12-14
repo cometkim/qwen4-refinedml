@@ -1,0 +1,81 @@
+# Qwen4-35B-A3B-RefinedML — Stage 1 r2a Clean-Start Architecture-Guided KL-Anchored rsLoRA SFT
+# Driven directly by 5-component mechanistic loop diagnosis (stock + r1b0, 11K probes):
+#   - Clean start from unmodified stock Qwen4-35B-A3B (no cumulative chain, 410 legacy CoT-truncation rows removed)
+#   - lm_head 100% FROZEN + 256 routed experts 100% FROZEN
+#   - DeltaNet recurrence dynamics (A_log, dt_bias, in_proj_*, conv1d) 100% FROZEN for native 1M stability
+#   - UNLOCKED post-recurrence DeltaNet readout `linear_attn.out_proj` on late layers L16..L39 (where L17/L33/L37/L38 loop heads live)
+#   - UNLOCKED `self_attn.q_proj` (contains Qwen4's sigmoid output gate!) alongside `self_attn.o_proj` & `shared_expert`
+#   - UNLOCKED gentle low-rank MoE Router LoRA (`mlp.gate`, r=4, alpha=4, lr_mult=0.25 on L12..L39) so the router can
+#     conditionally evict loop-attractor experts (e.g. L35.E253) without disturbing clean syntax/translation routing
+#   - Raised selective forward-KL anchor (0.10 -> 0.15) to lock in stock's agentic reasoning brain
+#   - Merge with `engines/strata/merge_peft_gguf.py` (handles 16x2 ssm_out permutation + lossless F32 ffn_gate_inp)
+
+[run]
+name = "r2a"
+description = "Stage 1 r2a clean-start rsLoRA (self_attn.{q,o}_proj + late linear_attn.out_proj + gentle mlp.gate Router LoRA + shared_expert) with 0.15 selective forward-KL anchor"
+
+[paths]
+weights = "weights/Qwen4-35B-A3B"
+train_jsonl = "runs/assembled/train-r2a.jsonl"
+runs_dir = "runs"
+resume_adapter = ""
+eval_vals = [
+    "data/validation/val.jsonl",
+    "data/validation/val-onpolicy.jsonl",
+    "data/validation/val-w3.jsonl",
+    "data/validation/val-w45.jsonl",
+    "data/validation/val-euro6.jsonl",
+    "data/validation/val-translit.jsonl",
+    "data/validation/val-agentic-r2.jsonl",
+]
+diag_files = ["data/validation/val-onpolicy.jsonl"]
+
+[train]
+epochs = 1
+lr = 2.0e-5
+rank = 16
+alpha = 16
+rslora = true
+no_lm_head = true
+targets = [
+    "self_attn.o_proj",
+    "self_attn.q_proj",
+    "layers\\.(1[6-9]|2[0-9]|3[0-9])\\.linear_attn\\.out_proj",
+    "shared_expert.gate_proj",
+    "shared_expert.up_proj",
+    "shared_expert.down_proj",
+]
+router_lora_rank = 4
+router_lora_alpha = 4.0
+router_lora_layers = "12..39"
+router_lr_mult = 0.25
+accum = 8
+batch = 16
+token_cap = 8192
+max_len = 16384
+bucket = 16
+head_chunk = 512
+focus_weight = 1.0
+experts = "bf16"
+ngram = "file"
+mem_cap = 0.85
+checkpoint = true
+save_every = 80
+
+# Prose-only script-hinge regularization:
+# - CoT (`script_ban`, `script_ban_english`): unconstrained (0.0/0.0) to protect bilingual reasoning & glossary planning
+# - Final Answer prose (`script_ban_answer`, `script_ban_english_answer`): moderate 0.50/0.50
+# - <tool_call>...</tool_call> and ```...``` fenced code blocks: 100% exempted
+script_ban = 0.0
+script_ban_english = 0.0
+script_ban_answer = 0.50
+script_ban_english_answer = 0.50
+script_ban_eps = 3e-4
+exempt_tool_calls = true
+
+# Raised selective forward-KL anchor against unmodified stock weights (disables both PEFT + Router LoRA during ref pass):
+# - Active on unedited prose, CoT, tool calls, coding-agent anchors, </think>, <|im_end|>
+# - Exempt (0.0) on Gemma-4 focus-edited spans and loop-exit antidote ("prefix") rows
+kl_anchor = 0.15
+kl_mode = "forward"
+kl_exempt_focus = true

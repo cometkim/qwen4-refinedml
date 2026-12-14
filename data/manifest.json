@@ -1,0 +1,29 @@
+{
+  "total_rows": 4928,
+  "categories": {
+    "core_translation": {
+      "00_base": 1929
+    },
+    "euro6_multilingual": {
+      "00_base": 283,
+      "01_p4zh": 12
+    },
+    "transliteration_sfx": {
+      "00_base": 938
+    },
+    "multiturn_conversation": {
+      "00_base": 242
+    },
+    "tool_calling_batch": {
+      "00_base": 461,
+      "01_p4zh": 6
+    },
+    "loop_exit_antidotes": {
+      "00_base": 272,
+      "01_p4zh": 64
+    },
+    "capability_anchors": {
+      "00_base": 721
+    }
+  }
+}

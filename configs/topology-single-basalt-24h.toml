@@ -1,0 +1,97 @@
+# Single-node 24-hour cycle using ONE unified Basalt v2 multi-model server.
+# Serves BOTH Qwen4 Student (`qwen4-refinedml`) and Gemma-4 Teacher (`gemma-4-31b-it`)
+# from a single Basalt server on :8085 with automatic router swap / RAM parking
+# (Linux/DGX Spark). No Strata <-> Basalt toggling needed; Basalt only stops for LoRA training.
+
+[topology]
+name = "single-basalt-24h"
+mode = "sequential-unified-engine"
+description = "Single 128 GB Linux/Spark node using unified Basalt multi-model router for both Student and Teacher"
+max_hours = 24.0
+gpu_index = 0
+gpu_idle_mib = 2000
+
+[vars]
+train_config = "configs/train-refinedml.toml"
+student_workers = "6"
+teacher_workers = "4"
+
+[[stages]]
+name = "assemble-data"
+role = "data"
+gpu_exclusive = false
+est_minutes = 1
+cmd = "uv run refinedml-data verify && uv run refinedml-data assemble --out runs/assembled/train.jsonl"
+
+[[stages]]
+name = "preflight-plan"
+role = "preflight"
+gpu_exclusive = false
+est_minutes = 1
+cmd = "uv run refinedml-train --config {train_config} --run-name {run_name} --plan-only"
+
+[[stages]]
+name = "train-lora"
+role = "train"
+gpu_exclusive = true
+est_minutes = 245
+cmd = "uv run refinedml-train --config {train_config} --run-name {run_name}"
+
+[[stages]]
+name = "merge-and-pack-basalt"
+role = "engine-prep"
+gpu_exclusive = false
+est_minutes = 4
+cmd = "uv run --extra merge python engines/strata/merge_peft_gguf.py --lora runs/train/{run_name}/final --weights \"$BASE_MODEL_DIR\" --src-trunk \"$STRATA_BASE_GGUF\" --out-trunk runs/engines/trunk40.{tag}.gguf && python3 \"$BASALT_DIR/tools/convert/convert.py\" --gguf runs/engines/trunk40.{tag}.gguf --out runs/engines/qwen4-refinedml-ud-q4_k_xl.basalt"
+
+[[stages]]
+name = "start-basalt-multimodel"
+role = "engine-start"
+gpu_exclusive = true
+est_minutes = 2
+cmd = "uv run python engines/basalt/serve_basalt.py start --config \"$BASALT_CONFIG\" --port 8085"
+
+[[stages]]
+name = "eval-student-s0"
+role = "eval"
+gpu_exclusive = false
+est_minutes = 210
+cmd = "uv run refinedml-eval --suites core,euro6,toolbatch,translit,rpgbatch,cotstress,mmlu,humaneval --tag {tag} --seed 0 --workers {student_workers}"
+[stages.env]
+STUDENT_API_BASE = "http://127.0.0.1:8085/v1"
+STUDENT_MODEL = "qwen4-refinedml"
+
+[[stages]]
+name = "eval-student-s1"
+role = "eval"
+gpu_exclusive = false
+est_minutes = 135
+cmd = "uv run refinedml-eval --suites core --tag {tag}-s1 --seed 1 --workers {student_workers}"
+[stages.env]
+STUDENT_API_BASE = "http://127.0.0.1:8085/v1"
+STUDENT_MODEL = "qwen4-refinedml"
+
+[[stages]]
+name = "teacher-judge-and-spans"
+role = "teacher"
+gpu_exclusive = false
+est_minutes = 45
+cmd = "uv run refinedml-teacher judge --tags {tag},{tag}-s1 --workers {teacher_workers} && uv run refinedml-teacher spans --tags {tag},{tag}-s1 --limit 300 --workers {teacher_workers}"
+[stages.env]
+TEACHER_API_BASE = "http://127.0.0.1:8085/v1"
+TEACHER_MODEL = "gemma-4-31b-it"
+
+[[stages]]
+name = "stop-basalt-multimodel"
+role = "engine-stop"
+gpu_exclusive = false
+est_minutes = 1
+allow_fail = true
+cmd = "uv run python engines/basalt/serve_basalt.py stop"
+
+[[stages]]
+name = "score-all-cpu"
+role = "score"
+gpu_exclusive = false
+est_minutes = 2
+cmd = "uv run refinedml-eval --score goals,euro6,toolbatch,translit,rpgbatch,cotstress --tags {tag},{tag}-s1"

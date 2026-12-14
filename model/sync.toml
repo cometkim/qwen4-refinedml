@@ -1,0 +1,17 @@
+# Declarative Hugging Face Hub sync targets for `refinedml-sync`.
+# Override via environment variables: HF_MODEL_REPO, HF_GGUF_REPO, HF_SPACE_REPO.
+
+[base]
+local_dir = "model/base"
+repo_id = "cometkim/Qwen4-35B-A3B-RefinedML"
+repo_type = "model"
+
+[gguf]
+local_dir = "model/gguf"
+repo_id = "cometkim/Qwen4-35B-A3B-RefinedML-GGUF"
+repo_type = "model"
+
+[space]
+local_dir = "space"
+repo_id = "cometkim/qwen4-multilingual-report"
+repo_type = "space"

@@ -1,0 +1,43 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python / uv caches & virtualenvs
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.uv-cache/
+build/
+dist/
+
+# Large model weights, adapters, GGUFs, and training artifacts
+weights/
+datasets/
+runs/
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Keep model card & sync metadata tracked inside model/, ignore binary weight drops
+model/**/*.safetensors
+model/**/*.gguf
+model/**/*.bin
+model/**/*.pt
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+
+# Local session handoff notes
+HANDOFF.md

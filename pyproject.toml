@@ -1,0 +1,109 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "qwen4-refinedml"
+version = "0.1.0"
+description = "Teacher-Guided On-Policy Refinement recipe for Qwen4-35B-A3B-RefinedML"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Hyeseong Kim" }]
+keywords = ["qwen4", "multilingual", "lora", "fine-tuning", "translation", "llm"]
+dependencies = [
+    "lingua-language-detector>=2.0.2",
+    "psutil>=6.0.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "typer>=0.15.0",
+]
+
+[project.optional-dependencies]
+eval = [
+    "datasets>=3.0.0",
+    "sacrebleu>=2.4.0",
+    "scipy>=1.13.0",
+    "openai>=1.40.0",
+    "pyphen>=0.15.0",
+    "fugashi>=1.3.0",
+    "unidic-lite>=1.0.8",
+    "num2words>=0.5.13",
+]
+train = [
+    "torch>=2.5.0",
+    "transformers>=4.49.0",
+    "peft>=0.14.0",
+    "safetensors>=0.4.5",
+    "accelerate>=1.2.0",
+    "numpy>=1.26.0",
+]
+merge = [
+    "gguf>=0.10.0",
+    "safetensors>=0.4.5",
+    "numpy>=1.26.0",
+    "torch>=2.5.0",
+]
+sync = [
+    "huggingface-hub>=0.27.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.11.0",
+    "ty>=0.0.1a7",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.11.0",
+    "ty>=0.0.1a7",
+]
+
+[project.scripts]
+refinedml-preflight = "refinedml.preflight:main"
+refinedml-train = "refinedml.train.cli:main"
+refinedml-eval = "refinedml.eval.cli:main"
+refinedml-teacher = "refinedml.teacher.cli:main"
+refinedml-data = "refinedml.data.assemble:main"
+refinedml-schedule = "refinedml.scheduler:main"
+refinedml-dashboard = "refinedml.dashboard:main"
+refinedml-sync = "refinedml.sync:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["refinedml"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"refinedml/train/assets/zh_simplified_only.json" = "refinedml/train/assets/zh_simplified_only.json"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = [
+    "refinedml/train/train_lora.py",
+    "refinedml/train/train_dpo.py",
+    "refinedml/eval/scripts",
+    "engines/strata/merge_peft_gguf.py",
+    "engines/strata/merge_lora_gguf.py",
+    "engines/strata/merge_lora_head.py",
+    "engines/strata/kquants.py",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ty.src]
+include = ["refinedml", "engines"]
+exclude = [
+    "refinedml/train/train_lora.py",
+    "refinedml/train/train_dpo.py",
+    "refinedml/eval/scripts",
+    "engines/strata/merge_peft_gguf.py",
+    "engines/strata/merge_lora_gguf.py",
+    "engines/strata/merge_lora_head.py",
+    "engines/strata/kquants.py",
+]

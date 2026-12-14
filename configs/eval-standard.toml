@@ -1,0 +1,12 @@
+# Engine-neutral evaluation suite configuration.
+# Endpoints are read from STUDENT_API_BASE / TEACHER_API_BASE environment variables.
+
+[eval]
+default_suites = ["core", "euro6", "toolbatch", "translit", "rpgbatch", "cotstress", "mmlu", "humaneval"]
+default_workers = 6
+seeds = [0, 1]
+
+[teacher]
+judge_kinds = "instr,general"
+spans_limit = 300
+workers = 4

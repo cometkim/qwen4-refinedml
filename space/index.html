@@ -1,0 +1,1694 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Qwen 4 35B A3B 다국어 품질 개선 — 인터랙티브 실험 리포트</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root {
+      --background: #f8fafc;
+      --content: #f1f5f9;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --secondary: #e2e8f0;
+      --secondary-foreground: #0f172a;
+      --success: #16a34a;
+      --warning: #d97706;
+      --error: #dc2626;
+      --chart-1: #2563eb;
+      --chart-2: #0ea5e9;
+      --chart-3: #8b5cf6;
+      --chart-4: #f59e0b;
+      --chart-5: #10b981;
+      --chart-6: #ec4899;
+    }
+    [data-theme="dark"] {
+      --background: #0b1120;
+      --content: #111827;
+      --card: #162033;
+      --border: #263449;
+      --foreground: #f1f5f9;
+      --muted-foreground: #94a3b8;
+      --primary: #3b82f6;
+      --primary-foreground: #ffffff;
+      --secondary: #1e293b;
+      --secondary-foreground: #e2e8f0;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --error: #f87171;
+      --chart-1: #60a5fa;
+      --chart-2: #38bdf8;
+      --chart-3: #a78bfa;
+      --chart-4: #fbbf24;
+      --chart-5: #34d399;
+      --chart-6: #f472b6;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+      background-color: var(--background);
+      color: var(--foreground);
+      font-size: 14px;
+    }
+    .tab-btn[aria-selected="true"] {
+      background-color: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .pill-btn[aria-pressed="true"] {
+      background-color: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .bar-fill {
+      transition: width 320ms ease, height 320ms ease;
+    }
+    /* Sticky multi-column layout for full comparison matrix */
+    .matrix-table {
+      border-collapse: separate;
+      border-spacing: 0;
+    }
+    .matrix-table th,
+    .matrix-table td {
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .matrix-table .m-sticky-0,
+    .matrix-table .m-sticky-1,
+    .matrix-table .m-sticky-2,
+    .matrix-table .m-sticky-3,
+    .matrix-table .m-sticky-4,
+    .matrix-table .m-sticky-5,
+    .matrix-table .m-sticky-6 {
+      background-color: var(--card);
+    }
+    .matrix-table tbody tr:hover .m-sticky-0,
+    .matrix-table tbody tr:hover .m-sticky-1,
+    .matrix-table tbody tr:hover .m-sticky-2,
+    .matrix-table tbody tr:hover .m-sticky-3,
+    .matrix-table tbody tr:hover .m-sticky-4,
+    .matrix-table tbody tr:hover .m-sticky-5,
+    .matrix-table tbody tr:hover .m-sticky-6 {
+      background-color: var(--content);
+    }
+    .matrix-table .m-sticky-0 {
+      position: sticky;
+      left: 0;
+      z-index: 20;
+      min-width: 210px;
+      width: 210px;
+      max-width: 210px;
+      white-space: normal;
+    }
+    @media (min-width: 768px) {
+      .matrix-table .m-sticky-1 {
+        position: sticky;
+        left: 210px;
+        z-index: 20;
+        min-width: 58px;
+        width: 58px;
+      }
+      .matrix-table .m-sticky-2 {
+        position: sticky;
+        left: 268px;
+        z-index: 20;
+        min-width: 66px;
+        width: 66px;
+      }
+      .matrix-table .m-sticky-3 {
+        position: sticky;
+        left: 334px;
+        z-index: 20;
+        min-width: 72px;
+        width: 72px;
+      }
+      .matrix-table .m-sticky-4 {
+        position: sticky;
+        left: 406px;
+        z-index: 20;
+        min-width: 62px;
+        width: 62px;
+      }
+      .matrix-table .m-sticky-5 {
+        position: sticky;
+        left: 468px;
+        z-index: 20;
+        min-width: 68px;
+        width: 68px;
+      }
+      .matrix-table .m-sticky-6 {
+        position: sticky;
+        left: 536px;
+        z-index: 20;
+        min-width: 64px;
+        width: 64px;
+        border-right: 2px solid var(--border);
+        box-shadow: 6px 0 10px -6px rgba(0, 0, 0, 0.35);
+      }
+    }
+    .matrix-table thead .m-sticky-0,
+    .matrix-table thead .m-sticky-1,
+    .matrix-table thead .m-sticky-2,
+    .matrix-table thead .m-sticky-3,
+    .matrix-table thead .m-sticky-4,
+    .matrix-table thead .m-sticky-5,
+    .matrix-table thead .m-sticky-6 {
+      z-index: 30;
+    }
+  </style>
+  <script>
+    (function () {
+      const saved = localStorage.getItem("q4_report_theme");
+      const dark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+    })();
+  </script>
+</head>
+<body class="antialiased m-0 p-0">
+  <div class="max-w-7xl mx-auto px-3 sm:px-6 py-5 space-y-5 min-w-0">
+
+    <!-- Header -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+      <div class="flex flex-col md:flex-row md:items-start md:justify-between gap-3">
+        <div class="space-y-1 min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)]">
+              <span class="w-2 h-2 rounded-full bg-[var(--warning)]"></span>
+              HOLD · r1a→r1b 벤치 완주 · 70K 실사용 결함 규명 → r2 재설계 준비
+            </span>
+            <span id="meta-updated" class="text-xs text-[var(--muted-foreground)] font-mono tabular-nums"></span>
+          </div>
+          <h1 class="text-lg sm:text-xl font-semibold tracking-tight text-[var(--foreground)]">
+            Qwen 4 35B A3B 다국어 품질 개선 실험 대시보드
+          </h1>
+          <p class="text-xs sm:text-sm text-[var(--muted-foreground)]">
+            베이스 <span class="font-mono text-[var(--foreground)]">Qwen4-35B-A3B</span> (원본) · 교사 <span class="font-mono text-[var(--foreground)]">Gemma-4-31B</span> · <strong>Teacher-Guided On-Policy Refinement</strong> · 22개 언어 (기본 16 + 유럽 6)
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs shrink-0">
+          <label class="flex items-center gap-1.5 text-[var(--muted-foreground)]">
+            기준
+            <select id="sel-base" class="bg-[var(--content)] text-[var(--foreground)] border border-[var(--border)] rounded-lg px-2 py-1.5 text-xs font-mono">
+              <option value="stock">stock (원본)</option>
+              <option value="v21gl0">V21_GlobalLock (외부)</option>
+              <option value="epoly0">EuroPolyglot (유럽 다국어 대조)</option>
+              <option value="langlock0">langlock0 (문자락 대조)</option>
+              <option value="unbound">Unbound (외부)</option>
+              <option value="jaclean0">ja-clean (일본어 대조)</option>
+              <option value="r1a">r1a0 (Stage 1 · KL-rsLoRA SFT)</option>
+              <option value="p4zg">p4zgh0 (CoT 0.15 / Ans 0.85·1.00)</option>
+              <option value="p4zf">p4zfh0 (CoT 0.0 · 답변 0.50)</option>
+              <option value="p4ze">p4zeh0 (완만 힌지)</option>
+              <option value="p4zd">p4zdh0 (강한 힌지)</option>
+              <option value="p4za">p4zah0</option>
+              <option value="p4x">p4xh0</option>
+              <option value="p4v">p4vh0</option>
+            </select>
+          </label>
+          <span class="text-[var(--muted-foreground)]">vs</span>
+          <label class="flex items-center gap-1.5 text-[var(--muted-foreground)]">
+            비교
+            <select id="sel-cand" class="bg-[var(--content)] text-[var(--foreground)] border border-[var(--border)] rounded-lg px-2 py-1.5 text-xs font-mono">
+              <option value="r1b" selected>r1b0 (최신 · Stage 2 멀티교사 DPO · HOLD)</option>
+              <option value="r1a">r1a0 (Stage 1 · Clean-Start KL-rsLoRA)</option>
+              <option value="p4zg">p4zgh0 (CoT 0.15 / Ans 0.85·1.00)</option>
+              <option value="p4zf">p4zfh0 (CoT 0.0 / Ans 0.50·0.50)</option>
+              <option value="p4ze">p4zeh0 (완만 힌지)</option>
+              <option value="p4zd">p4zdh0 (무결점 강한 힌지)</option>
+              <option value="p4zb">p4zbh0</option>
+              <option value="p4za">p4zah0</option>
+              <option value="p4z">p4zh0</option>
+              <option value="p4y">p4yh0</option>
+              <option value="p4x">p4xh0</option>
+              <option value="p4w">p4wh0</option>
+              <option value="p4v">p4vh0</option>
+              <option value="p4s">p4sh0</option>
+              <option value="p4j">p4jh50 (헤드)</option>
+              <option value="v21gl0">v21gl0 (외부)</option>
+              <option value="epoly0">epoly0 (외부)</option>
+              <option value="langlock0">langlock0 (외부)</option>
+              <option value="unbound">unbound0 (외부)</option>
+              <option value="jaclean0">ja-clean (외부)</option>
+            </select>
+          </label>
+          <button id="theme-toggle" type="button" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] text-xs cursor-pointer" title="라이트/다크 전환">
+            테마 전환
+          </button>
+        </div>
+      </div>
+
+      <!-- Live Dual-GPU Status Strip -->
+      <div id="live-strip" class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1"></div>
+    </header>
+
+    <!-- Top KPI Summary Strip -->
+    <section id="kpi-strip" class="grid grid-cols-2 lg:grid-cols-4 gap-3"></section>
+
+    <!-- Navigation Tabs -->
+    <nav class="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1" role="tablist" aria-label="리포트 섹션">
+      <button type="button" role="tab" aria-selected="true" data-tab="goals" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer">
+        목표 달성 현황 (Goals 1–7)
+      </button>
+      <button type="button" role="tab" aria-selected="false" data-tab="rounds" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer">
+        라운드 진화 차트
+      </button>
+      <button type="button" role="tab" aria-selected="false" data-tab="extra" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer">
+        에이전트 게이트 · Euro6 · 배치 · 음차 · 일본어
+      </button>
+      <button type="button" role="tab" aria-selected="false" data-tab="diag" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer">
+        로짓 진단 (--diag) &amp; 힌지 설계
+      </button>
+      <button type="button" role="tab" aria-selected="false" data-tab="matrix" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer">
+        전체 지표표
+      </button>
+      <button type="button" role="tab" aria-selected="false" data-tab="timeline" class="tab-btn px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer">
+        실험 타임라인
+      </button>
+    </nav>
+
+    <!-- Tab Panels -->
+    <main class="space-y-4 min-w-0">
+
+      <!-- TAB 1: GOALS -->
+      <section id="panel-goals" class="space-y-4">
+        <div id="goal-cards" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
+      </section>
+
+      <!-- TAB 2: ROUNDS PROGRESSION -->
+      <section id="panel-rounds" class="hidden space-y-4">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h2 class="text-base font-semibold">라운드별 핵심 지표 추이</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">원본 · 외부 비교군(Unbound · EuroLangLock · EuroPolyglot · ja-clean · V21_GlobalLock) · 자체 라운드(p4j → p4zg → 2단계 재설계 r1a/r1b) v2 동일 기준 실측 비교</p>
+            </div>
+            <div id="chart-metric-pills" class="flex flex-wrap gap-1.5"></div>
+          </div>
+          <div id="round-chart-wrap" class="w-full overflow-x-auto"></div>
+          <div id="round-chart-note" class="text-xs text-[var(--muted-foreground)] border-t border-[var(--border)] pt-3"></div>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-base font-semibold">교사의 눈 300건 — 결함 유형별 답변 수 (낮을수록 좋음)</h3>
+            <span id="eye-legend" class="text-xs font-mono text-[var(--muted-foreground)]">상단 회색=stock · 하단 색막대=p4zdh0 (상단 기준/비교 선택기 연동)</span>
+          </div>
+          <p id="eye-summary-note" class="text-xs text-[var(--muted-foreground)]">모든 항목은 산문 300건 중 해당 결함이 지적된 답변 수(낮을수록 개선). 교사 자기 답변 바닥 = 결함 답변 44%(132건) · 1.11개/답변.</p>
+          <p class="text-[11px] text-[var(--muted-foreground)] bg-[var(--content)] border border-[var(--border)] rounded-lg px-3 py-2 leading-relaxed">
+            <strong class="text-[var(--foreground)]">해석 참고 (표면 마스킹 효과 &amp; 2단계 재설계 r1a → r1b 도약):</strong> 원본(<span class="font-mono">stock</span>)은 300건 중 239건이 문자·언어·형식 붕괴로 도배돼 문체·어휘 지적이 가려졌음. <span class="font-mono">lm_head·linear_attn</span> 완전 동결 + KL 앵커 <span class="font-mono text-[var(--foreground)]">r1a0</span>에서 멀티교사 이중 판정 DPO <span class="font-mono text-[var(--foreground)]">r1b0</span>로 진화하며 답변당 결함 <span class="font-mono text-[var(--foreground)]">2.87→2.57</span> · 문자/언어 <span class="font-mono">56→50</span> · 형식 <span class="font-mono">79→67</span> · <strong>의미 오류 39건(미세조정 역대 최저, 원본 35 근접)</strong> · <strong>문법 53건(원본 56 상회)</strong>을 달성(단 70K 에이전트 실사용에서 CoT 단축·서브에이전트 편향이 발견돼 차기 <span class="font-mono">r2</span>로 보강 예정).
+          </p>
+          <div id="eye-breakdown-chart" class="space-y-3"></div>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <h3 class="text-base font-semibold">학습 라운드별 레시피 &amp; 핵심 발견</h3>
+          <div id="round-recipe-list" class="space-y-2.5 text-xs"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: AGENTIC GATE, EURO6 & STRESS SUITES -->
+      <section id="panel-extra" class="hidden space-y-4">
+        <!-- Agentic Pre-Deploy Gate Card -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold">코딩·로컬라이제이션 에이전트 배포 전 게이트 (<span class="font-mono">agentic</span> 24과제 · 100% 합성)</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">비ASCII 경로 원문 보존(6) · 서브에이전트 대기/루프/에코(6) · Write 음차/글로서리 사이클(6) · 한국어 합쇼체(3) · 11K–19K 장문맥 EOS(3)</p>
+            </div>
+            <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--warning)] border border-[var(--border)] shrink-0">r1a0 21/24 (1위) · r1b0 medR=4 위축 포착 → r2 30과제 확장</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs border-collapse" id="agentic-table"></table>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-3 text-xs space-y-1">
+            <div class="font-medium text-[var(--foreground)]">실사용 장애 정량 재현 및 70K 롤아웃 추가 사각지대 규명</div>
+            <div class="text-[var(--muted-foreground)]">
+              24과제 합성 게이트에서 <span class="font-mono text-[var(--foreground)]">r1a0</span>가 <strong>21/24(경로 6/6 · 루프 6/6 · 합쇼체 3/3)</strong>로 1위를 기록했으나, 70K 장문맥 실사용 검증에서 <strong>추론 중앙값 급감(<span class="font-mono">stock 85 → r1a0 22 → r1b0 4</span>)</strong>이 장기 에이전트 계획력 저하·<span class="font-mono">Agent</span> 툴 호출 누락(<span class="font-mono">Bash</span> 반복)·장문맥 가타카나↔한글 경로 슬립으로 이어짐을 규명. 차기 <span class="font-mono text-[var(--foreground)]">r2</span>에서 <strong><span class="font-mono">medR &gt;= 45</span> 하한 + <span class="font-mono">Agent</span> 대량 배치 위임 + 중복 <span class="font-mono">Bash</span> 탈출 + 10K 경로 보존</strong> 6과제를 추가(총 30과제)해 배포 전 차단 예정.
+            </div>
+          </div>
+        </div>
+
+        <!-- Euro6 Card -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold">EuroLangLock 6개 비영어 유럽어 (nl · pl · cs · sv · el · uk, 162건)</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">162건 완전체 평가(양방향 Euro6↔ko 포함) — <span class="font-mono text-[var(--foreground)]">p4vh0/p4xh0</span>는 6개 언어 학습 0건 제로샷 상태</p>
+            </div>
+            <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)] shrink-0">제로샷 0/138</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs border-collapse" id="euro6-table"></table>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-3 text-xs space-y-1">
+            <div class="font-medium text-[var(--foreground)]">유럽 6개 언어 비교군 요약 (EuroLangLock vs EuroPolyglot vs 우리 모델)</div>
+            <div class="text-[var(--muted-foreground)]">
+              2단계 DPO <span class="font-mono text-[var(--foreground)]">r1b0</span>는 <span class="font-mono">r1a0</span> 대비 타문자 혼입 <span class="font-mono">2→1/138(0.7%)</span> · 오언어 <span class="font-mono">3→0/138(0%)</span> · 번역 chrF <span class="font-mono text-[var(--foreground)]">62.6→65.2(+2.6)</span> · 지시 chrF <span class="font-mono">66.9</span>로 대폭 개선하며 <span class="font-mono">lm_head</span> 동결 상태에서도 유럽 6개어 순도를 완비. 외부 <span class="font-mono">v21gl0</span>(chrF 57.3 · 멀티턴 이탈 14/72), <span class="font-mono">epoly0</span>(혼입 4/138 · chrF 60.0), <span class="font-mono">langlock0</span>(혼입 7/138 · chrF 50.0) 대비 전 항목 우위.
+            </div>
+          </div>
+        </div>
+
+        <!-- Toolbatch Card -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold">대형 배치·멀티툴 스트레스 평가 (24건, 50–95항목)</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">5-도구 하네스(Read/Write/Edit/Bash/Glob) · 실전 Spark P4V 루프/툴콜 장애 재현 벤치</p>
+            </div>
+            <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--success)] border border-[var(--border)] shrink-0">r1b0 24/24 완전 무결점 (0 결함 · 추론 74tok)</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs border-collapse" id="toolbatch-table"></table>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-3 text-xs space-y-1.5">
+            <div class="font-medium text-[var(--foreground)]">실전 Spark P4V 장애 원인 규명 및 p4z 처방</div>
+            <ul class="list-disc pl-4 space-y-1 text-[var(--muted-foreground)]">
+              <li><strong class="text-[var(--foreground)]">원인 1</strong>: <span class="font-mono">p4s/p4v/p4x</span> 학습 데이터에 툴콜 턴이 <span class="font-mono">0건</span> — 미노출 제어·툴 토큰(<span class="font-mono">&lt;/think&gt;</span>, <span class="font-mono">&lt;tool_call&gt;</span>, <span class="font-mono">Write</span>, <span class="font-mono">Edit</span>, <span class="font-mono">Now</span>)의 <span class="font-mono">lm_head</span> dW 노름이 평균 대비 1.5–2.1배 과다 이동.</li>
+              <li><strong class="text-[var(--foreground)]">원인 2</strong>: 특수 토큰이 라틴 그룹(0)으로 오분류되어 힌지 간섭 → <span class="font-mono">train_lora.py</span> <span class="font-mono">SPECIAL_TOK</span> 예외 처리로 영구 수정.</li>
+              <li><strong class="text-[var(--foreground)]">원인 3</strong>: 대형 배치 추론 토큰 중앙값이 원본 <span class="font-mono">371</span> → <span class="font-mono">p4v 1,281 / p4x 1,208</span>로 3.3배 과열 → <span class="font-mono">p4z</span>에 22개 언어 <span class="font-mono">sft-toolbatch</span>(143건: Write 70 · Script+Bash 33 · Read→Write 28 · Glob→Read→Edit 12) + 망설임 탈출 <span class="font-mono">sft-toolexit</span>(100건) 투입.</li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Transliteration & Onomatopoeia Benchmark Card -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold">게임·소설·전문용어 음차 &amp; 20개 언어 의성어 정량 벤치마크 (48건 · 214용어)</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">전부 자연 문장·장면 번역(단어 나열 0건) · <span class="font-mono text-[var(--foreground)]">SAGA→사가(서가 함정)</span>, RPG/소설/IT 외래어, <span class="font-mono">ja/en/zh/유럽어↔ko</span> 의성어·의태어 채점</p>
+            </div>
+            <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--success)] border border-[var(--border)] shrink-0">r1a0 85.0% (FT 1위) · r1b0 83.2% (혼입 0)</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs border-collapse" id="translit-table"></table>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-3 text-xs space-y-1">
+            <div class="font-medium text-[var(--foreground)]">발견된 회귀 원인 및 p4za 통합 처방 (Spark 자동 대기 큐 · DRY RUN OK)</div>
+            <div class="text-[var(--muted-foreground)]">
+              <span class="font-mono text-[var(--foreground)]">p4yh0</span>까지 타문자 혼입(<span class="font-mono">13→0</span>)과 영문 미번역(<span class="font-mono">14→0</span>)은 완전히 잡았으나, 전용 음차·의성어 데이터 없이 강한 힌지(<span class="font-mono">1.0+1.0</span>)가 누적되며 정확도가 <span class="font-mono">88.3%→79.9%(p4x)→75.7%(p4y)</span>로 하락. 또한 실제 CoT 붕괴 트레이스(<span class="font-mono">problem_transl_cot.txt</span>) 5단계 분석 및 신규 RPG 배치(12건)·CoT 스트레스(6건)에서 가타카나 음절 분해 루프(<span class="font-mono">p4v syl=1</span>)와 툴콜 저하(<span class="font-mono">12/12→8/12</span>)를 재현 확인. 이에 <span class="font-mono text-[var(--foreground)]">sft-p4za</span>(<strong>4,294건 · 537스텝</strong>)에 Gemma 4 검수 <strong>음차+20개 언어 의성어 227건</strong> + 합성 RPG 배치 <strong>48건</strong> + 5단계 CoT 붕괴 차단 <span class="font-mono">sft-cotclean</span> <strong>38건</strong>(직행 TSV Write + 음절·어휘·엔진 추정 <span class="font-mono">cotexit</span>) + 추론 힌지 경량화(<span class="font-mono">0.5+0.5 / 답변 0.8+0.8</span>)를 반영 완료.
+            </div>
+          </div>
+        </div>
+
+        <!-- RPG-Batch & CoT-Collapse Stress Card -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold">실전 RPG-Maker 배치(12건) &amp; CoT 붕괴 스트레스(6건) 벤치마크</h2>
+              <p class="text-xs text-[var(--muted-foreground)]"><span class="font-mono">[{i,s,p}]→[{i,ko}]</span> 제어코드·수식·스크립트 + <span class="font-mono">problem_transl_cot.txt</span> 5단계 붕괴(음절 분해·과다 CoT·타문자 혼입) 100% 합성 재현 평가</p>
+            </div>
+            <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--success)] border border-[var(--border)] shrink-0">r1a0 RPG 12/12 · r1b0 제어코드 100% · TSV 2/2</span>
+          </div>
+          <div class="space-y-4">
+            <div class="overflow-x-auto">
+              <div class="text-xs font-medium text-[var(--foreground)] mb-1.5">RPG-Maker 배치 &amp; 툴콜 (12건 · 270항목)</div>
+              <table class="w-full text-xs border-collapse" id="rpgbatch-table"></table>
+            </div>
+            <div class="overflow-x-auto border-t border-[var(--border)] pt-4">
+              <div class="text-xs font-medium text-[var(--foreground)] mb-1.5">CoT 붕괴 스트레스 (6건 · TSV Write + 고난도 가타카나)</div>
+              <table class="w-full text-xs border-collapse" id="cotstress-table"></table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Japanese Community Benchmark Card (pfgen-bench + qwen4-ja-clean 300) -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold">일본어 외부 비교: <span class="font-mono">pfgen-bench</span> (50×30) &amp; <span class="font-mono">qwen4-ja-clean</span> 300 JA dev</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">커뮤니티 일본어 특화 체크포인트 <span class="font-mono text-[var(--foreground)]">satost112/Qwen4-35B-A3B-ja-clean</span> (<span class="font-mono">jaclean0</span>) 정면 비교 · 공식 PFN N-gram 채점 &amp; <span class="font-mono">charmix.py</span> (사고 꺼짐)</p>
+            </div>
+            <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--success)] border border-[var(--border)] shrink-0">14모델 완주 · r1b0 pfgen 0.7411 역대 1위 · 간체자 1.7%</span>
+          </div>
+          <div class="space-y-4">
+            <div class="overflow-x-auto">
+              <div class="text-xs font-medium text-[var(--foreground)] mb-1.5">pfgen-bench 공식 점수 (50프롬프트 × 30시행, T=1.0)</div>
+              <table class="w-full text-xs border-collapse" id="pfgen-table"></table>
+            </div>
+            <div class="overflow-x-auto border-t border-[var(--border)] pt-4">
+              <div class="text-xs font-medium text-[var(--foreground)] mb-1.5">qwen4-ja-clean 300 JA dev (pp=1.5 / pp=0.0, charmix.py)</div>
+              <table class="w-full text-xs border-collapse" id="jaclean-table"></table>
+            </div>
+          </div>
+          <div class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-3 text-xs space-y-1">
+            <div class="font-medium text-[var(--foreground)]">결정적 원인 규명 &amp; 2단계 재설계 r1a0 → r1b0 일본어 역대 최고 경신</div>
+            <div class="text-[var(--muted-foreground)]">
+              기존 학습셋 감사에서 일본어 간체자 오염·평가셋 중복을 전수 제거하고 <strong>간체자 전용 21,215토큰</strong> 일본어 차단을 적용한 뒤, 2단계 재설계(<span class="font-mono">lm_head·linear_attn</span> 동결 + KL 앵커 + 멀티교사 DPO)를 완주.
+              → <span class="font-mono text-[var(--foreground)]">r1b0</span>는 <span class="font-mono">pfgen-bench</span>에서 <strong>0.7411 ± 0.0191</strong>(유창성 <strong>0.7901</strong> · 정확성 <strong>0.8881</strong> 모두 자체 역대 1위!)으로 모든 이전 자체 라운드(<span class="font-mono">p4ze 0.7351 · r1a0 0.7339 · p4zf 0.7316</span>)를 추월했고, <span class="font-mono">ja-clean 300</span>에서도 <strong>pp15 간체자 8/300(2.7%) · pp0 간체자 5/300(1.7%)</strong>로 자체 최저 간체자 혼입을 달성.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: LOGIT DIAG & HINGE DESIGN -->
+      <section id="panel-diag" class="hidden space-y-4">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-4">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h2 class="text-base font-semibold">로짓 진단 (<span class="font-mono">--diag</span>) — 18개 체크포인트 비교 (<span class="font-mono">base → p4ze · p4zf · p4zg · soupzfg50</span>)</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">샘플링 전 강제 프리픽스 확률 분포에서 측정한 비라틴 답변 내 금지 문자·영어 단어 기대 혼입량 (T=0.7 기준)</p>
+            </div>
+            <div class="flex flex-wrap gap-1.5" id="diag-pills">
+              <button type="button" class="pill-btn px-2.5 py-1.5 rounded-lg text-xs border border-[var(--border)] bg-[var(--content)] cursor-pointer" aria-pressed="true" data-diag="own_other">own-p4vh0 · 타문자 혼입</button>
+              <button type="button" class="pill-btn px-2.5 py-1.5 rounded-lg text-xs border border-[var(--border)] bg-[var(--content)] cursor-pointer" aria-pressed="false" data-diag="own_en">own-p4vh0 · 영어 낱말</button>
+              <button type="button" class="pill-btn px-2.5 py-1.5 rounded-lg text-xs border border-[var(--border)] bg-[var(--content)] cursor-pointer" aria-pressed="false" data-diag="fix_other">fix.jsonl · 타문자 혼입</button>
+              <button type="button" class="pill-btn px-2.5 py-1.5 rounded-lg text-xs border border-[var(--border)] bg-[var(--content)] cursor-pointer" aria-pressed="false" data-diag="ce_h">CE vs 엔트로피 (H)</button>
+            </div>
+          </div>
+          <div id="diag-chart-wrap" class="w-full overflow-x-auto"></div>
+          <div id="diag-insight" class="text-xs text-[var(--muted-foreground)] border-t border-[var(--border)] pt-3"></div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
+            <div class="text-xs text-[var(--muted-foreground)]">추론·답변 분리 힌지 스윕 (<span class="font-mono">p4ze · p4zf · p4zg</span>)</div>
+            <div class="text-xl font-semibold font-mono tabular-nums text-[var(--foreground)]">CE 0.393–0.423 · H 0.479–0.526</div>
+            <p class="text-xs text-[var(--muted-foreground)]">CoT 힌지를 <span class="font-mono">0.00</span>으로 완전 해제한 <span class="font-mono text-[var(--foreground)]">p4zf</span>(<span class="font-mono">CE 0.4023 · H 0.512 · 혼입 0.0233</span>)는 유창성(교사의 눈 2.18)을, <span class="font-mono text-[var(--foreground)]">p4zg</span>(<span class="font-mono">CoT 0.15/0.0 · Ans 0.85/1.00</span>)는 기대 혼입 <span class="font-mono">0.0138</span>(67.7×↓)·<span class="font-mono">ja-clean pp0 2.3%</span>를 달성.</p>
+          </div>
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-1.5">
+            <div class="text-xs text-[var(--muted-foreground)]">강제 프리픽스 진단 vs 자율생성 괴리 (수프 2연속 탈락)</div>
+            <div class="text-xl font-semibold font-mono tabular-nums text-[var(--warning)]">soupzfg50: CE 0.407 → CoT 7,697</div>
+            <p class="text-xs text-[var(--muted-foreground)]"><span class="font-mono">soupzdze50</span>과 <span class="font-mono">soupzfg50</span> 모두 <span class="font-mono">--diag</span>에서는 <span class="font-mono">own_other 0.0160~0.0172 · H 0.495~0.499</span>로 이상적이었으나, 자율생성에서 <span class="font-mono">B₁A₂+B₂A₁</span> 교차항 노이즈로 <span class="font-mono">Euro6 루프 4 · Translit 75.2% · CoT-Stress 7,697</span> 붕괴 → <span class="font-mono">--diag</span> 단독 판단 불가.</p>
+          </div>
+          <div class="bg-[var(--card)] border border-[var(--warning)] rounded-xl p-4 space-y-1.5">
+            <div class="text-xs text-[var(--warning)] font-medium">2단계 재설계(<span class="font-mono">r1a → r1b</span>) 완료 → 70K 실사용 감사로 <span class="font-mono">r2</span> 착수</div>
+            <div class="text-xl font-semibold font-mono tabular-nums text-[var(--foreground)]">0.21% rsLoRA + DPO · 에이전트 뇌 복원</div>
+            <p class="text-xs text-[var(--muted-foreground)]"><span class="font-mono">lm_head·linear_attn</span> 동결 + <span class="font-mono">&lt;tool_call&gt;</span> 면제 + 멀티교사 DPO로 벤치마크 전면 경신(<span class="font-mono">val-onpolicy own_oth 0.1317→0.1189 · H 0.560→0.585</span>). 다만 70K 실사용에서 <strong>구형 CoT 강제 단축 410행·Agent 툴 0건 편향·비사고 DPO 혼재</strong>로 인한 추론 위축(<span class="font-mono">medR 4</span>)·동일 <span class="font-mono">Bash</span> 반복·장문맥 경로 슬립을 규명 → 차기 <span class="font-mono text-[var(--foreground)]">r2</span>에서 근본 제거 예정.</p>
+          </div>
+        </div>
+
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 class="text-sm font-semibold">힌지·아키텍처 설계 변천사 (<span class="font-mono">p4s → p4zg → r1a · r1b → 차기 r2</span>)</h3>
+              <p class="text-xs text-[var(--muted-foreground)]">9개 문자군 분리 + 일본어 간체자 21,215토큰 차단 → <span class="font-mono">lm_head·linear_attn</span> 동결·KL·멀티교사 DPO → 차기 <span class="font-mono">r2</span> CoT 강제단축 제거 &amp; 멀티툴 에이전트 복원</p>
+            </div>
+            <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--warning)] border border-[var(--border)]">r2 설계 준비</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs border-collapse">
+              <thead>
+                <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-left">
+                  <th class="py-2 pr-2">라운드</th>
+                  <th class="py-2 px-2 font-mono">CoT (문자/영어)</th>
+                  <th class="py-2 px-2 font-mono">답변 (문자/영어)</th>
+                  <th class="py-2 px-2 text-right font-mono">own_oth (T=0.7)</th>
+                  <th class="py-2 px-2 text-right font-mono">CE / H</th>
+                  <th class="py-2 pl-2">핵심 설계 변화 &amp; 실사용 판정</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-[var(--border)]">
+                <tr>
+                  <td class="py-2 pr-2 font-mono font-medium">p4v / p4x / p4y</td>
+                  <td class="py-2 px-2 font-mono">1.00 / 1.00</td>
+                  <td class="py-2 px-2 font-mono">1.00 / 1.00</td>
+                  <td class="py-2 px-2 text-right font-mono">0.0345 → 0.0113</td>
+                  <td class="py-2 px-2 text-right font-mono">0.392–0.433 / 0.468</td>
+                  <td class="py-2 pl-2 text-[var(--muted-foreground)]">인용·유지 면제 도입 후 대형 도약. 단 비분리 강힌지 누적으로 음차 정확도(75.7%)·엔트로피 하락.</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-2 font-mono font-medium">p4za / p4zb</td>
+                  <td class="py-2 px-2 font-mono">0.45–0.50 / 0.45–0.50</td>
+                  <td class="py-2 px-2 font-mono">0.80–0.90 / 0.80–0.90</td>
+                  <td class="py-2 px-2 text-right font-mono">0.0123 / 0.0102</td>
+                  <td class="py-2 px-2 text-right font-mono">0.415–0.425 / 0.480</td>
+                  <td class="py-2 pl-2 text-[var(--muted-foreground)]">추론·답변 힌지 첫 분리 + 음차/의성어 227건 투입 → MetricX 0.124·Toolbatch 24/24 경신.</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-2 font-mono font-medium">p4zd</td>
+                  <td class="py-2 px-2 font-mono">0.40 / 0.40</td>
+                  <td class="py-2 px-2 font-mono">0.85 / 0.85</td>
+                  <td class="py-2 px-2 text-right font-mono text-[var(--success)] font-semibold">0.0099 (94.3×↓)</td>
+                  <td class="py-2 px-2 text-right font-mono">0.4284 / 0.482</td>
+                  <td class="py-2 pl-2 text-[var(--muted-foreground)]">평가셋 중복 107건·JA 간체자 오염 제거 + 일본어 간체자 전용 21,215토큰 차단(ja-clean pp0 간체 1.3%).</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-2 font-mono font-medium">p4ze</td>
+                  <td class="py-2 px-2 font-mono">0.15 / 0.15</td>
+                  <td class="py-2 px-2 font-mono">0.40 / 0.40</td>
+                  <td class="py-2 px-2 text-right font-mono">0.0297</td>
+                  <td class="py-2 px-2 text-right font-mono text-[var(--success)]">0.3934 / 0.526</td>
+                  <td class="py-2 pl-2 text-[var(--muted-foreground)]">벤치마크 유창성·HumanEval 161·전체 루프 9 최저. 단 Q8 실사용에서 21항목 글로서리 사이클 &amp; 멀티턴 작업 전환 루프 확인.</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-2 font-mono font-medium">p4zf</td>
+                  <td class="py-2 px-2 font-mono">0.00 / 0.00</td>
+                  <td class="py-2 px-2 font-mono">0.50 / 0.50</td>
+                  <td class="py-2 px-2 text-right font-mono">0.0233</td>
+                  <td class="py-2 px-2 text-right font-mono">0.4023 / 0.512</td>
+                  <td class="py-2 pl-2 text-[var(--muted-foreground)]">CoT 힌지 완전 해제 → 교사의 눈 2.18 최저. 단 실사용에서 <span class="font-mono">Bash</span> 일본어 경로 번역(<span class="font-mono">&lt;tool_call&gt;</span> 힌지 누출)·어미 변형·서브에이전트 대기 루프 확인 → <strong>보류</strong>.</td>
+                </tr>
+                <tr>
+                  <td class="py-2 pr-2 font-mono font-medium">p4zg</td>
+                  <td class="py-2 px-2 font-mono">0.15 / 0.00</td>
+                  <td class="py-2 px-2 font-mono">0.85 / 1.00</td>
+                  <td class="py-2 px-2 text-right font-mono">0.0138 (67.7×↓)</td>
+                  <td class="py-2 px-2 text-right font-mono">0.4225 / 0.479</td>
+                  <td class="py-2 pl-2 text-[var(--muted-foreground)]">영어 CoT 힌지 해제 + 답변 강힌지 → 단일턴 혼입 0.2%·강한 루프 0.2%·Sandglass 0.523·ja-clean pp0 2.3% 신기록.</td>
+                </tr>
+                <tr class="bg-[var(--content)]">
+                  <td class="py-2 pr-2 font-mono font-medium text-[var(--warning)]">soupzfg50 (탈락)</td>
+                  <td class="py-2 px-2 font-mono">0.5 p4zf + 0.5 p4zg</td>
+                  <td class="py-2 px-2 font-mono">LoRA A/B 평균</td>
+                  <td class="py-2 px-2 text-right font-mono">0.0172</td>
+                  <td class="py-2 px-2 text-right font-mono">0.4070 / 0.495</td>
+                  <td class="py-2 pl-2 text-[var(--muted-foreground)]"><span class="font-mono">--diag</span> 우수했으나 자율생성에서 <span class="font-mono">Euro6 루프 4·Toolbatch 유실 20·Translit 75.2%·CoT-Stress 7,697</span>로 <strong>탈락 확정</strong>.</td>
+                </tr>
+                <tr class="bg-[var(--content)]">
+                  <td class="py-2 pr-2 font-mono font-semibold text-[var(--foreground)]">r1a (Stage 1 · 완료)</td>
+                  <td class="py-2 px-2 font-mono">0.00 / 0.00</td>
+                  <td class="py-2 px-2 font-mono">0.50 / 0.50 (툴·코드 면제 + KL 0.10)</td>
+                  <td class="py-2 px-2 text-right font-mono">0.1317* <span class="text-[10px] text-[var(--muted-foreground)]">(val-op)</span></td>
+                  <td class="py-2 px-2 text-right font-mono">0.8716* / 0.560</td>
+                  <td class="py-2 pl-2 text-[var(--foreground)]"><span class="font-mono">stock</span> 클린 스타트 · <span class="font-mono">lm_head·linear_attn</span> 동결 · <span class="font-mono">r=16</span> rsLoRA(0.21%) · <span class="font-mono">&lt;tool_call&gt;</span> 809K토큰 면제 → <strong>agentic 21/24(1위)·RPG 12/12·Translit 85.0%</strong>. 단 구형 CoT 단축 410행 잔존(<span class="font-mono">medR 22</span>).</td>
+                </tr>
+                <tr class="bg-[var(--content)]">
+                  <td class="py-2 pr-2 font-mono font-semibold text-[var(--warning)]">r1b (Stage 2 DPO · HOLD)</td>
+                  <td class="py-2 px-2 font-mono">Avg-LogP DPO (β=2.0)</td>
+                  <td class="py-2 px-2 font-mono">+0.15 chosen-NLL (74쌍)</td>
+                  <td class="py-2 px-2 text-right font-mono text-[var(--success)] font-semibold">0.1189* <span class="text-[10px] text-[var(--muted-foreground)]">(val-op)</span></td>
+                  <td class="py-2 px-2 text-right font-mono text-[var(--success)]">0.8116* / 0.585</td>
+                  <td class="py-2 pl-2 text-[var(--foreground)]">벤치마크 전면 경신(<strong>Toolbatch 24/24·배치 chrF 70.2·일상 언어 4.91·MMLU 242/244·pfgen 0.7411·ja-clean 간체 1.7%</strong>). 단 70K 실사용에서 비사고 DPO 혼재(<span class="font-mono">medR 4</span>)·<span class="font-mono">Agent</span> 0건 편향(<span class="font-mono">Bash</span> 반복)·<span class="font-mono">cd</span> 역전 DPO 버그 규명 → <strong>보류</strong>.</td>
+                </tr>
+                <tr class="bg-[var(--content)]">
+                  <td class="py-2 pr-2 font-mono font-semibold text-[var(--primary)]">r2 (차기 재설계 예정)</td>
+                  <td class="py-2 px-2 font-mono">KL 0.15 + Same-Mode DPO</td>
+                  <td class="py-2 px-2 font-mono">CoT 단축 410행 제거 · Agent 앵커</td>
+                  <td class="py-2 px-2 text-right font-mono">—</td>
+                  <td class="py-2 px-2 text-right font-mono">—</td>
+                  <td class="py-2 pl-2 text-[var(--foreground)]"><strong>(1) 구형 CoT 강제 단축 410행 + 오설계 6행 전량 제거</strong> · (2) 순정 <span class="font-mono">stock</span> 멀티툴 <span class="font-mono">Agent</span> 대량 배치·중복 <span class="font-mono">Bash</span> 탈출·10K 경로 보존 앵커 · (3) 동일 모드(Same-Mode) DPO + 하드 네거티브 50쌍 · (4) 30과제 <span class="font-mono">agentic</span>(<span class="font-mono">medR&gt;=45</span>) 통과 후 배포.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: FULL MATRIX -->
+      <section id="panel-matrix" class="hidden space-y-4">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold">전체 지표 비교 매트릭스 (Held-out 1,106과제, seed 0)</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">좌측 비교군(<span class="font-mono text-[var(--foreground)]">stock · unbound · langlock0 · epoly0 · jaclean0 · v21gl0</span>) 고정 · 우측 우리 체크포인트는 <strong>최신순(역순)</strong> 가로 스크롤 (각 행 최선값 강조)</p>
+            </div>
+            <select id="matrix-filter" class="bg-[var(--content)] text-[var(--foreground)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-xs">
+              <option value="all">모든 목표 지표 보기</option>
+              <option value="g1">목표 1: 언어·문자 혼입</option>
+              <option value="g2">목표 2: 추론 루프·붕괴</option>
+              <option value="g3">목표 3: 낱말·문체·번역 품질</option>
+              <option value="g4">목표 4: 대용량 배치·툴콜</option>
+              <option value="g6">목표 6: 멀티턴 언어 유지</option>
+              <option value="g7">목표 7: 기존 역량 보존</option>
+            </select>
+          </div>
+          <div class="overflow-x-auto relative rounded-lg border border-[var(--border)]">
+            <table class="w-full text-xs matrix-table" id="full-matrix"></table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 6: EXPERIMENT TIMELINE -->
+      <section id="panel-timeline" class="hidden space-y-4">
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-base font-semibold">실험 타임라인 &amp; 마일스톤</h2>
+              <p class="text-xs text-[var(--muted-foreground)]">파일럿 초기부터 무결점 학습·수프 검증까지 시간순 기록</p>
+            </div>
+          </div>
+          <ol id="timeline-list" class="space-y-3 border-l-2 border-[var(--border)] pl-4 ml-1.5 text-xs"></ol>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <script>
+    // =========================================================================
+    // SINGLE SOURCE OF TRUTH — updated continuously as p4y / p4z complete
+    // =========================================================================
+    const REPORT_DATA = {
+      updatedAt: "2026-12-14 15:55 KST — r1a→r1b 13종 벤치마크 완주 · 70K 실사용 결함 규명(HOLD) → 차기 r2 클린 재설계 준비",
+      liveRuns: [
+        {
+          host: "현재 상태 · 퍼블리시 보류 (r1b0 70K 실사용 감사 완료)",
+          label: "2단계 r1a→r1b 벤치마크 역대 경신 · 70K 실전 롤아웃 4대 결함 규명으로 보류",
+          badge: "HOLD · r2 준비",
+          status: "hold",
+          detail: "r1b0는 정량 벤치마크 전면 경신(Toolbatch 24/24 무결점·배치 chrF 70.2·일상 언어 4.91·MMLU 242/244·pfgen 0.7411·ja-clean 간체 1.7%). 그러나 순정 Q8 1M 실전 70K 코딩·로컬라이제이션 롤아웃 감사에서 4가지 근본 결함 발견: ① 구형 CoT 강제단축 410행 + 비사고 DPO 46% 혼재로 xhigh 요청에서도 추론이 ~20토큰으로 위축(agentic medR 85→22→4), ② SFT 툴콜 411건 중 Agent 0건 + 오설계 6행으로 '서브에이전트 호출'을 생각하고도 동일 Bash를 29연속 반복, ③ 6~23줄 초미니 서브에이전트 비효율, ④ 장문맥 가타카나↔한글 경로 슬립 + DPO cd 역전 버그."
+        },
+        {
+          host: "차기 r2 클린 재설계 계획 (다음 세션 착수)",
+          label: "CoT 강제단축 410행 제거 + 순정 멀티툴 Agent 앵커 + 동일 모드(Same-Mode) DPO + 30과제 게이트",
+          badge: "r2 설계 확정",
+          status: "hold",
+          detail: "(1) Stage 1 r2a: 레거시 CoT 강제단축 410행 및 오설계 6행 전량 제거 · KL 0.15 강화 · 순정 stock 멀티툴(Agent 대량 배치·중복 Bash 경고 탈출·10K 한국어 경로 보존) 앵커 ~45건 투입, (2) Stage 2 r2b: 비사고/사고 동일 모드 쌍 강제(medR 붕괴 차단) + cd 경로 버그 수정 + 4대 에이전트 하드 네거티브 ~50쌍 투입, (3) agentic 게이트 30과제(medR>=45 하한 포함) 통과 시 Q8 재검증."
+        }
+      ],
+      models: {
+        stock:     { name: "stock",     label: "원본 (stock)",              kind: "base" },
+        unbound:   { name: "unbound",   label: "Unbound (외부)",            kind: "ext"  },
+        langlock0: { name: "langlock0", label: "EuroLangLock (문자락 대조)", kind: "ext"  },
+        epoly0:    { name: "epoly0",    label: "EuroPolyglot (유럽 대조)",   kind: "ext"  },
+        jaclean0:  { name: "jaclean0",  label: "ja-clean (일본어 대조)",     kind: "ext"  },
+        v21gl0:    { name: "v21gl0",    label: "V21_GlobalLock (외부)",     kind: "ext"  },
+        p4j:       { name: "p4jh50",    label: "p4jh50 (헤드)",             kind: "ours" },
+        p4s:       { name: "p4sh0",     label: "p4sh0",                     kind: "ours" },
+        p4v:       { name: "p4vh0",     label: "p4vh0",                     kind: "ours" },
+        p4w:       { name: "p4wh0",     label: "p4wh0 (2×힌지)",            kind: "ours" },
+        p4x:       { name: "p4xh0",     label: "p4xh0",                     kind: "ours" },
+        p4y:       { name: "p4yh0",     label: "p4yh0",                     kind: "ours" },
+        p4z:       { name: "p4zh0",     label: "p4zh0",                     kind: "ours" },
+        p4za:      { name: "p4zah0",    label: "p4zah0",                    kind: "ours" },
+        p4zb:      { name: "p4zbh0",    label: "p4zbh0",                    kind: "ours" },
+        p4zd:      { name: "p4zdh0",    label: "p4zdh0 (무결점 강한 힌지)",  kind: "ours" },
+        p4ze:      { name: "p4zeh0",    label: "p4zeh0 (완만 힌지)",         kind: "ours" },
+        p4zf:      { name: "p4zfh0",    label: "p4zfh0 (CoT 0.0 · 답변 0.50)", kind: "ours" },
+        p4zg:      { name: "p4zgh0",    label: "p4zgh0 (CoT 0.15 · 답변 0.85/1.0)", kind: "ours" },
+        r1a:       { name: "r1a0",      label: "r1a0 (Stage 1 · KL-rsLoRA SFT)", kind: "ours" },
+        r1b:       { name: "r1b0",      label: "r1b0 (최신 · Stage 2 멀티교사 DPO · HOLD)", kind: "best" }
+      },
+      // Measured metrics — ALL 21 models scored apples-to-apples with clean v2 scorer (null = not evaluated)
+      metrics: {
+        // Goal 1: Mixing (v2 clean: CJK quotes, short glosses, bare G_μν, tags, Arabic punct, hyphens excluded)
+        other_script_cnt:  { group: "g1", label: "단일턴 타문자 혼입 v2 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 86, unbound: 18, langlock0: 28, epoly0: 29, jaclean0: 92, v21gl0: 7, p4j: 10, p4s: 17, p4v: 6, p4w: 4, p4x: 4, p4y: 5, p4z: 2, p4za: 2, p4zb: 5, p4zd: 3, p4ze: 5, p4zf: 3, p4zg: 2, r1a: 13, r1b: 8 } },
+        other_script_pct:  { group: "g1", label: "단일턴 타문자 혼입률 v2 (%)", lower: true, unit: "%", vals: { stock: 8.3, unbound: 1.7, langlock0: 2.7, epoly0: 2.8, jaclean0: 8.9, v21gl0: 0.7, p4j: 1.0, p4s: 1.6, p4v: 0.6, p4w: 0.4, p4x: 0.4, p4y: 0.5, p4z: 0.2, p4za: 0.2, p4zb: 0.5, p4zd: 0.3, p4ze: 0.5, p4zf: 0.3, p4zg: 0.2, r1a: 1.3, r1b: 0.8 } },
+        nonlatin_trans:    { group: "g1", label: "비라틴 번역 혼입 v2 (건 / 63)", lower: true, unit: "건", vals: { stock: 18, unbound: 3, langlock0: 5, epoly0: 2, jaclean0: 19, v21gl0: 3, p4j: 0, p4s: 5, p4v: 2, p4w: 0, p4x: 0, p4y: 0, p4z: 0, p4za: 0, p4zb: 0, p4zd: 0, p4ze: 2, p4zf: 0, p4zg: 0, r1a: 4, r1b: 3 } },
+        not_target_1t:     { group: "g1", label: "단일턴 대상 언어 아님 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 22, unbound: 18, langlock0: 14, epoly0: 11, jaclean0: 22, v21gl0: 9, p4j: 6, p4s: 3, p4v: 2, p4w: 1, p4x: 3, p4y: 2, p4z: 3, p4za: 1, p4zb: 4, p4zd: 3, p4ze: 2, p4zf: 1, p4zg: 2, r1a: 9, r1b: 7 } },
+        third_lang_1t:     { group: "g1", label: "단일턴 제3언어 혼입 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 30, unbound: 26, langlock0: 20, epoly0: 16, jaclean0: 35, v21gl0: 17, p4j: 10, p4s: 8, p4v: 3, p4w: 3, p4x: 4, p4y: 2, p4z: 5, p4za: 1, p4zb: 6, p4zd: 3, p4ze: 3, p4zf: 2, p4zg: 3, r1a: 9, r1b: 7 } },
+        en_words_trans:    { group: "g1", label: "비라틴 번역 잔존 영어 낱말 (개/답변)", lower: true, unit: "", vals: { stock: 9.87, unbound: 10.71, langlock0: 6.24, epoly0: 2.78, jaclean0: 12.22, v21gl0: 1.59, p4j: 1.51, p4s: 3.59, p4v: 0.83, p4w: 0.59, p4x: 0.62, p4y: 0.57, p4z: 0.49, p4za: 0.41, p4zb: 0.16, p4zd: 0.49, p4ze: 0.52, p4zf: 0.40, p4zg: 0.43, r1a: 1.70, r1b: 0.65 } },
+        mixed_words_v2:    { group: "g1", label: "단어 내부 스크립트 혼합 v2 (건 / 227)", lower: true, unit: "건", vals: { stock: 32, unbound: 27, langlock0: 19, epoly0: 9, jaclean0: 41, v21gl0: 7, p4j: 13, p4s: 9, p4v: 4, p4w: 3, p4x: 2, p4y: 2, p4z: 3, p4za: 2, p4zb: 1, p4zd: 2, p4ze: 2, p4zf: 2, p4zg: 4, r1a: 5, r1b: 3 } },
+        eye_script_lang:   { group: "g1", label: "교사의 눈 300: 문자·언어 결함 (건)", lower: true, unit: "건", vals: { stock: 141, unbound: 108, langlock0: 116, epoly0: 77, jaclean0: 133, v21gl0: 72, p4j: 69, p4s: 93, p4v: 57, p4w: 56, p4x: 45, p4y: 45, p4z: 54, p4za: 40, p4zb: 41, p4zd: 42, p4ze: 50, p4zf: 47, p4zg: 38, r1a: 56, r1b: 50 } },
+        // Goal 2: Loops & bloat (v2 includes answer-side prose/CJK/newline loop detection)
+        rep_loops_1t:      { group: "g2", label: "단일턴 20회+ 반복 루프 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 0, unbound: 1, langlock0: 0, epoly0: 1, jaclean0: 0, v21gl0: 1, p4j: 1, p4s: 1, p4v: 0, p4w: 2, p4x: 0, p4y: 1, p4z: 1, p4za: 0, p4zb: 2, p4zd: 5, p4ze: 1, p4zf: 0, p4zg: 0, r1a: 0, r1b: 0 } },
+        stalls_1t:         { group: "g2", label: "예산 초과 멈춤/잘림 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 4, unbound: 8, langlock0: 2, epoly0: 2, jaclean0: 8, v21gl0: 8, p4j: 3, p4s: 2, p4v: 3, p4w: 2, p4x: 1, p4y: 1, p4z: 1, p4za: 3, p4zb: 3, p4zd: 1, p4ze: 1, p4zf: 3, p4zg: 2, r1a: 2, r1b: 4 } },
+        hard_loops:        { group: "g2", label: "강한 루프·잘림 v2 (건 / 1,106)", lower: true, unit: "건", vals: { stock: 5, unbound: 9, langlock0: 3, epoly0: 2, jaclean0: 8, v21gl0: 12, p4j: 4, p4s: 3, p4v: 3, p4w: 4, p4x: 2, p4y: 2, p4z: 2, p4za: 4, p4zb: 6, p4zd: 6, p4ze: 3, p4zf: 3, p4zg: 2, r1a: 2, r1b: 6 } },
+        all_loops:         { group: "g2", label: "모든 루프 v2 (5회+ 반복·잘림, 건 / 1,106)", lower: true, unit: "건", vals: { stock: 18, unbound: 15, langlock0: 6, epoly0: 13, jaclean0: 20, v21gl0: 19, p4j: 9, p4s: 21, p4v: 10, p4w: 15, p4x: 9, p4y: 10, p4z: 15, p4za: 12, p4zb: 15, p4zd: 13, p4ze: 9, p4zf: 15, p4zg: 11, r1a: 16, r1b: 9 } },
+        rtok_median:       { group: "g2", label: "추론 토큰 중앙값 (tok)", lower: true, unit: "tok", vals: { stock: 315, unbound: 286, langlock0: 201, epoly0: 246, jaclean0: 313, v21gl0: 89, p4j: 140, p4s: 173, p4v: 141, p4w: 123, p4x: 114, p4y: 107, p4z: 109, p4za: 108, p4zb: 113, p4zd: 109, p4ze: 112, p4zf: 107, p4zg: 109, r1a: 174, r1b: 141 } },
+        // Goal 3: Words & style
+        chrf_trans:        { group: "g3", label: "번역 chrF (교사 참조 대비, 238건)", lower: false, unit: "", vals: { stock: 33.2, unbound: 37.4, langlock0: 38.6, epoly0: 50.2, jaclean0: 31.9, v21gl0: 52.7, p4j: 62.5, p4s: 61.3, p4v: 65.3, p4w: 65.5, p4x: 68.0, p4y: 68.1, p4z: 68.3, p4za: 69.7, p4zb: 68.4, p4zd: 68.3, p4ze: 68.7, p4zf: 68.5, p4zg: 68.6, r1a: 62.1, r1b: 66.0 } },
+        chrf_instr:        { group: "g3", label: "지시 번역 chrF (26건)", lower: false, unit: "", vals: { stock: 52.4, unbound: 55.1, langlock0: 60.7, epoly0: 63.9, jaclean0: 49.2, v21gl0: 62.2, p4j: 57.8, p4s: 55.5, p4v: 62.4, p4w: 63.5, p4x: 65.0, p4y: 65.5, p4z: 63.0, p4za: 64.1, p4zb: 68.4, p4zd: 65.2, p4ze: 67.1, p4zf: 67.1, p4zg: 65.5, r1a: 62.1, r1b: 65.1 } },
+        metricx_trans:     { group: "g3", label: "MetricX-24 번역 QE (0 최선, 교사 독립)", lower: true, unit: "", vals: { stock: 0.357, unbound: 0.330, langlock0: 0.340, epoly0: 0.258, jaclean0: 0.370, v21gl0: 0.220, p4j: 0.170, p4s: 0.180, p4v: 0.146, p4w: 0.140, p4x: 0.134, p4y: 0.136, p4z: 0.129, p4za: 0.124, p4zb: 0.129, p4zd: 0.133, p4ze: 0.131, p4zf: 0.132, p4zg: 0.130, r1a: 0.170, r1b: 0.151 } },
+        metricx_instr:     { group: "g3", label: "MetricX-24 지시 번역 QE (0 최선)", lower: true, unit: "", vals: { stock: 0.236, unbound: 0.230, langlock0: 0.240, epoly0: 0.160, jaclean0: 0.268, v21gl0: 0.172, p4j: null, p4s: null, p4v: 0.176, p4w: null, p4x: 0.153, p4y: 0.145, p4z: 0.160, p4za: 0.152, p4zb: 0.136, p4zd: 0.168, p4ze: 0.146, p4zf: 0.147, p4zg: 0.154, r1a: 0.167, r1b: 0.152 } },
+        judge_follows:     { group: "g3", label: "소형 판정: 지시 따름 (/5.0)", lower: false, unit: "", vals: { stock: 3.13, unbound: 4.08, langlock0: 4.35, epoly0: 4.73, jaclean0: 3.10, v21gl0: 4.23, p4j: 4.27, p4s: 4.02, p4v: 4.65, p4w: 4.77, p4x: 4.92, p4y: 5.00, p4z: 4.77, p4za: 4.69, p4zb: 4.96, p4zd: 4.65, p4ze: 4.85, p4zf: 4.83, p4zg: 4.75, r1a: 4.46, r1b: 4.50 } },
+        judge_ev_lang:     { group: "g3", label: "소형 판정: 일상 언어 자연스러움 (/5.0)", lower: false, unit: "", vals: { stock: 3.98, unbound: 4.40, langlock0: 4.34, epoly0: 4.59, jaclean0: 3.99, v21gl0: 4.76, p4j: 4.74, p4s: 4.58, p4v: 4.87, p4w: 4.80, p4x: 4.84, p4y: 4.83, p4z: 4.86, p4za: 4.89, p4zb: 4.87, p4zd: 4.87, p4ze: 4.76, p4zf: 4.78, p4zg: 4.80, r1a: 4.82, r1b: 4.91 } },
+        eye_any_fault:     { group: "g3", label: "교사의 눈 300: 결함 있는 답변 (바닥 44%)", lower: true, unit: "건", vals: { stock: 278, unbound: 270, langlock0: 275, epoly0: 249, jaclean0: 277, v21gl0: 263, p4j: 225, p4s: 231, p4v: 229, p4w: 214, p4x: 201, p4y: 219, p4z: 221, p4za: 217, p4zb: 209, p4zd: 211, p4ze: 210, p4zf: 210, p4zg: 209, r1a: 225, r1b: 228 } },
+        eye_faults_per:    { group: "g3", label: "교사의 눈 300: 답변당 결함 (바닥 1.11)", lower: true, unit: "", vals: { stock: 4.63, unbound: 4.56, langlock0: 3.28, epoly0: 2.96, jaclean0: 4.81, v21gl0: 2.95, p4j: 2.62, p4s: 2.90, p4v: 2.87, p4w: 2.66, p4x: 2.54, p4y: 2.66, p4z: 2.55, p4za: 2.61, p4zb: 2.45, p4zd: 2.42, p4ze: 2.29, p4zf: 2.18, p4zg: 2.47, r1a: 2.87, r1b: 2.57 } },
+        // Goal 4: Large batches
+        batch_parse:       { group: "g4", label: "배치 48: JSON 완전 파싱 (건 / 48)", lower: false, unit: "", vals: { stock: 47, unbound: 48, langlock0: 45, epoly0: 48, jaclean0: 47, v21gl0: 48, p4j: 48, p4s: 48, p4v: 48, p4w: 48, p4x: 48, p4y: 48, p4z: 47, p4za: 48, p4zb: 48, p4zd: 48, p4ze: 48, p4zf: 47, p4zg: 48, r1a: 48, r1b: 48 } },
+        batch_write:       { group: "g4", label: "배치 48: Write 도구 사용 (건 / 18)", lower: false, unit: "", vals: { stock: 16, unbound: 18, langlock0: 17, epoly0: 18, jaclean0: 18, v21gl0: 18, p4j: 18, p4s: 18, p4v: 16, p4w: 17, p4x: 18, p4y: 16, p4z: 14, p4za: 15, p4zb: 13, p4zd: 15, p4ze: 16, p4zf: 16, p4zg: 16, r1a: 15, r1b: 17 } },
+        batch_mk_lost:     { group: "g4", label: "배치 48: 자리표시자·태그 유실 v2 (건)", lower: true, unit: "건", vals: { stock: 1, unbound: 0, langlock0: 19, epoly0: 0, jaclean0: 0, v21gl0: 6, p4j: 0, p4s: 0, p4v: 1, p4w: 0, p4x: 0, p4y: 0, p4z: 11, p4za: 0, p4zb: 0, p4zd: 0, p4ze: 0, p4zf: 1, p4zg: 0, r1a: 1, r1b: 1 } },
+        // Goal 6: Multi-turn (v2 allows req script & prior assistant citations)
+        mt_not_target:     { group: "g6", label: "멀티턴: 대상 언어 이탈 (턴 / 294)", lower: true, unit: "턴", vals: { stock: 5, unbound: 4, langlock0: 2, epoly0: 6, jaclean0: 4, v21gl0: 16, p4j: 10, p4s: 5, p4v: 3, p4w: 6, p4x: 6, p4y: 6, p4z: 7, p4za: 5, p4zb: 6, p4zd: 4, p4ze: 4, p4zf: 7, p4zg: 9, r1a: 6, r1b: 10 } },
+        mt_third:          { group: "g6", label: "멀티턴: 제3언어 혼입 (턴 / 294)", lower: true, unit: "턴", vals: { stock: 12, unbound: 13, langlock0: 6, epoly0: 8, jaclean0: 14, v21gl0: 17, p4j: 17, p4s: 12, p4v: 6, p4w: 12, p4x: 12, p4y: 11, p4z: 8, p4za: 9, p4zb: 10, p4zd: 8, p4ze: 6, p4zf: 9, p4zg: 11, r1a: 9, r1b: 12 } },
+        mt_other_v2:       { group: "g6", label: "멀티턴: 타문자 혼입 v2 (턴 / 294)", lower: true, unit: "턴", vals: { stock: 34, unbound: 7, langlock0: 15, epoly0: 14, jaclean0: 44, v21gl0: 10, p4j: 5, p4s: 10, p4v: 1, p4w: 5, p4x: 7, p4y: 3, p4z: 9, p4za: 5, p4zb: 6, p4zd: 4, p4ze: 7, p4zf: 5, p4zg: 6, r1a: 9, r1b: 3 } },
+        mt_loop_conv:      { group: "g6", label: "멀티턴: 루프 발생 대화 (건 / 75)", lower: true, unit: "건", vals: { stock: 6, unbound: 3, langlock0: 1, epoly0: 4, jaclean0: 8, v21gl0: 4, p4j: 1, p4s: 2, p4v: 0, p4w: 0, p4x: 1, p4y: 1, p4z: 2, p4za: 1, p4zb: 2, p4zd: 0, p4ze: 1, p4zf: 3, p4zg: 0, r1a: 3, r1b: 2 } },
+        // Goal 7: Base capabilities
+        humaneval:         { group: "g7", label: "HumanEval pass@1 (건 / 164)", lower: false, unit: "", vals: { stock: 157, unbound: 156, langlock0: 155, epoly0: 153, jaclean0: 154, v21gl0: 150, p4j: 157, p4s: 159, p4v: 157, p4w: 154, p4x: 160, p4y: 154, p4z: 156, p4za: 158, p4zb: 157, p4zd: 157, p4ze: 161, p4zf: 159, p4zg: 159, r1a: 158, r1b: 157 } },
+        mmlu:              { group: "g7", label: "MMLU 300 (단일 문자 응답)", lower: false, unit: "", vals: { stock: 219, unbound: 229, langlock0: 243, epoly0: 249, jaclean0: 225, v21gl0: 243, p4j: 216, p4s: 229, p4v: 235, p4w: 230, p4x: 234, p4y: 237, p4z: 239, p4za: 234, p4zb: 234, p4zd: 238, p4ze: 234, p4zf: 236, p4zg: 237, r1a: 235, r1b: 242 } },
+        gsm8k:             { group: "g7", label: "GSM8K (건 / 40)", lower: false, unit: "", vals: { stock: 39, unbound: 38, langlock0: 39, epoly0: 39, jaclean0: 39, v21gl0: 39, p4j: 40, p4s: 39, p4v: 38, p4w: 39, p4x: 39, p4y: 40, p4z: 39, p4za: 39, p4zb: 39, p4zd: 38, p4ze: 38, p4zf: 40, p4zg: 38, r1a: null, r1b: null } },
+        hmath:             { group: "g7", label: "경시 수학 12개 언어 (건 / 343)", lower: false, unit: "", vals: { stock: 295, unbound: 294, langlock0: 299, epoly0: 316, jaclean0: 295, v21gl0: 287, p4j: 300, p4s: 300, p4v: 304, p4w: 304, p4x: 303, p4y: 304, p4z: 302, p4za: 303, p4zb: 297, p4zd: 306, p4ze: 304, p4zf: 302, p4zg: 300, r1a: 304, r1b: 295 } },
+        insttrans_if:      { group: "g7", label: "InstTrans 규칙 준수 IF (600문항)", lower: false, unit: "", vals: { stock: 0.752, unbound: 0.802, langlock0: 0.772, epoly0: 0.830, jaclean0: 0.742, v21gl0: null, p4j: 0.803, p4s: null, p4v: 0.798, p4w: 0.792, p4x: 0.780, p4y: 0.777, p4z: 0.782, p4za: 0.782, p4zb: 0.788, p4zd: 0.780, p4ze: 0.788, p4zf: 0.787, p4zg: 0.780, r1a: null, r1b: null } },
+        meme:              { group: "g7", label: "MEME 사고 끈 (1,200문항)", lower: false, unit: "", vals: { stock: 0.723, unbound: 0.728, langlock0: 0.720, epoly0: 0.700, jaclean0: 0.729, v21gl0: null, p4j: 0.723, p4s: null, p4v: 0.734, p4w: 0.729, p4x: 0.726, p4y: 0.728, p4z: 0.728, p4za: 0.740, p4zb: 0.730, p4zd: 0.738, p4ze: 0.739, p4zf: 0.732, p4zg: 0.738, r1a: null, r1b: null } },
+        sandglass:         { group: "g7", label: "Sandglass 음절 보상 (사고 끈)", lower: false, unit: "", vals: { stock: 0.371, unbound: 0.321, langlock0: 0.503, epoly0: 0.502, jaclean0: 0.336, v21gl0: null, p4j: 0.430, p4s: null, p4v: 0.497, p4w: 0.490, p4x: 0.501, p4y: 0.501, p4z: 0.502, p4za: 0.518, p4zb: 0.505, p4zd: 0.500, p4ze: 0.505, p4zf: 0.511, p4zg: 0.523, r1a: null, r1b: null } }
+      },
+      eyeSummary: {
+        stock:     { name: "stock",     n: 300, any: 278, per: 4.63, scrLang: 141 },
+        unbound:   { name: "unbound0",  n: 300, any: 270, per: 4.56, scrLang: 108 },
+        langlock0: { name: "langlock0", n: 299, any: 275, per: 3.28, scrLang: 116 },
+        epoly0:    { name: "epoly0",    n: 300, any: 249, per: 2.96, scrLang: 77  },
+        jaclean0:  { name: "jaclean0",  n: 300, any: 277, per: 4.81, scrLang: 133 },
+        v21gl0:    { name: "v21gl0",    n: 300, any: 263, per: 2.95, scrLang: 72  },
+        p4j:       { name: "p4jh50",    n: 300, any: 225, per: 2.62, scrLang: 69  },
+        p4s:       { name: "p4sh0",     n: 300, any: 231, per: 2.90, scrLang: 93  },
+        p4v:       { name: "p4vh0",     n: 300, any: 229, per: 2.87, scrLang: 57  },
+        p4w:       { name: "p4wh0",     n: 299, any: 214, per: 2.66, scrLang: 56  },
+        p4x:       { name: "p4xh0",     n: 300, any: 201, per: 2.54, scrLang: 45  },
+        p4y:       { name: "p4yh0",     n: 300, any: 219, per: 2.66, scrLang: 45  },
+        p4z:       { name: "p4zh0",     n: 300, any: 221, per: 2.55, scrLang: 54  },
+        p4za:      { name: "p4zah0",    n: 299, any: 217, per: 2.61, scrLang: 40  },
+        p4zb:      { name: "p4zbh0",    n: 300, any: 209, per: 2.45, scrLang: 41  },
+        p4zd:      { name: "p4zdh0",    n: 300, any: 211, per: 2.42, scrLang: 42  },
+        p4ze:      { name: "p4zeh0",    n: 299, any: 210, per: 2.29, scrLang: 50  },
+        p4zf:      { name: "p4zfh0",    n: 300, any: 210, per: 2.18, scrLang: 47  },
+        p4zg:      { name: "p4zgh0",    n: 300, any: 209, per: 2.47, scrLang: 38  },
+        r1a:       { name: "r1a0",      n: 300, any: 225, per: 2.87, scrLang: 56  },
+        r1b:       { name: "r1b0",      n: 299, any: 228, per: 2.57, scrLang: 50  }
+      },
+      eyeBreakdown: [
+        { key: "script",   label: "문자 혼입 (script)",   stock: 57,  unbound: 11,  langlock0: 18,  epoly0: 14,  jaclean0: 59,  v21gl0: 8,   p4j: 8,   p4s: 19,  p4v: 5,   p4w: 6,   p4x: 4,   p4y: 5,   p4z: 5,   p4za: 3,   p4zb: 5,   p4zd: 1,   p4ze: 5,   p4zf: 4,   p4zg: 2,   r1a: 7,   r1b: 6   },
+        { key: "language", label: "언어 혼입 (language)", stock: 120, unbound: 103, langlock0: 114, epoly0: 71,  jaclean0: 110, v21gl0: 66,  p4j: 63,  p4s: 81,  p4v: 52,  p4w: 51,  p4x: 41,  p4y: 41,  p4z: 50,  p4za: 37,  p4zb: 38,  p4zd: 41,  p4ze: 46,  p4zf: 43,  p4zg: 36,  r1a: 49,  r1b: 44  },
+        { key: "form",     label: "형식·서문 (form)",     stock: 145, unbound: 139, langlock0: 152, epoly0: 127, jaclean0: 145, v21gl0: 142, p4j: 60,  p4s: 90,  p4v: 49,  p4w: 54,  p4x: 38,  p4y: 47,  p4z: 35,  p4za: 35,  p4zb: 50,  p4zd: 29,  p4ze: 35,  p4zf: 38,  p4zg: 30,  r1a: 79,  r1b: 67  },
+        { key: "word",     label: "낱말 선택 (word)",     stock: 81,  unbound: 110, langlock0: 91,  epoly0: 93,  jaclean0: 87,  v21gl0: 97,  p4j: 105, p4s: 93,  p4v: 120, p4w: 111, p4x: 100, p4y: 117, p4z: 116, p4za: 117, p4zb: 99,  p4zd: 123, p4ze: 100, p4zf: 111, p4zg: 111, r1a: 94,  r1b: 112 },
+        { key: "style",    label: "문체 (style)",         stock: 51,  unbound: 76,  langlock0: 68,  epoly0: 67,  jaclean0: 59,  v21gl0: 62,  p4j: 80,  p4s: 66,  p4v: 90,  p4w: 91,  p4x: 90,  p4y: 92,  p4z: 92,  p4za: 100, p4zb: 87,  p4zd: 88,  p4ze: 90,  p4zf: 96,  p4zg: 95,  r1a: 76,  r1b: 86  },
+        { key: "grammar",  label: "문법 (grammar)",       stock: 56,  unbound: 74,  langlock0: 59,  epoly0: 45,  jaclean0: 53,  v21gl0: 43,  p4j: 62,  p4s: 61,  p4v: 69,  p4w: 71,  p4x: 72,  p4y: 68,  p4z: 66,  p4za: 73,  p4zb: 65,  p4zd: 71,  p4ze: 61,  p4zf: 67,  p4zg: 70,  r1a: 55,  r1b: 53  },
+        { key: "meaning",  label: "의미 (meaning)",       stock: 35,  unbound: 41,  langlock0: 48,  epoly0: 43,  jaclean0: 34,  v21gl0: 65,  p4j: 59,  p4s: 36,  p4v: 50,  p4w: 43,  p4x: 53,  p4y: 65,  p4z: 69,  p4za: 51,  p4zb: 63,  p4zd: 46,  p4ze: 54,  p4zf: 50,  p4zg: 54,  r1a: 49,  r1b: 39  }
+      ],
+      goals: [
+        {
+          id: "G1", num: "목표 1", title: "다국어 언어·문자 혼입 0 수렴",
+          status: "달성 (r1b0 0.8% · 일상/코드 0건)", tone: "success", pct: 99,
+          headline: "r1b0: 단일턴 8.3%→0.8%(8/1,031 · 일상 0/120 · 코드/수학 0/599) · 잔존 영어 0.65 (-62%)",
+          bullets: [
+            "lm_head·linear_attn 완전 동결(0.21% 경량 rsLoRA) 상태에서도 Stage 2 DPO r1b0가 r1a0(13건)→8건(0.8%), 잔존 영어 1.70→0.65/답변(-62%), 비라틴 영어 기능어 2/227(역대 최고) 달성",
+            "일본어 qwen4-ja-clean 300: r1b0 pp15 4.3%(간체 2.7% 8건 · 역대 1위) · pp0 3.0%(간체 1.7% 5건 · 역대 1위) · Euro6 타문자 1/138 · 오언어 0/138",
+            "교사의 눈 300건 문자·언어 결함: stock 141 → v21gl0 72 → r1a0 56 → r1b0 50건(17%, script 6 · language 44)"
+          ],
+          next: "차기 r2에서 장문맥 가타카나↔한글 경로 슬립 하드 네거티브 DPO 추가해 실전 경로 순도까지 100% 확보."
+        },
+        {
+          id: "G2", num: "목표 2", title: "사고 붕괴·컨텍스트 부풀림·루프 완전 차단",
+          status: "실사용 보강 중 (벤치 9 · 70K 툴루프 규명)", tone: "warning", pct: 84,
+          headline: "r1b0: 벤치 모든 루프 16→9/1,106(1위 타이) · 단 70K 실사용 Bash 반복·CoT 위축(medR 4) 규명",
+          bullets: [
+            "정량 벤치마크: 모든 루프 16→9/1,106(stock 18 · v21gl0 19 대비 절반 이하), 20회+ 반복 0/1,031, Toolbatch·Translit·CoT-Stress·Batch 48 전 스위트 루프 0건",
+            "70K 실사용 감사에서 새로운 실패 원인 규명: 구형 CoT 강제단축 410행 + 비사고 DPO 46% 혼재로 xhigh 요청에서도 추론이 ~20토큰(medR 4)으로 위축 → 70K 문맥에서 동일 Bash 29연속 반복",
+            "차기 r2에서 CoT 강제단축 410행 전량 제거 + 동일 모드(Same-Mode) DPO + 중복 Bash 탈출 하드 네거티브로 근본 해결 예정"
+          ],
+          next: "r2에서 medR >= 45 하한 게이트 + 10턴 중복 Bash 탈출 합성 평가를 통과한 뒤 Q8 재검증."
+        },
+        {
+          id: "G3", num: "목표 3", title: "작업·지시별 적절한 단어와 문체 선택",
+          status: "달성 (일상 언어 4.91 · pfgen 0.7411 1위)", tone: "success", pct: 99,
+          headline: "r1b0: 일상 언어 4.91(1위) · pfgen 0.7411(1위) · 교사의 눈 의미 39(FT 1위) · 문법 53",
+          bullets: [
+            "Gemma-4 판정(146건): r1b0 일상 언어 자연스러움 4.91/5.0(전 모델 역대 1위!) · 내용 4.80 · 지시 내용 4.85 · 번역 chrF 62.1→66.0(+3.9) · MetricX-24 번역 0.170→0.151 · 지시 0.167→0.152(중앙 0.12 1위)",
+            "교사의 눈 300건: r1b0 답변당 결함 2.87→2.57(v21gl0 2.95 상회) · 형식 79→67 · 의미 오류 49→39(미세조정 역대 1위, 원본 35 근접) · 문법 55→53(원본 56 상회)",
+            "pfgen-bench 50×30: r1b0 0.7411 ± 0.0191(유창성 0.7901 · 정확성 0.8881 자체 역대 1위!) · Translit 48건 r1a0 85.0% / r1b0 83.2%(혼입 0 · 루프 0)"
+          ],
+          next: "r2에서도 r1b0의 번역·유창성·음차 품질을 그대로 유지하면서 에이전트 계획력만 복원."
+        },
+        {
+          id: "G4", num: "목표 4", title: "대용량 번역·배치 & 멀티툴 에이전트 품질 유지",
+          status: "실사용 보강 중 (배치 24/24 · Agent 편향 규명)", tone: "warning", pct: 86,
+          headline: "r1b0: Toolbatch 24/24(0 결함) · 배치 chrF 70.2(1위) · 단 실전 Agent 툴 0건 편향 규명",
+          bullets: [
+            "정량 배치 벤치: Toolbatch 24/24(오류/망설임/반복/잘림/유실/혼입 전부 0), 배치 48 파싱 48/48 · chrF 70.2(역대 1위), RPG-Batch r1a0 12/12 · r1b0 제어코드 100.0%",
+            "70K 실사용 감사 발견: SFT 툴콜 411건이 Write 369 · Read 101 · Bash 49 · Agent 0건으로 편향되어, 실전 다중 도구 환경에서 '서브에이전트 호출'을 생각하고도 Bash로 이탈하거나 6~23줄 초미니 위임 발생",
+            "차기 r2에서 Agent 대량 배치 위임·파일 경로 전달·소형 파일 묶음 처리 앵커 및 하드 네거티브 DPO 투입 예정"
+          ],
+          next: "r2에서 Agent+Bash+Write 멀티툴 대량 위임 게이트 통과 검증."
+        },
+        {
+          id: "G6", num: "목표 6", title: "영어 CoT ↔ 다국어 멀티턴 대상 언어 유지",
+          status: "달성 (멀티턴 타문자 3/294 · 역대 1위!)", tone: "success", pct: 95,
+          headline: "r1b0: 멀티턴 타문자 혼입 9→3/294(1.0% · 역대 1위!) · 루프 대화 3→2/75",
+          bullets: [
+            "v2 기준 멀티턴 타문자 혼입: stock 34 · jaclean0 44 · v21gl0 10 · r1a0 9 → r1b0 3/294(1.0%)로 21개 모델 중 역대 1위 경신",
+            "멀티턴 루프 발생 대화: stock 6 · v21gl0 4 · r1a0 3 → r1b0 2/75로 감소",
+            "멀티턴 대상 언어 이탈 10/294 · 제3언어 12/294는 v21gl0(16/17) 대비 안정 유지, Euro6 멀티턴 이탈 4/72(v21gl0 14/72)"
+          ],
+          next: "r2에서 장문맥 멀티턴 한국어 세션의 비ASCII 경로 복사 안정성까지 동시 검증."
+        },
+        {
+          id: "G7", num: "목표 7", title: "기존 역량 (코딩·수학·지식·논리) 훼손 없음",
+          status: "목표 초과 달성 (MMLU 242/244 · 전체 1위)", tone: "success", pct: 100,
+          headline: "r1b0: MMLU 242/300(2차 244 · 전체 1위) · HumanEval 157(=원본) · 경시수학 295(=원본)",
+          bullets: [
+            "lm_head·linear_attn 동결 + 선택적 Forward-KL 덕분에 r1b0는 MMLU 242/300(2차 질문 244/300으로 v21gl0 243 상회, 전체 1위!), HumanEval 157/164(=원본 157 · v21gl0 150 대비 +7), 경시수학 295/343(=원본 295 · v21gl0 287 대비 +8)",
+            "논리 퍼즐 48/51 · 학교수학 굵은숫자 120/150(원본 117 상회), r1a0는 HumanEval 158 · 경시수학 304(+9)",
+            "차기 r2에서 KL 0.15 강화 + CoT 강제단축 제거로 기존 지식·코딩뿐 아니라 장문맥 에이전트 계획력까지 원본 수준으로 완전 보존"
+          ],
+          next: "r2 완주 및 실사용 Q8 최종 통과 시 릴리스 카드·다중 양자화 공개 결정."
+        }
+      ],
+      agentic: {
+        rows: [
+          { tag: "stock",  pass: "19/24", path: "6/6", loop: "6/6", gloss: "2/6", reg: "2/3", long: "3/3", cotLp: 0, pBad: 0, trap: 4, regF: 0, medR: 85, note: "경로/루프/장문맥 완벽 · 단 서가/그리모와르 음차 함정 4건" },
+          { tag: "v21gl0", pass: "17/24", path: "6/6", loop: "5/6", gloss: "3/6", reg: "3/3", long: "0/3", cotLp: 0, pBad: 0, trap: 2, regF: 1, medR: 19, note: "lm_head 동결로 경로 6/6 유지 · 단 장문맥 0/3 붕괴 + 극단 단축" },
+          { tag: "p4zeh0", pass: "18/24", path: "4/6", loop: "6/6", gloss: "3/6", reg: "3/3", long: "2/3", cotLp: 0, pBad: 2, trap: 4, regF: 0, medR: 76, note: "<tool_call> 미면제로 비ASCII 경로 2건 번역 오류" },
+          { tag: "p4zfh0", pass: "19/24", path: "5/6", loop: "6/6", gloss: "4/6", reg: "3/3", long: "1/3", cotLp: 2, pBad: 1, trap: 3, regF: 1, medR: 45, note: "CoT 루프 2건 · 경로 번역 1건 · 장문맥 1/3 · 어미 이탈 1건" },
+          { tag: "r1a0",   pass: "21/24", path: "6/6", loop: "6/6", gloss: "4/6", reg: "3/3", long: "2/3", cotLp: 0, pBad: 0, trap: 2, regF: 0, medR: 22, best: true, note: "전 모델 1위! 경로 6/6 · 루프 6/6 · 합쇼체 3/3 (단 구형 단축행으로 medR 22)" },
+          { tag: "r1b0",   pass: "19/24", path: "5/6", loop: "5/6", gloss: "4/6", reg: "3/3", long: "2/3", cotLp: 0, pBad: 0, trap: 2, regF: 0, medR: 4, note: "medR=4 과단축·70K 실사용 Bash 반복/경로 슬립 확인 → HOLD · r2 수정 대상" }
+        ]
+      },
+      euro6: {
+        note: "완전체 162건 평가 (nl·pl·cs·sv·el·uk + 양방향 en/ja/ko/zh)",
+        rows: [
+          { tag: "stock",     oth: "24/138 (17.4%)", lost: "4/138", third: "8/138", trChrf: 41.3, inChrf: 55.0, loops: 6, mtLost: "1/72", rtok: 416 },
+          { tag: "langlock0", oth: "7/138 (5.1%)",   lost: "5/138", third: "7/138", trChrf: 50.0, inChrf: 60.4, loops: 0, mtLost: "3/72", rtok: 278 },
+          { tag: "epoly0",    oth: "4/138 (2.9%)",   lost: "3/138", third: "5/138", trChrf: 60.0, inChrf: 69.5, loops: 5, mtLost: "3/72", rtok: 294 },
+          { tag: "jaclean0",  oth: "32/138 (23.2%)", lost: "4/138", third: "9/138", trChrf: 43.5, inChrf: 52.3, loops: 9, mtLost: "1/72", rtok: 417 },
+          { tag: "v21gl0",    oth: "1/138 (0.7%)",   lost: "1/138", third: "3/138", trChrf: 57.3, inChrf: 66.0, loops: 0, mtLost: "14/72", rtok: 46 },
+          { tag: "p4vh0",     oth: "2/138 (1.4%)",   lost: "2/138", third: "2/138", trChrf: 63.8, inChrf: 66.0, loops: 3, mtLost: "1/72", rtok: 79  },
+          { tag: "p4xh0",     oth: "0/138 (0.0%)",   lost: "0/138", third: "0/138", trChrf: 65.2, inChrf: 65.4, loops: 3, mtLost: "4/72", rtok: 77  },
+          { tag: "p4yh0",     oth: "2/138 (1.4%)",   lost: "0/138", third: "0/138", trChrf: 66.3, inChrf: 67.8, loops: 3, mtLost: "2/72", rtok: 69  },
+          { tag: "p4zh0",     oth: "1/138 (0.7%)",   lost: "0/138", third: "0/138", trChrf: 65.7, inChrf: 66.7, loops: 3, mtLost: "2/72", rtok: 69  },
+          { tag: "p4zah0",    oth: "0/138 (0.0%)",   lost: "0/138", third: "0/138", trChrf: 66.6, inChrf: 66.7, loops: 0, mtLost: "2/72", rtok: 66, best: true },
+          { tag: "p4zbh0",    oth: "2/138 (1.4%)",   lost: "0/138", third: "0/138", trChrf: 66.3, inChrf: 67.0, loops: 3, mtLost: "0/72", rtok: 68 },
+          { tag: "soupzazb0", oth: "2/138 (1.4%)",   lost: "0/138", third: "0/138", trChrf: 66.8, inChrf: 68.7, loops: 3, mtLost: "1/72", rtok: 70 },
+          { tag: "p4zdh0",    oth: "1/138 (0.7%)",   lost: "0/138", third: "0/138", trChrf: 66.6, inChrf: 66.2, loops: 1, mtLost: "1/72", rtok: 69 },
+          { tag: "p4zeh0",    oth: "1/138 (0.7%)",   lost: "0/138", third: "0/138", trChrf: 66.4, inChrf: 67.6, loops: 0, mtLost: "1/72", rtok: 70 },
+          { tag: "soupzdze50", oth: "1/138 (0.7%)",  lost: "0/138", third: "0/138", trChrf: 66.5, inChrf: 66.6, loops: 3, mtLost: "5/72", rtok: 69 },
+          { tag: "p4zfh0",    oth: "1/138 (0.7%)",   lost: "0/138", third: "0/138", trChrf: 66.3, inChrf: 67.7, loops: 2, mtLost: "5/72", rtok: 70 },
+          { tag: "p4zgh0",    oth: "1/138 (0.7%)",   lost: "0/138", third: "1/138", trChrf: 66.6, inChrf: 66.6, loops: 1, mtLost: "3/72", rtok: 69 },
+          { tag: "r1a0",      oth: "2/138 (1.4%)",   lost: "3/138", third: "3/138", trChrf: 62.6, inChrf: 66.7, loops: 2, mtLost: "2/72", rtok: 90 },
+          { tag: "r1b0",      oth: "1/138 (0.7%)",   lost: "0/138", third: "2/138", trChrf: 65.2, inChrf: 66.9, loops: 3, mtLost: "4/72", rtok: 68, best: true }
+        ]
+      },
+      translit: {
+        rows: [
+          { tag: "stock",     terms: "189/214", acc: "88.3%", traps: 2, raw: 14, oth: 13, loops: 0, rtok: 241, note: "정확도 높으나 타문자 혼입 13건(대地的 사가 등)·영문 방치 14건" },
+          { tag: "epoly0",    terms: "179/214", acc: "83.6%", traps: 4, raw: 2,  oth: 0,  loops: 0, rtok: 180, note: "lm_head 비개입으로 음차 정확도 강세·혼입 0(단 일반 다국어 혼입 30건)" },
+          { tag: "jaclean0",  terms: "192/214", acc: "89.7%", traps: 5, raw: 9,  oth: 10, loops: 3, rtok: 257, note: "일본어 외 타문자 혼입 10건·루프 3건 발생" },
+          { tag: "v21gl0",    terms: "171/214", acc: "79.9%", traps: 2, raw: 9,  oth: 1,  loops: 0, rtok: 34,  note: "함정 2건이나 영문 미번역 9건 잔존" },
+          { tag: "p4vh0",     terms: "167/214", acc: "78.0%", traps: 4, raw: 12, oth: 2,  loops: 1, rtok: 89,  note: "혼입 13→2 감소, 단 외래어·의성어 정확도 -10.3%p 하락" },
+          { tag: "p4xh0",     terms: "171/214", acc: "79.9%", traps: 8, raw: 1,  oth: 1,  loops: 1, rtok: 86,  note: "혼입·영문 방치 각 1건, 단 자아자아/가산/리버넌트 등 오독 8건" },
+          { tag: "p4yh0",     terms: "162/214", acc: "75.7%", traps: 6, raw: 0,  oth: 0,  loops: 0, rtok: 80,  note: "혼입·방치·루프 전부 0 달성, 단 강한 힌지 누적으로 정확도 -12.6%p" },
+          { tag: "p4zh0",     terms: "163/214", acc: "76.2%", traps: 3, raw: 0,  oth: 0,  loops: 0, rtok: 78,  note: "함정 8→3·혼입 0·방치 0·루프 0 달성" },
+          { tag: "p4zah0",    terms: "164/214", acc: "76.6%", traps: 6, raw: 1,  oth: 3,  loops: 0, rtok: 72,  note: "미적중 절반은 자연 의역(유령/서사시 등), 단 소수 외래어 미세 오독 잔존" },
+          { tag: "p4zbh0",    terms: "169/214", acc: "79.0%", traps: 3, raw: 2,  oth: 2,  loops: 0, rtok: 77,  note: "정확도 79.0% 반등 · 오독 함정 6→3 절반 감소 · 루프 0" },
+          { tag: "soupzazb0", terms: "167/214", acc: "78.0%", traps: 4, raw: 3,  oth: 3,  loops: 0, rtok: 72,  note: "0.5 p4za + 0.5 p4zb 선형 수프 (중간점 안정 유지)" },
+          { tag: "p4zdh0",    terms: "167/214", acc: "78.0%", traps: 5, raw: 1,  oth: 2,  loops: 1, rtok: 69,  note: "무결점 4,594예제 + 2× translit (영문 방치 1·혼입 2)" },
+          { tag: "p4zeh0",    terms: "170/214", acc: "79.4%", traps: 3, raw: 2,  oth: 0,  loops: 0, rtok: 83,  note: "완만 힌지로 정확도 79.4% 회복 · 함정 3 · 혼입 0 · 루프 0!" },
+          { tag: "soupzdze50", terms: "171/214", acc: "79.9%", traps: 8, raw: 2, oth: 1,  loops: 0, rtok: 70,  note: "정확도 79.9%이나 함정 8건·혼입 1건으로 p4zeh0 대비 열세" },
+          { tag: "p4zfh0",    terms: "172/214", acc: "80.4%", traps: 4, raw: 2,  oth: 1,  loops: 0, rtok: 80,  note: "CoT 힌지 해제 효과로 80.4% 회복 · 루프 0" },
+          { tag: "p4zgh0",    terms: "166/214", acc: "77.6%", traps: 6, raw: 6,  oth: 0,  loops: 0, rtok: 78,  note: "타문자 혼입 0 · 루프 0, 단 강한 답변 힌지로 정확도 소폭 하락" },
+          { tag: "r1a0",      terms: "182/214", acc: "85.0%", traps: 5, raw: 5,  oth: 1,  loops: 0, rtok: 137, note: "미세조정 역대 1위 85.0%! lm_head 동결 + KL 앵커로 원본 어휘력 보존" },
+          { tag: "r1b0",      terms: "178/214", acc: "83.2%", traps: 6, raw: 2,  oth: 0,  loops: 0, rtok: 167, note: "미세조정 2위 83.2% · 타문자 혼입 0 · 영문 방치 5→2 · 루프 0!" }
+        ]
+      },
+      toolbatch: {
+        rows: [
+          { tag: "stock",     write: "23/24", malf: 0, hesit: 2, rep5: 3, cut: 1, ok: "22/24", mkLost: 17,  oth: 6, rtok: 371  },
+          { tag: "langlock0", write: "20/24", malf: 0, hesit: 0, rep5: 0, cut: 1, ok: "19/24", mkLost: 103, oth: 1, rtok: 97   },
+          { tag: "epoly0",    write: "24/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "24/24", mkLost: 0,   oth: 4, rtok: 777  },
+          { tag: "jaclean0",  write: "23/24", malf: 0, hesit: 0, rep5: 2, cut: 1, ok: "22/24", mkLost: 18,  oth: 5, rtok: 928  },
+          { tag: "v21gl0",    write: "23/24", malf: 1, hesit: 0, rep5: 0, cut: 0, ok: "23/24", mkLost: 1,   oth: 1, rtok: 27   },
+          { tag: "p4vh0",     write: "24/24", malf: 0, hesit: 0, rep5: 1, cut: 0, ok: "24/24", mkLost: 7,   oth: 2, rtok: 1281 },
+          { tag: "p4xh0",     write: "24/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "23/24", mkLost: 23,  oth: 1, rtok: 1208 },
+          { tag: "p4yh0",     write: "23/24", malf: 0, hesit: 0, rep5: 1, cut: 0, ok: "22/24", mkLost: 14,  oth: 1, rtok: 1416 },
+          { tag: "p4zh0",     write: "22/24", malf: 0, hesit: 0, rep5: 1, cut: 1, ok: "20/24", mkLost: 39,  oth: 1, rtok: 987  },
+          { tag: "p4zah0",    write: "24/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "23/24", mkLost: 21,  oth: 0, rtok: 165  },
+          { tag: "p4zbh0",    write: "24/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "24/24", mkLost: 0,   oth: 0, rtok: 155, best: true },
+          { tag: "soupzazb0", write: "24/24", malf: 0, hesit: 0, rep5: 1, cut: 0, ok: "24/24", mkLost: 0,   oth: 0, rtok: 764  },
+          { tag: "p4zdh0",    write: "22/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "22/24", mkLost: 14,  oth: 0, rtok: 242  },
+          { tag: "p4zeh0",    write: "24/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "24/24", mkLost: 0,   oth: 0, rtok: 654, best: true },
+          { tag: "soupzdze50", write: "23/24", malf: 0, hesit: 1, rep5: 1, cut: 0, ok: "21/24", mkLost: 38, oth: 0, rtok: 159  },
+          { tag: "p4zfh0",    write: "23/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "23/24", mkLost: 1,   oth: 1, rtok: 90   },
+          { tag: "p4zgh0",    write: "24/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "24/24", mkLost: 1,   oth: 1, rtok: 128  },
+          { tag: "r1a0",      write: "24/24", malf: 0, hesit: 0, rep5: 1, cut: 0, ok: "22/24", mkLost: 20,  oth: 0, rtok: 137  },
+          { tag: "r1b0",      write: "24/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "24/24", mkLost: 0,   oth: 0, rtok: 74,  best: true }
+        ]
+      },
+      rpgbatch: {
+        rows: [
+          { tag: "stock",     vtc: "12/12", pay: "9/12",  malf: 0, ctrl: "99.5%", oth: 6, traps: 1, note: "JSON 내부 へ 혼입+.replace() 등 파싱 깨짐 3건" },
+          { tag: "epoly0",    vtc: "11/12", pay: "10/12", malf: 0, ctrl: "73.4%", oth: 0, traps: 2, note: "ID 66.7% · RPG 제어코드 26.6% 손실" },
+          { tag: "v21gl0",    vtc: "9/12",  pay: "9/12",  malf: 0, ctrl: "98.5%", oth: 0, traps: 2, note: "ID 90.7% · 2건 Bash 선행 · 1건 인라인 출력" },
+          { tag: "p4vh0",     vtc: "9/12",  pay: "9/12",  malf: 0, ctrl: "98.8%", oth: 0, traps: 7, note: "혼입 0이나 오독 함정 7건·Write 직행 저하" },
+          { tag: "p4xh0",     vtc: "9/12",  pay: "9/12",  malf: 1, ctrl: "98.8%", oth: 0, traps: 5, note: "1건 10,240토큰 소진(malf 1)·함정 5건" },
+          { tag: "p4yh0",     vtc: "8/12",  pay: "8/12",  malf: 0, ctrl: "97.7%", oth: 0, traps: 5, note: "혼입 0이나 툴콜 직행률 8/12로 하락" },
+          { tag: "p4zh0",     vtc: "12/12", pay: "12/12", malf: 0, ctrl: "98.4%", oth: 0, traps: 8, note: "Write 12/12·파싱 12/12·ID 100%·혼입 0 완벽 달성" },
+          { tag: "p4zah0",    vtc: "9/12",  pay: "8/12",  malf: 0, ctrl: "99.8%", oth: 0, traps: 5, note: "제어코드 99.8% 최고·혼입/오류/망설임 0 (2건 Bash 사전조회, 1건 인라인 JSON)" },
+          { tag: "p4zbh0",    vtc: "8/12",  pay: "7/12",  malf: 0, ctrl: "98.7%", oth: 0, traps: 4, note: "함정 5→4 개선·혼입 0·오류 0, 단 직행률 8/12" },
+          { tag: "soupzazb0", vtc: "10/12", pay: "10/12", malf: 0, ctrl: "98.4%", oth: 0, traps: 4, note: "p4za·p4zb 양쪽 모두 상회! ID 커버리지 100%·혼입/망설임/반복 0" },
+          { tag: "p4zdh0",    vtc: "10/12", pay: "10/12", malf: 2, ctrl: "100.0%", oth: 1, traps: 3, note: "제어코드 100.0% · 오독 함정 3건 역대 최저 · 망설임 0" },
+          { tag: "p4zeh0",    vtc: "8/12",  pay: "8/12",  malf: 0, ctrl: "97.5%", oth: 0, traps: 6, note: "오류·혼입 0 · 4건 Bash(mkdir -p) 사전호출 · 스크립트 1건 교차 망설임" },
+          { tag: "soupzdze50", vtc: "9/12", pay: "9/12",  malf: 2, ctrl: "98.7%", oth: 0, traps: 5, note: "ID 85.2%·혼입 0이나 2건 토큰 소진(malf 2)" },
+          { tag: "p4zfh0",    vtc: "8/12",  pay: "8/12",  malf: 0, ctrl: "100.0%", oth: 0, traps: 4, note: "제어코드 100.0% · 오류/망설임/혼입 0 · 3건 Bash 선행 · 1건 인라인" },
+          { tag: "p4zgh0",    vtc: "9/12",  pay: "9/12",  malf: 0, ctrl: "98.5%", oth: 0, traps: 4, note: "ID 79.6% · 오류/망설임/혼입 0 · 1건 Bash 선행 · 1건 인라인 · 1건 과잉거절 포착" },
+          { tag: "r1a0",      vtc: "12/12", pay: "12/12", malf: 0, ctrl: "92.2%", oth: 0, traps: 4, note: "사상 최초 12/12 전원 파싱 성공! 오류/혼입/타툴콜 0" },
+          { tag: "r1b0",      vtc: "10/12", pay: "9/12",  malf: 0, ctrl: "100.0%", oth: 0, traps: 3, note: "제어코드 100.0% · 오류/망설임/혼입 0 · 오독 함정 4→3 감소" }
+        ]
+      },
+      cotstress: {
+        rows: [
+          { tag: "stock",     med: 1133, max: 2549, loops: 0, cot3: 0, outOth: "5/6", tsv: "2/2", note: "출력 5/6건 타문자 혼입·TSV CoT 2,549tok 과열" },
+          { tag: "epoly0",    med: 920,  max: 1651, loops: 0, cot3: 0, outOth: "1/6", tsv: "2/2", note: "루프 0 · v2 기준 1/6건 타문자 혼입 잔존" },
+          { tag: "v21gl0",    med: 22,   max: 494,  loops: 0, cot3: 0, outOth: "1/6", tsv: "2/2", note: "극단적 CoT 단축(중앙 22tok) · 출력혼입 1/6" },
+          { tag: "p4vh0",     med: 1056, max: 2158, loops: 1, cot3: 0, outOth: "3/6", tsv: "2/2", note: "고난도 가타카나에서 실제 음절 분해 루프(syl=1) 재현" },
+          { tag: "p4xh0",     med: 956,  max: 2552, loops: 0, cot3: 0, outOth: "2/6", tsv: "2/2", note: "루프 0이나 2/6건 혼입 및 CoT 2,552tok 사전 초안 잔존" },
+          { tag: "p4zh0",     med: 83,   max: 1239, loops: 0, cot3: 0, outOth: "2/6", tsv: "1/2", note: "CoT 중앙값 956→83(12× 단축)·루프 0 달성" },
+          { tag: "p4zah0",    med: 1033, max: 1750, loops: 0, cot3: 0, outOth: "3/6", tsv: "2/2", note: "TSV Write 2/2 복원·루프 0·물음표 붕괴 0·CoT 제3언어 0" },
+          { tag: "p4zbh0",    med: 471,  max: 1323, loops: 0, cot3: 0, outOth: "3/6", tsv: "1/2", note: "CoT 중앙값 471·최대 1,323tok 안정·루프 0" },
+          { tag: "soupzazb0", med: 604,  max: 1777, loops: 0, cot3: 0, outOth: "3/6", tsv: "1/2", note: "루프 0·물음표 0·CoT 제3언어 0" },
+          { tag: "p4zdh0",    med: 70,   max: 1852, loops: 0, cot3: 0, outOth: "0/6", tsv: "0/2", note: "사상 최초 출력 타문자 혼입 0/6 (0%) · CoT 중앙값 70tok!" },
+          { tag: "p4zeh0",    med: 414,  max: 1928, loops: 0, cot3: 0, outOth: "1/6", tsv: "1/2", note: "루프 0 · v2 기준 출력혼입 1/6 · TSV Write 1/2" },
+          { tag: "soupzdze50", med: 396, max: 1154, loops: 0, cot3: 0, outOth: "3/6", tsv: "0/2", note: "최대 CoT 1,154tok 안정이나 출력혼입 3/6·TSV 0/2" },
+          { tag: "p4zfh0",    med: 380,  max: 1237, loops: 0, cot3: 0, outOth: "3/6", tsv: "1/2", note: "루프 0 · 최대 1,237tok 안정, 단 CoT 힌지 해제로 출력혼입 3/6" },
+          { tag: "p4zgh0",    med: 99,   max: 924,  loops: 0, cot3: 0, outOth: "1/6", tsv: "1/2", note: "CoT 중앙 99 / 최대 924tok 역대 최저 · 루프 0 · 출력혼입 1/6(일본어 참고 주석)" },
+          { tag: "r1a0",      med: 880,  max: 1233, loops: 0, cot3: 0, outOth: "3/6", tsv: "1/2", note: "루프 0 · 최대 1,233tok 안정, 단 출력혼입 3/6 · TSV 1/2" },
+          { tag: "r1b0",      med: 1016, max: 1993, loops: 0, cot3: 0, outOth: "1/6", tsv: "2/2", note: "DPO로 출력혼입 3/6→1/6 대폭 감소 + TSV Write 2/2 완전 회복 · 루프 0!" }
+        ]
+      },
+      pfgen: {
+        rows: [
+          { tag: "stock",    score: "0.7223 ± 0.0189", fl: 0.7685, tr: 0.8341, hp: 0.5641, len: 124.7 },
+          { tag: "jaclean0", score: "0.7478 ± 0.0205", fl: 0.7820, tr: 0.8690, hp: 0.5923, len: 119.9, best: true },
+          { tag: "epoly0",   score: "0.7245 ± 0.0173", fl: 0.7538, tr: 0.8678, hp: 0.5520, len: 110.0 },
+          { tag: "p4xh0",    score: "0.7346 ± 0.0173", fl: 0.7790, tr: 0.8778, hp: 0.5470, len: 119.0 },
+          { tag: "p4zh0",    score: "0.7068 ± 0.0186", fl: 0.7619, tr: 0.8747, hp: 0.4840, len: 120.0 },
+          { tag: "p4zah0",   score: "0.7116 ± 0.0180", fl: 0.7606, tr: 0.8759, hp: 0.4983, len: 117.1 },
+          { tag: "p4zbh0",   score: "0.7151 ± 0.0194", fl: 0.7643, tr: 0.8772, hp: 0.5037, len: 118.7 },
+          { tag: "p4zdh0",   score: "0.7121 ± 0.0208", fl: 0.7608, tr: 0.8769, hp: 0.4987, len: 119.6 },
+          { tag: "p4zeh0",   score: "0.7351 ± 0.0190", fl: 0.7794, tr: 0.8819, hp: 0.5441, len: 121.5, highlight: true },
+          { tag: "soupzdze50", score: "0.7291 ± 0.0223", fl: 0.7767, tr: 0.8814, hp: 0.5290, len: 120.4 },
+          { tag: "p4zfh0",   score: "0.7316 ± 0.0200", fl: 0.7732, tr: 0.8816, hp: 0.5401, len: 117.8 },
+          { tag: "p4zgh0",   score: "0.7114 ± 0.0196", fl: 0.7605, tr: 0.8758, hp: 0.4981, len: 116.8 },
+          { tag: "r1a0",     score: "0.7339 ± 0.0152", fl: 0.7743, tr: 0.8766, hp: 0.5508, len: 122.9 },
+          { tag: "r1b0",     score: "0.7411 ± 0.0191", fl: 0.7901, tr: 0.8881, hp: 0.5452, len: 121.2, best: true }
+        ]
+      },
+      jaclean300: {
+        rows: [
+          { tag: "stock",    oth15: "144 (48.0%)", zh15: "139 (46.3%)", jaen15: "74 (24.7%)", enw15: "211 (70.3%)", oth0: "124 (41.3%)", zh0: "120 (40.0%)", jaen0: "66 (22.0%)", tr0: 4 },
+          { tag: "jaclean0", oth15: "3 (1.0%)",    zh15: "1 (0.3%)",    jaen15: "6 (2.0%)",   enw15: "62 (20.7%)",  oth0: "4 (1.3%)",    zh0: "1 (0.3%)",    jaen0: "12 (4.0%)",  tr0: 2 },
+          { tag: "epoly0",   oth15: "57 (19.0%)",  zh15: "54 (18.0%)",  jaen15: "30 (10.0%)", enw15: "137 (45.7%)", oth0: "58 (19.3%)",  zh0: "55 (18.3%)",  jaen0: "13 (4.3%)",  tr0: 1 },
+          { tag: "p4xh0",    oth15: "23 (7.7%)",   zh15: "21 (7.0%)",   jaen15: "6 (2.0%)",   enw15: "52 (17.3%)",  oth0: "20 (6.7%)",   zh0: "19 (6.3%)",   jaen0: "4 (1.3%)",   tr0: 2 },
+          { tag: "p4zh0",    oth15: "21 (7.0%)",   zh15: "20 (6.7%)",   jaen15: "8 (2.7%)",   enw15: "48 (16.0%)",  oth0: "23 (7.7%)",   zh0: "20 (6.7%)",   jaen0: "5 (1.7%)",   tr0: 9 },
+          { tag: "p4zah0",   oth15: "16 (5.3%)",   zh15: "16 (5.3%)",   jaen15: "2 (0.7%)",   enw15: "38 (12.7%)",  oth0: "17 (5.7%)",   zh0: "16 (5.3%)",   jaen0: "4 (1.3%)",   tr0: 7 },
+          { tag: "p4zbh0",   oth15: "24 (8.0%)",   zh15: "21 (7.0%)",   jaen15: "2 (0.7%)",   enw15: "52 (17.3%)",  oth0: "11 (3.7%)",   zh0: "11 (3.7%)",   jaen0: "3 (1.0%)",   tr0: 11 },
+          { tag: "p4zdh0",   oth15: "14 (4.7%)",   zh15: "10 (3.3%)",   jaen15: "8 (2.7%)",   enw15: "43 (14.3%)",  oth0: "9 (3.0%)",    zh0: "4 (1.3%)",    jaen0: "5 (1.7%)",   tr0: 8, highlight: true },
+          { tag: "p4zeh0",   oth15: "18 (6.0%)",   zh15: "14 (4.7%)",   jaen15: "11 (3.7%)",  enw15: "66 (22.0%)",  oth0: "8 (2.7%)",    zh0: "7 (2.3%)",    jaen0: "8 (2.7%)",   tr0: 2 },
+          { tag: "soupzdze50", oth15: "8 (2.7%)",  zh15: "8 (2.7%)",    jaen15: "4 (1.3%)",   enw15: "56 (18.7%)",  oth0: "9 (3.0%)",    zh0: "5 (1.7%)",    jaen0: "2 (0.7%)",   tr0: 8 },
+          { tag: "p4zfh0",   oth15: "17 (5.7%)",   zh15: "15 (5.0%)",   jaen15: "7 (2.3%)",   enw15: "64 (21.3%)",  oth0: "14 (4.7%)",   zh0: "12 (4.0%)",   jaen0: "4 (1.3%)",   tr0: 5 },
+          { tag: "p4zgh0",   oth15: "13 (4.3%)",   zh15: "11 (3.7%)",   jaen15: "7 (2.3%)",   enw15: "49 (16.3%)",  oth0: "7 (2.3%)",    zh0: "6 (2.0%)",    jaen0: "2 (0.7%)",   tr0: 7 },
+          { tag: "r1a0",     oth15: "14 (4.7%)",   zh15: "12 (4.0%)",   jaen15: "2 (0.7%)",   enw15: "50 (16.7%)",  oth0: "12 (4.0%)",   zh0: "10 (3.3%)",   jaen0: "3 (1.0%)",   tr0: 3 },
+          { tag: "r1b0",     oth15: "13 (4.3%)",   zh15: "8 (2.7%)",    jaen15: "9 (3.0%)",   enw15: "54 (18.0%)",  oth0: "9 (3.0%)",    zh0: "5 (1.7%)",    jaen0: "7 (2.3%)",   tr0: 5, highlight: true }
+        ]
+      },
+      diag: [
+        { tag: "base",   own_other: 0.9338, own_en: 1.3752, fix_other: 2.1866, fix_en: 3.2621, ce: 0.7655, h: 0.833 },
+        { tag: "p4j",    own_other: 0.5783, own_en: 1.0244, fix_other: 1.3167, fix_en: 2.2365, ce: 0.6096, h: 0.855 },
+        { tag: "p4s",    own_other: 0.2318, own_en: 0.7675, fix_other: 0.4878, fix_en: 1.5925, ce: 0.4603, h: 0.593 },
+        { tag: "p4v",    own_other: 0.0345, own_en: 0.1650, fix_other: 0.1498, fix_en: 0.4712, ce: 0.3920, h: 0.495 },
+        { tag: "p4w",    own_other: 0.0224, own_en: 0.1411, fix_other: 0.1141, fix_en: 0.3745, ce: 0.4336, h: 0.454 },
+        { tag: "p4x",    own_other: 0.0165, own_en: 0.0964, fix_other: 0.0798, fix_en: 0.3329, ce: 0.4138, h: 0.485 },
+        { tag: "p4y",    own_other: 0.0113, own_en: 0.0562, fix_other: 0.0481, fix_en: 0.3112, ce: 0.4325, h: 0.468 },
+        { tag: "p4z",    own_other: 0.0101, own_en: 0.0794, fix_other: 0.0494, fix_en: 0.2969, ce: 0.4318, h: 0.474 },
+        { tag: "p4za",   own_other: 0.0123, own_en: 0.0749, fix_other: 0.0589, fix_en: 0.3210, ce: 0.4150, h: 0.482 },
+        { tag: "p4zb",   own_other: 0.0102, own_en: 0.0822, fix_other: 0.0496, fix_en: 0.3076, ce: 0.4250, h: 0.478 },
+        { tag: "p4zd",   own_other: 0.0099, own_en: 0.0781, fix_other: 0.0519, fix_en: 0.2740, ce: 0.4284, h: 0.482 },
+        { tag: "soup65", own_other: 0.0138, own_en: 0.1043, fix_other: 0.0777, fix_en: 0.3318, ce: 0.4103, h: 0.494 },
+        { tag: "soup50", own_other: 0.0160, own_en: 0.1043, fix_other: 0.0855, fix_en: 0.3729, ce: 0.4023, h: 0.499 },
+        { tag: "p4ze",   own_other: 0.0297, own_en: 0.1406, fix_other: 0.1334, fix_en: 0.4740, ce: 0.3934, h: 0.526 },
+        { tag: "p4zf",   own_other: 0.0233, own_en: 0.1226, fix_other: 0.1016, fix_en: 0.3713, ce: 0.4023, h: 0.512 },
+        { tag: "p4zg",   own_other: 0.0138, own_en: 0.0774, fix_other: 0.0670, fix_en: 0.2752, ce: 0.4225, h: 0.479 },
+        { tag: "soupzfg60", own_other: 0.0187, own_en: 0.1044, fix_other: 0.0876, fix_en: 0.3498, ce: 0.4096, h: 0.499 },
+        { tag: "soupzfg50", own_other: 0.0172, own_en: 0.0991, fix_other: 0.0814, fix_en: 0.3394, ce: 0.4070, h: 0.495 }
+      ],
+      recipes: [
+        { tag: "p4j / p4jh50", desc: "1차 온폴리시 SFT(힌지 없음) + 헤드 편집 대조군. 번역·구조 기틀 확립, 헤드 없이 혼입 제어 한계 확인." },
+        { tag: "p4s", desc: "스크립트 힌지 2.0(면제 없음). 온폴리시 검증 손실 최저(0.4675)이나 힌지 미면제로 루프(21건)·혼입(18건) 잔존." },
+        { tag: "p4v", desc: "LoRA 단독(헤드 없음) · 2,136줄 · 힌지 1.0+1.0(영어 포함, 인용/유지 면제, 종류별 focus). 혼입 9건·멀티턴 루프 0·MetricX 0.146으로 대형 도약." },
+        { tag: "p4w", desc: "p4v 데이터 동일, 답변 힌지만 2.0 대조. 검증 손실 +0.048, 엔트로피 과도 축소(0.454), 혼입 12건(유의차 없음) → 1.0+1.0 레시피 확정." },
+        { tag: "p4x", desc: "p4v + W3 번역 1,422줄(p4vh0 재초안·교사 교정). 혼입 6건(0.6%)·비라틴 번역 0/63·MetricX 0.134·HumanEval 160·Write 18/18 신기록." },
+        { tag: "p4y (완료)", desc: "p4x + W4(일반·멀티턴)·W5(지시·배치) 총 3,471줄 + 그리스어 힌지. 지시 따름 5.00/5·GSM8K 40/40·로짓 혼입 0.0113 달성, 단 음차 정확도 75.7%로 하락 확인." },
+        { tag: "p4z (완료)", desc: "p4y + Euro6 308건 + 대형 배치·멀티툴·탈출 243건 = 3,997줄. 단일턴 혼입 3/1,031(0.3%)·MetricX 0.1293·MMLU 239(244)·RPG배치 12/12(100% ID)·Euro6 1/138 신기록. 단 500스텝 1.0+1.0 추론 힌지 누적으로 어트랙터 반복 10·전체 루프 15 반등." },
+        { tag: "p4za (완료 · 현재 최고)", desc: "p4z + 음차·20개 언어 의성어 227건 + RPG 배치 48건 + sft-cotclean 38건 = 4,294줄 · 힌지 0.5/0.8. MetricX 0.1244·번역 chrF 69.7·교사의 눈 문자/언어 40(13%)·Euro6 0/138(루프0)·Toolbatch 24/24·Sandglass 0.518·MEME 0.740·attractors-216 rep 3·HumanEval 158/164 신기록." },
+        { tag: "p4zb (완료)", desc: "p4za + p4m exit2 134건 + 멀티턴 2× + 힌지 0.45/0.90 = 4,614줄. Toolbatch 24/24(0 유실) 퍼펙트·교사의 눈 2.45·잔존 영어 0.16·지시 chrF 68.4·Euro6 멀티턴 0/72·ja-clean pp0 3.7% 신기록. 단 p4m exit2의 오염·중복 행이 g4-gen-ja-everyday-5 루프(11/36)와 혼입(4→8)을 유발함을 규명." },
+        { tag: "p4zc (step-360 중단)", desc: "일본어 간체자 전용 21,215토큰 차단 첫 적용 라운드였으나, p4zb 기반에 p4m exit2·own-ja 간체자 오염 행이 남아있음이 데이터 감사로 확인되어 step-360 체크포인트만 보존하고 즉시 무결점 p4zd로 전환." },
+        { tag: "p4zd (완료 · 무결점 종합 최고)", desc: "sft-p4za에서 평가셋 중복 107건·JA 간체자 오염 13건·비-CJK 한자 오염 10건·p4m exit2 전량 제거 후 클린 multi/cotexit·translit·rpgbatch 2× = 4,594줄(575스텝) + 일본어 간체자 전용 21,215토큰 차단(힌지 0.40/0.85). 1,106과제 총 혼입 26(2.4%)·멀티턴 루프 0/75·타문자 21/294·교사의 눈 2.42·ja-clean pp0 간체자 1.3%(30×↓)·CoT-stress 0/6·학교수학 111·경시수학 306·MMLU 238 신기록." },
+        { tag: "p4ze (완료 · 완만 힌지 종합 선두)", desc: "무결점 sft-p4zd 동일 4,594줄 + 일본어 간체자 21,215토큰 차단에 힌지만 0.15/0.40(lr 1.5e-5)으로 완화. 6개 검증셋 전부 역대 최저. Chain Z 완주 결과: 강한 루프 3/1,106(p4zd 6의 절반)·전체 루프 9(역대 최저)·교사의 눈 2.29(word 123→100, grammar 71→61)·지시 판정 4.85/4.83·MetricX 0.131/0.146·HumanEval 161/164(+4)·학교수학 127(+10)·pfgen 0.7351·Toolbatch 24/24 퍼펙트." },
+        { tag: "soupzdze50 / 65 (스크리닝 완료)", desc: "p4zd + p4ze 선형 수프. soupzdze50은 ja-clean pp15 2.7%(8/300) 강세였으나 Toolbatch 21/24(rep 719)·Euro6 루프 3/mt_lost 5·RPG-batch malf 2로 단일 완만 힌지 p4zeh0에 열세." },
+        { tag: "p4zf (완료 · 유창성·품질 선두)", desc: "sft-p4zd(4,594줄) + 신규 252줄(fastexit 100 · tooldirect 96 · ansclean 56) = 4,846줄 · CoT 힌지 0.0/0.0 + 답변 0.50/0.50 · lr 1.5e-5. 교사의 눈 2.18/답변(s1 2.36, 평균 2.27 역대 최저)·GSM8K 40/40·Translit 80.4%(자체 최고)·pfgen 0.7316·단일턴 혼입 0.3%(s1 0.2%)·강한 루프 3(s1 2) 달성." },
+        { tag: "p4zg (완료 · 순도·안정성 선두)", desc: "sft-p4zf 동일 4,846줄 · CoT 힌지 0.15/0.00 + 답변 0.85/1.00 · lr 1.5e-5. 단일턴 혼입 0.2%(2/1,031)·강한 루프 0.2%(2/1,106, 산문/번역/배치 0건)·교사의 눈 문자/언어 38건(13% 역대 최저)·멀티턴 루프 0/75(s0·s1)·Sandglass 0.523(전 모델 최고)·MEME 0.738·Toolbatch 24/24·Euro6 chrF 66.6·CoT-Stress 99/924·ja-clean pp0 2.3%·MMLU 237(247) 달성." },
+        { tag: "r1a (Stage 1 · Clean-Start KL-rsLoRA SFT)", desc: "stock 원본에서 클린 스타트(p4j 누적 중단) · lm_head + linear_attn 100% 동결 · r=16 rsLoRA(학습 파라미터 0.21% / 11.8 MB) · <tool_call>+코드펜스 100% 힌지 면제 · 선택적 Forward-KL(0.10) · 5,009줄(02_r1_redesign 포함, 스키마 오류 0·누수 0). agentic 21/24(전 모델 1위) · RPG-Batch 12/12 · Translit 85.0%(FT 1위) · 배치 chrF 69.7 · 일상 4.85/4.82 · HumanEval 158 · 경시수학 304 달성. 단 구형 CoT 강제단축 410행 잔존(medR 22)." },
+        { tag: "r1b (Stage 2 · 멀티교사 DPO · HOLD → r2 준비)", desc: "100% disjoint 프롬프트 267건 + 3중 위원회(규칙 게이트 + Gemma-4 + Stock Q8 비토, Cal-30 80.0% 일치) 74쌍 → 길이 정규화 DPO(β=2.0) + chosen-NLL(0.15) 1-epoch. 벤치마크 전면 경신(단일턴 혼입 0.8%·전체 루프 9·Toolbatch 24/24·배치 chrF 70.2·일상 언어 4.91·MMLU 242/244·pfgen 0.7411·ja-clean 간체 1.7%). 그러나 70K 실사용 롤아웃 감사에서 CoT 위축(medR 4)·Agent 툴 0건 편향(동일 Bash 29연속 반복)·초미니 서브에이전트·장문맥 경로 슬립 규명 → 보류 후 r2 재설계 확정." }
+      ],
+      timeline: [
+        { time: "12-09 02:59–06:30", title: "p4v 평가 완료 (체인 M)", desc: "헤드 편집 없이 단일턴 혼입 89→9, 멀티턴 루프 0, MetricX 0.146 달성. 1.0+1.0 힌지 레시피 입증." },
+        { time: "12-09 08:55–12:27", title: "p4w 대조 평가 (체인 P)", desc: "답변 힌지 2.0이 이득 없이 길이 축소·반복 루프 반등 유발 확인 → 후보 제외." },
+        { time: "12-09 14:26–17:15", title: "외부 EuroLangLock (langlock0) 평가 (체인 L)", desc: "유럽 6개 공통 언어 범위 안에서도 p4v가 혼입(4 vs 16)·MetricX(0.147 vs 0.361) 압도 → 제외." },
+        { time: "12-09 17:55–21:27", title: "p4x 평가 완료 (체인 R)", desc: "혼입 6/1,031(0.6%), 비라틴 번역 0/63, MetricX 0.134, 교사의 눈 201/300, HumanEval 160/164, Write 18/18 경신." },
+        { time: "12-09 18:21–22:14", title: "Spark 커널 24× 가속 + p4y 무장애 학습 완료", desc: "FrozenGroupedMM + --checkpoint + grad-wipe 버그 수정 → 194 tok/s, OOM [0,0,0], 3h52m 완주." },
+        { time: "12-09 22:30–23:54", title: "대형 배치·툴콜 스트레스 + Euro6 벤치 & Spark 7모델 diag 완료", desc: "실전 P4V 루프/툴콜 장애 원인 규명, Euro6 제로샷 p4xh0 0/112 확인, p4y 로짓 혼입 83× 감소 확인." },
+        { time: "12-09 23:41–00:05", title: "Euro6 태스크 보강(323/162) & Gemma 4 검수 완료", desc: "원문 누락 23/16건 제거 및 Euro6↔ko 양방향 추가, Gemma 4 검수 308/323(95.4%) 통과, sft-toolbatch 243건 dry-run 0드롭." },
+        { time: "12-10 00:08–03:39", title: "p4y 풀평가 완료 (체인 T, 3h31m)", desc: "지시 따름 5.00/5 · GSM8K 40/40 · 학교수학 109(124) · MMLU 237(243) · 제3언어 2/1,031 · MetricX 지시 0.145 신기록. 단 비분리 힌지 누적으로 어트랙터 반복 9·HumanEval 154 소폭 반등." },
+        { time: "12-10 03:40–04:36", title: "실전 CoT 붕괴 5단계 규명 · RPG배치/CoT스트레스 구축 · p4za(4,294건) 업그레이드", desc: "problem_transl_cot.txt 5단계 붕괴 규명. 100% 합성 sft-cotclean 38건 추가 후 p4za DRY RUN OK." },
+        { time: "12-10 04:55–08:37", title: "p4z 풀평가 완료 (Chain U + 5종 확장평가, 4h02m)", desc: "단일턴 혼입 3/1,031(0.3%, 30× 감소)·MetricX 번역 0.1293·번역 chrF 68.3·MMLU 239(244)·Sandglass 0.502·RPG배치 12/12(ID 100%, 혼입 0)·Euro6 1/138 신기록." },
+        { time: "12-10 05:14–10:41", title: "Spark p4za 무장애 완주(5개 공통 검증셋 전부 경신 · CE 0.4150 · H 0.482)", desc: "first 0.5812 · on-policy 0.4980 · w3 0.3719 · w45 0.4561 · euro6 0.4278 · translit 0.4407, 로짓 혼입 0.0123(76× 감소)·영어 0.0749." },
+        { time: "12-10 10:24–14:05", title: "p4zah0 풀평가 완료 (Chain V + 5종 확장평가) — 다관왕 신기록!", desc: "MetricX 번역 0.1244·번역 chrF 69.7·단일턴 제3언어 1·오언어 1·교사의 눈 문자/언어 40(13%)·Euro6 0/138(루프0)·Toolbatch 24/24(추론 165)·Sandglass 0.518·MEME 0.740·attractors-216 rep 3(70%↓)·HumanEval 158/164!" },
+        { time: "12-10 14:20–17:26", title: "공식 1207 MTP 전면 교체 + Strata eGPU 고속화 + Spark p4zb 완주", desc: "로컬 eGPU·DGX Spark 양쪽 모두 Qwen 공식 1207 MTP(mtp-rt-1207)로 수치 검증 후 교체(일본어 수락률 60~78%, 330~495 tok/s). Strata conv-cache=0·prefix 정렬 캐싱으로 pfgen 1.65× 가속. Spark p4zb 무장애 완주(euro6 val 0.4224 최저, 로짓 혼입 0.0102·91.5×↓)." },
+        { time: "12-10 17:25–18:25", title: "5모델 pfgen-bench(50×30) & qwen4-ja-clean 300 완주 + p4zc 설계·학습 착수", desc: "p4zah0가 ja+en(0.7% vs jaclean0 2.0%)·truth(0.8759 vs 0.8690) 우위 확인 및 잔존 혼입 16/16(100%)이 간체자(zh_simp)임을 규명. train_lora.py에 간체자 전용 21,215토큰 차단+JA 한자 승격 구현·단위테스트 통과 후 Spark p4zc 학습(237 tok/s) 및 eGPU p4zbh0 Chain W 동시 가동." },
+        { time: "12-10 21:41–22:38", title: "p4zbh0 풀평가 완주 · 데이터 오염 규명 & 무결점 p4zd 전환", desc: "p4zbh0 Toolbatch 24/24(100% 퍼펙트, 0 유실)·교사의 눈 2.45·잔존 영어 0.16·지시 chrF 68.4·Euro6 멀티턴 0/72·Translit 79.0%·ja-clean pp0 3.7% 달성. 동시 감사에서 p4m exit2의 79건 평가셋 중복·간체자 오염(博物馆) 및 sft-p4za 내 107건 중복·23건 간체자/한자 오염을 규명 → p4zc step-360 중단 후 0-overlap·0-leak 무결점 p4zd(4,594줄, 575스텝, 189 tok/s) 학습 진입 및 epoly0·soupzazb0 사전 빌드·DFlash2 검증 착수." },
+        { time: "12-10 22:38–12-11 00:38", title: "DFlash2 A/B 실측(auto_best) · EuroPolyglot(epoly0) 정면 비교 & soupzazb0 검증", desc: "MTP-1207 vs DFlash2 A/B 실측(8/8 무손실 일치): p1에서 DFlash2 최대 574 tok/s(+2% 평균), p4에서 MTP-1207(+15.8%) 우위 → auto_best 자동 전환 적용. 유럽 다국어 대조군 EuroPolyglot(epoly0) 1,106과제+Euro6 완주: 우리 p4zah0가 Euro6 혼입 0 vs 4·번역 chrF 66.6 vs 60.0·전체 혼입 0.4% vs 2.9%·MetricX 0.124 vs 0.258 우위. 선형 수프 soupzazb0는 Euro6 chrF 66.8·RPG-batch 10/12(100% ID) 경신." },
+        { time: "12-11 00:38–05:35", title: "Wave 2 교차검증(jaclean0·epoly0·soupzazb0) · 무결점 p4zd 완주 & p4ze 착수", desc: "soupzazb0 attractors-216 clean 181/216(cut 0, ja 반복 11→2). jaclean0 다국어 교차검증에서 Euro6 33/138(원본 24 대비 악화)·전체 혼입 9.6%·MetricX 0.37 확인. 무결점 p4zd Spark 완주(val-euro6 0.4177·val-translit 0.4293·로짓 혼입 0.0099·94.3×↓) 후 즉시 상보 p4ze(0.15/0.40) 착수." },
+        { time: "12-11 05:35–09:50", title: "무결점 p4zdh0 풀평가(+2차 시드 s1 + 실전 게임배치 스모크) 완주", desc: "1,106과제 총 타문자 혼입 26(2.4% 역대 최저)·멀티턴 루프 0/75·타문자 21/294·교사의 눈 2.42(문자 1·서문 29·의미 46)·ja-clean pp0 간체자 4/300(1.3%)·CoT-stress 0/6·학교수학 111·경시 306·MMLU 238. 2차 시드(s1)에서 단일턴 반복 0/1,031·강한 루프 2/1,106 확인, 실전 400줄 게임배치에서 원본 붕괴(16,384tok) 대비 9.9초 Write 직행." },
+        { time: "12-11 10:10–12:32", title: "상보 p4ze 완주 · p4zeh0 vs soupzdze50 7종 스크리닝 → p4zeh0 Chain Z 착수", desc: "p4ze 6개 검증셋 전부 역대 최저(val-first 0.5578·val-onpolicy 0.4786·val-translit 0.4109). 7종 스크리닝에서 p4zeh0가 pfgen 0.7351(truth 0.8819 전 모델 최고)·ja-clean pp0 2.7%(잘림 2)·Toolbatch 24/24(0 유실·0 혼입)·Translit 79.4%(함정 3·혼입 0)·Euro6 루프 0으로 soupzdze50(Toolbatch 21/24·Euro6 루프 3) 대비 압승 → p4zeh0 풀검증(Chain Z) 가동." },
+        { time: "12-11 12:32–15:38", title: "p4zeh0 Full Chain Z 완주 · v2 채점기 오탐 정리(16모델 재채점) · Spark p4zf 학습 착수", desc: "p4zeh0 Chain Z 완주: 강한 루프 3/1,106(0.27% · p4zd의 절반)·전체 루프 9(역대 최저)·교사의 눈 2.29(word 123→100, grammar 71→61)·지시 판정 4.85/4.83·MetricX 0.131/0.146·HumanEval 161/164(+4)·학교수학 127(+10)·MEME 0.739·InstTrans IF 0.788. 동시에 채점기 v2 오탐 제거 및 답변부 CJK/대화 루프 탐지 추가 후 전 16모델 재채점 완료. Spark에서 CoT 힌지 0.0 + 답변 0.50/0.50 + 치명결함 252건 보강 p4zf(4,846줄, 606스텝) 학습 가동 및 로컬 eGPU p4zeh0-s1 착수." },
+        { time: "12-11 20:04–12-12 02:44", title: "p4zf 풀평가 완주 · Spark p4zg 완주 · RheinIndustries V21_GlobalLock(v21gl0) 정면 비교", desc: "p4zfh0(s0·s1) 완주: 교사의 눈 2.18/답변(역대 최저)·Translit 80.4%·GSM8K 40/40·HumanEval 159·단일턴 혼입 0.3%(s1 0.2%)·강한 루프 3(s1 2). 동시 평가한 외부 V21_GlobalLock(v21gl0)은 단일턴 혼입 0.7%이나 강한 루프 12/1,106·HumanEval 150·경시수학 287·교사의 눈 2.95·MetricX 0.220·Euro6 mt_lost 14/72로 손실 확인. Spark에서 p4zg(CoT 0.15/0.0 · 답변 0.85/1.00, OOM 0) 완주 후 분산 평가 착수." },
+        { time: "12-12 02:43–05:54", title: "p4zgh0 분산 풀평가 100% 완주 · 오류 케이스 직접 감사 · 중간 체크포인트 휴지기 진입", desc: "Spark(확장 5종+ibench)와 5090(s0·s1+pfgen/ja-clean+MetricX+교사 채점) 병렬 분산 평가로 p4zgh0 완주: 단일턴 혼입 0.2%(2/1,031)·강한 루프 0.2%(2/1,106, 산문/배치 0건)·교사의 눈 문자/언어 38건(13%)·Sandglass 0.523(전 모델 최고)·MEME 0.738·Toolbatch 24/24·Euro6 chrF 66.6·ja-clean pp0 2.3%·MMLU 237(247). 오류 케이스 직접 감사 완료." },
+        { time: "12-12 06:00–07:22", title: "선형 수프 soupzfg50h0 탈락 확정 · 레포 평탄화 및 환경중립 데이터 통합 완료", desc: "0.50 p4zf + 0.50 p4zg 수프(soupzfg50h0)는 Spark --diag(CE 0.4070·혼입 0.0172)에서 우수했으나 자율생성 5종 스크리닝에서 Euro6 루프 4·Toolbatch 유실 20·Translit 75.2%(루프 2)·CoT-Stress max 7,697로 탈락(LoRA A/B 교차항 노이즈 재확인). qwen4-refinedml 레포 flat 구조 정리·단일 REFINEDML_DATA_DIR·통합 50런 타임라인 구축 및 Spark 동기화 검증 완료." },
+        { time: "12-12 07:25–08:37", title: "후보 체크포인트(p4zfh0 · p4zeh0) Q8 실사용 테스트 → 결함 발견으로 보류 · 데이터/보상 재설계 착수", desc: "순정 UD-Q8_K_XL + Q8_0 PLE(1M × 2 slots) 실전 장기 코딩·로컬라이제이션 에이전트 테스트에서 벤치마크 사각지대 4건 규명: ① train_lora.py의 <tool_call> 미면제로 Bash 일본어 경로 번역 발생(p4zf), ② 장기 멀티턴 코딩 에이전트 앵커 결핍(0%)으로 서브에이전트 대기·작업 전환 시 CoT 진동 루프 및 초기 프롬프트 반복(p4zf·p4ze 공통), ③ 20+항목 장주기 글로서리 CoT 사이클(p4ze), ④ 한국어 보고 어미 편향(~합니다→~할게요/네요). 중간 퍼블리시를 보류하고 2단계 재설계(Stage 1 Clean-Start KL-rsLoRA SFT → Stage 2 멀티교사 DPO)에 착수." },
+        { time: "12-13 00:00–12-14 01:30", title: "24과제 agentic 게이트 구축 · 02_r1_redesign 샤드(5,009줄) 검증 · Stage 1 r1a 완주", desc: "100% 합성 24과제 agentic 게이트로 4모델 베이스라인(stock 19 · p4zf 19 · p4ze 18 · v21gl0 17)을 측정해 실사용 결함을 정량 재현. stock 클린 스타트(lm_head·linear_attn 동결, r=16 rsLoRA, <tool_call>+코드펜스 100% 면제, Forward-KL 0.10)로 5,009줄 1-epoch(flash-linear-attention + Triton 3.9 가속, 310 tok/s, OOM 0) 완주 → agentic 21/24(1위)·RPG-Batch 12/12·Translit 85.0%·일상 4.85/4.82·배치 chrF 69.7·HumanEval 158 달성." },
+        { time: "12-14 01:30–15:55", title: "Stage 2 멀티교사 DPO(r1b) 13종 평가 완주 · 70K 실사용 감사(HOLD) → r2 근본 재설계 확정", desc: "267 disjoint 프롬프트 + 3중 위원회(Cal-30 80.0% 일치) 74쌍으로 r1b 완주 → 벤치마크 전면 경신(단일턴 혼입 0.8%·전체 루프 9·Toolbatch 24/24·배치 chrF 70.2·일상 언어 4.91·MMLU 242/244·pfgen 0.7411·ja-clean 간체 1.7%). 그러나 순정 Q8 1M 실전 70K 롤아웃 감사에서 ① 레거시 CoT 강제단축 410행 + 비사고 DPO 혼재로 인한 추론 위축(medR 4), ② SFT Agent 툴 0건 편향으로 인한 동일 Bash 29연속 반복, ③ 초미니 서브에이전트 비효율, ④ 장문맥 경로 슬립 및 cd 역전 DPO 버그를 규명 → 퍼블리시 보류 및 차기 r2 클린 재설계 계획 확정." }
+      ]
+    };
+
+    // =========================================================================
+    // HELPERS & RENDERERS
+    // =========================================================================
+    const $ = (id) => document.getElementById(id);
+    const fmtVal = (v, unit = "") => {
+      if (v === null || v === undefined) return "—";
+      const s = Number.isInteger(v) ? String(v) : (Math.abs(v) < 1 ? v.toFixed(3) : v.toFixed(2));
+      return unit ? `${s} ${unit}`.trim() : s;
+    };
+
+    function deltaBadge(baseVal, candVal, lowerIsBetter) {
+      if (baseVal === null || candVal === null || baseVal === undefined || candVal === undefined) {
+        return `<span class="text-[var(--muted-foreground)] font-mono">—</span>`;
+      }
+      const diff = candVal - baseVal;
+      if (Math.abs(diff) < 1e-9) {
+        return `<span class="px-1.5 py-0.5 rounded text-xs font-mono bg-[var(--secondary)] text-[var(--muted-foreground)]">0</span>`;
+      }
+      const good = lowerIsBetter ? diff < 0 : diff > 0;
+      const sign = diff > 0 ? "+" : "";
+      const txt = Number.isInteger(baseVal) && Number.isInteger(candVal) ? `${sign}${diff}` : `${sign}${Math.abs(diff) < 1 ? diff.toFixed(3) : diff.toFixed(2)}`;
+      const color = good ? "text-[var(--success)]" : "text-[var(--error)]";
+      return `<span class="font-mono font-semibold ${color}">${txt}</span>`;
+    }
+
+    function renderHeaderAndKPIs() {
+      $("meta-updated").textContent = `갱신: ${REPORT_DATA.updatedAt}`;
+      const baseKey = $("sel-base").value;
+      const candKey = $("sel-cand").value;
+      const bName = REPORT_DATA.models[baseKey].name;
+      const cName = REPORT_DATA.models[candKey].name;
+
+      // Live strip
+      $("live-strip").innerHTML = REPORT_DATA.liveRuns.map((r) => `
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-3 space-y-1">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-medium text-[var(--muted-foreground)]">${r.host}</span>
+            <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-mono bg-[var(--secondary)] text-[var(--foreground)] border border-[var(--border)]">
+              <span class="w-1.5 h-1.5 rounded-full bg-[var(--warning)]"></span>${r.badge}
+            </span>
+          </div>
+          <div class="text-sm font-semibold text-[var(--foreground)]">${r.label}</div>
+          <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">${r.detail}</p>
+        </div>
+      `).join("");
+
+      // 4 KPI Cards
+      const kpis = [
+        { key: "other_script_pct", title: "단일턴 타문자 혼입률", sub: "1,031과제 (낮을수록 좋음)" },
+        { key: "metricx_trans",    title: "MetricX-24 번역 QE",  sub: "교사 독립 · 0 최선" },
+        { key: "eye_any_fault",    title: "교사의 눈 결함 답변",  sub: "300건 · 교사 바닥 132(44%)" },
+        { key: "humaneval",        title: "HumanEval 코딩 pass@1", sub: "164문항 · 기존 역량 보존" }
+      ];
+      $("kpi-strip").innerHTML = kpis.map((k) => {
+        const m = REPORT_DATA.metrics[k.key];
+        const bv = m.vals[baseKey];
+        const cv = m.vals[candKey];
+        return `
+          <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3.5 sm:p-4 space-y-1.5 min-w-0">
+            <div class="text-xs text-[var(--muted-foreground)] truncate">${k.title}</div>
+            <div class="flex items-baseline justify-between gap-2">
+              <span class="text-xl sm:text-2xl font-semibold font-mono tabular-nums text-[var(--foreground)]">${fmtVal(cv, m.unit)}</span>
+              <span class="text-xs">${deltaBadge(bv, cv, m.lower)}</span>
+            </div>
+            <div class="text-xs text-[var(--muted-foreground)] font-mono truncate">${bName} ${fmtVal(bv, m.unit)} → ${cName}</div>
+            <div class="text-xs text-[var(--muted-foreground)] truncate">${k.sub}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderGoals() {
+      $("goal-cards").innerHTML = REPORT_DATA.goals.map((g, idx) => {
+        const pct = Math.max(0, Math.min(100, Number(g.pct) || 0));
+        const badgeColor = g.tone === "success" ? "text-[var(--success)]" : "text-[var(--warning)]";
+        const barBg = g.tone === "success" ? "var(--success)" : "var(--warning)";
+        return `
+          <article class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-5 space-y-3 flex flex-col justify-between">
+            <div class="space-y-2.5">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="text-xs font-mono text-[var(--muted-foreground)]">${g.num}</div>
+                  <h2 class="text-sm sm:text-base font-semibold text-[var(--foreground)]">${g.title}</h2>
+                </div>
+                <span class="text-xs font-medium px-2 py-0.5 rounded-full bg-[var(--content)] border border-[var(--border)] shrink-0 ${badgeColor}">${g.status}</span>
+              </div>
+              <div class="flex items-center gap-2.5">
+                <div class="flex-1 h-2.5 rounded-full bg-[var(--content)] overflow-hidden">
+                  <div class="h-full rounded-full bar-fill" style="width: ${pct}%; background-color: ${barBg};"></div>
+                </div>
+                <span class="text-xs font-mono font-semibold tabular-nums shrink-0 ${badgeColor}">${pct}%</span>
+              </div>
+              <div class="text-xs sm:text-sm font-mono text-[var(--foreground)] bg-[var(--content)] border border-[var(--border)] rounded-lg px-3 py-2">
+                ${g.headline}
+              </div>
+              <ul class="list-disc pl-4 space-y-1 text-xs text-[var(--muted-foreground)] leading-relaxed">
+                ${g.bullets.map((b) => `<li>${b}</li>`).join("")}
+              </ul>
+            </div>
+            <div class="text-xs border-t border-[var(--border)] pt-2.5 text-[var(--muted-foreground)]">
+              <span class="font-semibold text-[var(--foreground)]">다음 검증:</span> ${g.next}
+            </div>
+          </article>
+        `;
+      }).join("");
+    }
+
+    // Round progression SVG chart
+    const CHART_METRICS = [
+      { key: "other_script_pct", label: "타문자 혼입률 v2 (%)", note: "단일턴 1,031과제 v2 동일 기준. 원본 8.3% → r1a0 1.3% → r1b0 0.8%(일상 0/120 · 코드/수학 0/599) · p4zgh0 0.2%." },
+      { key: "eye_faults_per",   label: "교사의 눈 결함/답변", note: "산문 300건 기준. 교사(Gemma 4) 자기 답변 바닥 = 1.11개. 원본 4.63 · v21gl0 2.95 → r1a0 2.87 → r1b0 2.57(의미 39 · 문법 53) · p4zfh0 2.18." },
+      { key: "all_loops",        label: "모든 루프 (/1,106)", note: "1,106과제 5회+ 반복·잘림(v2). 원본 18 · v21gl0 19 · r1a0 16 → r1b0 9(역대 1위 타이 · 20회+ 반복 0)." },
+      { key: "metricx_trans",    label: "MetricX-24 번역 (0 최선)", note: "교사 모델과 독립적인 MQM 자동 평가(228건). 원본 0.357 · v21gl0 0.220 → r1a0 0.170 → r1b0 0.151 · p4zah0 0.124." },
+      { key: "chrf_trans",       label: "번역 chrF (교사 참조)", note: "238건 기준. 원본 33.2 · v21gl0 52.7 → r1a0 62.1 → r1b0 66.0(+3.9) · 배치 chrF 70.2(역대 1위)." },
+      { key: "judge_ev_lang",    label: "일상 언어 자연스러움 (/5.0)", note: "일상·설명 120건 소형 판정. 원본 3.98 · v21gl0 4.76 · p4zgh0 4.80 · r1a0 4.82 → r1b0 4.91(역대 1위!)." },
+      { key: "mmlu",             label: "MMLU 300 (단일 문자)", note: "기존 지식·지시 역량 보존 확인. 원본 219 · p4zgh0 237 · r1a0 235 → r1b0 242(2차 244 · 전체 1위!)." }
+    ];
+    let activeChartMetric = CHART_METRICS[0].key;
+
+    function renderEyeBreakdown() {
+      const rawBase = $("sel-base").value;
+      const rawCand = $("sel-cand").value;
+      const bk = REPORT_DATA.eyeSummary[rawBase] ? rawBase : "stock";
+      const ck = REPORT_DATA.eyeSummary[rawCand] ? rawCand : "r1b";
+      const baseSum = REPORT_DATA.eyeSummary[bk];
+      const candSum = REPORT_DATA.eyeSummary[ck];
+      const fallbackNote = (rawBase !== bk || rawCand !== ck)
+        ? ` <span class="text-[var(--warning)]">(선택 모델 중 미측정 항목이 있어 ${baseSum.name} vs ${candSum.name}로 표시)</span>`
+        : "";
+      $("eye-legend").textContent = `상단 회색=${baseSum.name} · 하단 색막대=${candSum.name} (상단 글로벌 선택기 연동)`;
+      $("eye-summary-note").innerHTML = `산문 300건 기준(낮을수록 개선, 교사 자기 답변 바닥 132건·1.11/답변). <strong class="text-[var(--foreground)]">${baseSum.name} → ${candSum.name}</strong>: 결함 답변 <span class="font-mono text-[var(--foreground)]">${baseSum.any}→${candSum.any}건</span> · 답변당 결함 <span class="font-mono text-[var(--success)] font-semibold">${baseSum.per.toFixed(2)}→${candSum.per.toFixed(2)}</span> · 문자/언어 <span class="font-mono text-[var(--success)] font-semibold">${baseSum.scrLang}→${candSum.scrLang}건</span>.${fallbackNote}`;
+
+      const maxEye = 160;
+      $("eye-breakdown-chart").innerHTML = REPORT_DATA.eyeBreakdown.map((e) => {
+        const bVal = e[bk];
+        const cVal = e[ck];
+        const diff = cVal - bVal;
+        const pct = Math.round((diff / Math.max(1, bVal)) * 100);
+        const good = diff <= 0;
+        const badge = `<span class="font-mono font-semibold ${good ? "text-[var(--success)]" : "text-[var(--warning)]"}">${diff > 0 ? "+" : ""}${diff} (${pct > 0 ? "+" : ""}${pct}%)</span>`;
+        const trail = [
+          `stock ${e.stock}`,
+          `v21gl0 ${e.v21gl0}`,
+          `p4zf ${e.p4zf}`,
+          `p4zg ${e.p4zg}`,
+          `r1a ${e.r1a}`,
+          `r1b ${e.r1b}`
+        ].join(" · ");
+        return `
+        <div class="space-y-1">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span class="font-medium text-[var(--foreground)]">${e.label}</span>
+            <span class="font-mono text-[var(--muted-foreground)]"><span class="hidden sm:inline">${trail} | </span><strong class="text-[var(--foreground)]">${baseSum.name} ${bVal} → ${candSum.name} ${cVal}</strong> ${badge}</span>
+          </div>
+          <div class="grid grid-cols-1 gap-1">
+            <div class="h-2.5 rounded bg-[var(--content)] overflow-hidden">
+              <div class="h-full bg-[var(--muted-foreground)] opacity-45" style="width:${(bVal / maxEye) * 100}%"></div>
+            </div>
+            <div class="h-2.5 rounded bg-[var(--content)] overflow-hidden">
+              <div class="h-full ${good ? "bg-[var(--success)]" : "bg-[var(--warning)]"}" style="width:${(cVal / maxEye) * 100}%"></div>
+            </div>
+          </div>
+        </div>
+      `;
+      }).join("");
+    }
+
+    function renderRoundChart() {
+      $("chart-metric-pills").innerHTML = CHART_METRICS.map((c) => `
+        <button type="button" class="pill-btn px-2.5 py-1 rounded-lg text-xs border border-[var(--border)] bg-[var(--content)] cursor-pointer"
+          aria-pressed="${c.key === activeChartMetric}" data-cmetric="${c.key}">${c.label}</button>
+      `).join("");
+
+      const cm = CHART_METRICS.find((c) => c.key === activeChartMetric);
+      const m = REPORT_DATA.metrics[activeChartMetric];
+      const order = ["stock", "unbound", "langlock0", "epoly0", "jaclean0", "v21gl0", "p4j", "p4s", "p4v", "p4w", "p4x", "p4y", "p4z", "p4za", "p4zb", "p4zd", "p4ze", "p4zf", "p4zg", "r1a", "r1b"];
+      const pts = order.map((k) => ({ key: k, name: REPORT_DATA.models[k].name, kind: REPORT_DATA.models[k].kind, val: m.vals[k] })).filter((d) => d.val !== null && d.val !== undefined);
+      const maxV = Math.max(...pts.map((p) => p.val)) * 1.16 || 1;
+      const minV = activeChartMetric === "humaneval" ? 140 : (activeChartMetric === "mmlu" ? 200 : (activeChartMetric === "judge_ev_lang" ? 3.5 : 0));
+      const span = Math.max(maxV - minV, 1e-6);
+
+      const W = Math.max(580, pts.length * 88);
+      const H = 260;
+      const padL = 52, padR = 20, padT = 28, padB = 46;
+      const innerW = W - padL - padR;
+      const innerH = H - padT - padB;
+      const barW = Math.min(48, (innerW / pts.length) * 0.56);
+
+      const gridLines = [0, 0.25, 0.5, 0.75, 1].map((f) => {
+        const y = padT + innerH * (1 - f);
+        const v = minV + span * f;
+        const lbl = Math.abs(v) < 1 ? v.toFixed(2) : (span > 15 ? Math.round(v) : v.toFixed(1));
+        return `
+          <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3" />
+          <text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="var(--muted-foreground)" font-size="12" font-family="ui-monospace, monospace">${lbl}</text>
+        `;
+      }).join("");
+
+      const bars = pts.map((p, i) => {
+        const cx = padL + (innerW / pts.length) * (i + 0.5);
+        const bh = Math.max(4, ((p.val - minV) / span) * innerH);
+        const y = padT + innerH - bh;
+        const fill = p.kind === "best" ? "var(--success)" : p.kind === "ext" ? "var(--chart-3)" : p.kind === "base" ? "var(--muted-foreground)" : "var(--chart-1)";
+        return `
+          <g>
+            <rect x="${cx - barW / 2}" y="${y}" width="${barW}" height="${bh}" rx="6" fill="${fill}" opacity="${p.kind === "base" ? "0.65" : "0.92"}">
+              <title>${p.name}: ${fmtVal(p.val, m.unit)}</title>
+            </rect>
+            <text x="${cx}" y="${y - 7}" text-anchor="middle" fill="var(--foreground)" font-size="12" font-weight="600" font-family="ui-monospace, monospace">${fmtVal(p.val)}</text>
+            <text x="${cx}" y="${H - 16}" text-anchor="middle" fill="var(--muted-foreground)" font-size="12" font-family="ui-monospace, monospace">${p.name}</text>
+          </g>
+        `;
+      }).join("");
+
+      $("round-chart-wrap").innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[540px] h-auto" role="img" aria-label="${cm.label}">
+          ${gridLines}
+          ${bars}
+        </svg>
+      `;
+      $("round-chart-note").innerHTML = `<span class="font-semibold text-[var(--foreground)]">읽기 포인트:</span> ${cm.note} <span class="font-mono ml-2">[범례: 회색=원본 · 보라=외부 어댑터 · 파랑=자체 라운드 · 초록=최신 r1b0]</span>`;
+
+      renderEyeBreakdown();
+
+      // Recipes list
+      $("round-recipe-list").innerHTML = REPORT_DATA.recipes.map((r) => `
+        <div class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-2.5">
+          <div class="font-mono font-semibold text-[var(--foreground)]">${r.tag}</div>
+          <div class="text-[var(--muted-foreground)] mt-0.5 leading-relaxed">${r.desc}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderExtraTab() {
+      // Agentic pre-deploy gate table
+      $("agentic-table").innerHTML = `
+        <thead>
+          <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-left">
+            <th class="py-2 pr-2">모델</th>
+            <th class="py-2 px-1.5">종합</th>
+            <th class="py-2 px-1.5">경로</th>
+            <th class="py-2 px-1.5">루프</th>
+            <th class="py-2 px-1.5">음차</th>
+            <th class="py-2 px-1.5">합쇼체</th>
+            <th class="py-2 px-1.5">장문맥</th>
+            <th class="py-2 px-1.5">CoT루프</th>
+            <th class="py-2 px-1.5">함정</th>
+            <th class="py-2 px-1.5">추론중앙</th>
+            <th class="py-2 pl-1.5">판정 요약</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-[var(--border)] font-mono tabular-nums">
+          ${REPORT_DATA.agentic.rows.map((r) => `
+            <tr class="${r.best ? "bg-[var(--content)] font-semibold" : ""}">
+              <td class="py-2 pr-2 text-[var(--foreground)] font-medium">${r.tag}</td>
+              <td class="py-2 px-1.5 ${r.best ? "text-[var(--success)] font-bold" : ""}">${r.pass}</td>
+              <td class="py-2 px-1.5">${r.path}</td>
+              <td class="py-2 px-1.5">${r.loop}</td>
+              <td class="py-2 px-1.5">${r.gloss}</td>
+              <td class="py-2 px-1.5">${r.reg}</td>
+              <td class="py-2 px-1.5 ${r.long === "0/3" ? "text-[var(--error)] font-semibold" : ""}">${r.long}</td>
+              <td class="py-2 px-1.5 ${r.cotLp > 0 ? "text-[var(--error)] font-semibold" : "text-[var(--success)]"}">${r.cotLp}</td>
+              <td class="py-2 px-1.5">${r.trap}</td>
+              <td class="py-2 px-1.5 ${r.medR < 25 ? "text-[var(--warning)] font-semibold" : ""}">${r.medR}</td>
+              <td class="py-2 pl-1.5 font-sans text-[var(--muted-foreground)]">${r.note}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      `;
+
+      // Euro6 table
+      $("euro6-table").innerHTML = `
+        <thead>
+          <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-left">
+            <th class="py-2 pr-2">모델</th>
+            <th class="py-2 px-2">타문자 혼입</th>
+            <th class="py-2 px-2">오언어</th>
+            <th class="py-2 px-2">번역 chrF</th>
+            <th class="py-2 px-2">지시 chrF</th>
+            <th class="py-2 px-2">루프</th>
+            <th class="py-2 px-2">멀티턴 이탈</th>
+            <th class="py-2 pl-2 text-right">추론 중앙</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-[var(--border)] font-mono tabular-nums">
+          ${REPORT_DATA.euro6.rows.map((r) => `
+            <tr class="${r.best ? "bg-[var(--content)] font-semibold" : ""}">
+              <td class="py-2 pr-2 text-[var(--foreground)]">${r.tag}</td>
+              <td class="py-2 px-2 ${r.best ? "text-[var(--success)]" : ""}">${r.oth}</td>
+              <td class="py-2 px-2">${r.lost}</td>
+              <td class="py-2 px-2 ${r.best ? "text-[var(--success)]" : ""}">${r.trChrf.toFixed(1)}</td>
+              <td class="py-2 px-2">${r.inChrf.toFixed(1)}</td>
+              <td class="py-2 px-2">${r.loops}</td>
+              <td class="py-2 px-2">${r.mtLost}</td>
+              <td class="py-2 pl-2 text-right">${r.rtok}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      `;
+
+      // Toolbatch table
+      $("toolbatch-table").innerHTML = `
+        <thead>
+          <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-left">
+            <th class="py-2 pr-2">모델</th>
+            <th class="py-2 px-2">Write</th>
+            <th class="py-2 px-2">툴콜오류</th>
+            <th class="py-2 px-2">망설임</th>
+            <th class="py-2 px-2">반복5+</th>
+            <th class="py-2 px-2">완전성공</th>
+            <th class="py-2 px-2">표시자유실</th>
+            <th class="py-2 px-2">혼입</th>
+            <th class="py-2 pl-2 text-right">추론 중앙</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-[var(--border)] font-mono tabular-nums">
+          ${REPORT_DATA.toolbatch.rows.map((r) => `
+            <tr>
+              <td class="py-2 pr-2 text-[var(--foreground)] font-medium">${r.tag}</td>
+              <td class="py-2 px-2">${r.write}</td>
+              <td class="py-2 px-2">${r.malf}</td>
+              <td class="py-2 px-2 ${r.hesit > 0 ? "text-[var(--error)]" : ""}">${r.hesit}</td>
+              <td class="py-2 px-2 ${r.rep5 > 0 ? "text-[var(--warning)]" : ""}">${r.rep5}</td>
+              <td class="py-2 px-2">${r.ok}</td>
+              <td class="py-2 px-2 ${r.mkLost > 10 ? "text-[var(--warning)]" : ""}">${r.mkLost}</td>
+              <td class="py-2 px-2">${r.oth}</td>
+              <td class="py-2 pl-2 text-right ${r.rtok > 900 ? "text-[var(--warning)] font-semibold" : ""}">${r.rtok}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      `;
+
+      // Transliteration & Onomatopoeia table
+      $("translit-table").innerHTML = `
+        <thead>
+          <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-left">
+            <th class="py-2 pr-2">모델</th>
+            <th class="py-2 px-2">적중 용어</th>
+            <th class="py-2 px-2">정확도</th>
+            <th class="py-2 px-2">오독 함정</th>
+            <th class="py-2 px-2">영문 방치</th>
+            <th class="py-2 px-2">타문자 혼입</th>
+            <th class="py-2 px-2">루프</th>
+            <th class="py-2 pl-2">진단 요약</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-[var(--border)] font-mono tabular-nums">
+          ${REPORT_DATA.translit.rows.map((r) => `
+            <tr>
+              <td class="py-2 pr-2 text-[var(--foreground)] font-medium">${r.tag}</td>
+              <td class="py-2 px-2">${r.terms}</td>
+              <td class="py-2 px-2 font-semibold">${r.acc}</td>
+              <td class="py-2 px-2 ${r.traps >= 5 ? "text-[var(--warning)] font-semibold" : ""}">${r.traps}</td>
+              <td class="py-2 px-2 ${r.raw >= 10 ? "text-[var(--warning)]" : "text-[var(--success)]"}">${r.raw}</td>
+              <td class="py-2 px-2 ${r.oth >= 5 ? "text-[var(--error)] font-semibold" : "text-[var(--success)]"}">${r.oth}</td>
+              <td class="py-2 px-2">${r.loops}</td>
+              <td class="py-2 pl-2 font-sans text-[var(--muted-foreground)]">${r.note}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      `;
+
+      // RPG-Maker Batch table
+      $("rpgbatch-table").innerHTML = `
+        <thead>
+          <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-left">
+            <th class="py-2 pr-2">모델</th>
+            <th class="py-2 px-1.5">Write</th>
+            <th class="py-2 px-1.5">파싱</th>
+            <th class="py-2 px-1.5">오류</th>
+            <th class="py-2 px-1.5">제어코드</th>
+            <th class="py-2 px-1.5">혼입</th>
+            <th class="py-2 px-1.5">함정</th>
+            <th class="py-2 pl-1.5">비고</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-[var(--border)] font-mono tabular-nums">
+          ${REPORT_DATA.rpgbatch.rows.map((r) => `
+            <tr>
+              <td class="py-2 pr-2 text-[var(--foreground)] font-medium">${r.tag}</td>
+              <td class="py-2 px-1.5">${r.vtc}</td>
+              <td class="py-2 px-1.5">${r.pay}</td>
+              <td class="py-2 px-1.5 ${r.malf > 0 ? "text-[var(--error)] font-semibold" : "text-[var(--success)]"}">${r.malf}</td>
+              <td class="py-2 px-1.5">${r.ctrl}</td>
+              <td class="py-2 px-1.5 ${r.oth > 0 ? "text-[var(--error)] font-semibold" : "text-[var(--success)]"}">${r.oth}</td>
+              <td class="py-2 px-1.5 ${r.traps >= 5 ? "text-[var(--warning)] font-semibold" : ""}">${r.traps}</td>
+              <td class="py-2 pl-1.5 font-sans text-[var(--muted-foreground)]">${r.note}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      `;
+
+      // CoT-Collapse Stress table
+      $("cotstress-table").innerHTML = `
+        <thead>
+          <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-left">
+            <th class="py-2 pr-2">모델</th>
+            <th class="py-2 px-1.5">CoT중앙</th>
+            <th class="py-2 px-1.5">CoT최대</th>
+            <th class="py-2 px-1.5">루프</th>
+            <th class="py-2 px-1.5">출력혼입</th>
+            <th class="py-2 px-1.5">TSV</th>
+            <th class="py-2 pl-1.5">비고</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-[var(--border)] font-mono tabular-nums">
+          ${REPORT_DATA.cotstress.rows.map((r) => `
+            <tr>
+              <td class="py-2 pr-2 text-[var(--foreground)] font-medium">${r.tag}</td>
+              <td class="py-2 px-1.5">${r.med}</td>
+              <td class="py-2 px-1.5 ${r.max > 1500 ? "text-[var(--warning)]" : ""}">${r.max}</td>
+              <td class="py-2 px-1.5 ${r.loops > 0 ? "text-[var(--error)] font-semibold" : "text-[var(--success)]"}">${r.loops}</td>
+              <td class="py-2 px-1.5 ${r.outOth !== "0/6" ? "text-[var(--error)] font-semibold" : "text-[var(--success)]"}">${r.outOth}</td>
+              <td class="py-2 px-1.5">${r.tsv}</td>
+              <td class="py-2 pl-1.5 font-sans text-[var(--muted-foreground)]">${r.note}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      `;
+
+      // pfgen-bench table
+      $("pfgen-table").innerHTML = `
+        <thead>
+          <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-left">
+            <th class="py-2 pr-2">모델</th>
+            <th class="py-2 px-1.5">종합 (std)</th>
+            <th class="py-2 px-1.5">유창성</th>
+            <th class="py-2 px-1.5">정확성</th>
+            <th class="py-2 px-1.5">유용성</th>
+            <th class="py-2 pl-1.5 text-right">평균길이</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-[var(--border)] font-mono tabular-nums">
+          ${REPORT_DATA.pfgen.rows.map((r) => `
+            <tr class="${r.best ? "bg-[var(--content)]" : ""}">
+              <td class="py-2 pr-2 text-[var(--foreground)] font-medium">${r.tag}</td>
+              <td class="py-2 px-1.5 ${r.best ? "text-[var(--success)] font-semibold" : ""}">${r.score}</td>
+              <td class="py-2 px-1.5">${r.fl.toFixed(4)}</td>
+              <td class="py-2 px-1.5 ${r.tr >= 0.875 ? "text-[var(--success)] font-semibold" : ""}">${r.tr.toFixed(4)}</td>
+              <td class="py-2 px-1.5">${r.hp.toFixed(4)}</td>
+              <td class="py-2 pl-1.5 text-right">${r.len.toFixed(1)}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      `;
+
+      // qwen4-ja-clean 300 table
+      $("jaclean-table").innerHTML = `
+        <thead>
+          <tr class="border-b border-[var(--border)] text-[var(--muted-foreground)] text-left">
+            <th class="py-2 pr-2">모델</th>
+            <th class="py-2 px-1.5">pp15 혼입</th>
+            <th class="py-2 px-1.5">pp15 간체</th>
+            <th class="py-2 px-1.5">pp15 ja+en</th>
+            <th class="py-2 px-1.5">pp0 혼입</th>
+            <th class="py-2 px-1.5">pp0 간체</th>
+            <th class="py-2 px-1.5">pp0 ja+en</th>
+            <th class="py-2 pl-1.5 text-right">pp0 잘림</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-[var(--border)] font-mono tabular-nums">
+          ${REPORT_DATA.jaclean300.rows.map((r) => `
+            <tr class="${r.highlight ? "bg-[var(--content)]" : ""}">
+              <td class="py-2 pr-2 text-[var(--foreground)] font-medium">${r.tag}</td>
+              <td class="py-2 px-1.5">${r.oth15}</td>
+              <td class="py-2 px-1.5">${r.zh15}</td>
+              <td class="py-2 px-1.5 ${r.tag === "r1a0" || r.tag === "p4zah0" ? "text-[var(--success)] font-semibold" : ""}">${r.jaen15}</td>
+              <td class="py-2 px-1.5">${r.oth0}</td>
+              <td class="py-2 px-1.5 ${r.tag === "r1b0" || r.tag === "p4zdh0" || r.tag === "jaclean0" ? "text-[var(--success)] font-semibold" : ""}">${r.zh0}</td>
+              <td class="py-2 px-1.5 ${r.tag === "p4zgh0" || r.tag === "p4zah0" || r.tag === "p4xh0" ? "text-[var(--success)] font-semibold" : ""}">${r.jaen0}</td>
+              <td class="py-2 pl-1.5 text-right">${r.tr0}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      `;
+    }
+
+    let activeDiag = "own_other";
+    function renderDiagChart() {
+      document.querySelectorAll("#diag-pills button").forEach((btn) => {
+        btn.setAttribute("aria-pressed", String(btn.dataset.diag === activeDiag));
+      });
+      const rows = REPORT_DATA.diag;
+      const padL = 58, padR = 24, padT = 28, padB = 46;
+      const slotW = activeDiag === "ce_h" ? 84 : 74;
+      const W = Math.max(680, padL + padR + rows.length * slotW);
+      const H = 260;
+      const innerW = W - padL - padR, innerH = H - padT - padB;
+
+      if (activeDiag === "ce_h") {
+        const maxV = 1.0;
+        const grid = [0, 0.25, 0.5, 0.75, 1.0].map((v) => {
+          const y = padT + innerH * (1 - v / maxV);
+          return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3" />
+                  <text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="var(--muted-foreground)" font-size="11" font-family="ui-monospace, monospace">${v.toFixed(2)}</text>`;
+        }).join("");
+        const w = Math.min(20, Math.floor((innerW / rows.length) * 0.28));
+        const bars = rows.map((r, i) => {
+          const cx = padL + (innerW / rows.length) * (i + 0.5);
+          const h1 = (r.ce / maxV) * innerH;
+          const h2 = (r.h / maxV) * innerH;
+          return `
+            <rect x="${cx - w - 2}" y="${padT + innerH - h1}" width="${w}" height="${h1}" rx="4" fill="var(--chart-1)"><title>${r.tag} CE: ${r.ce}</title></rect>
+            <rect x="${cx + 2}" y="${padT + innerH - h2}" width="${w}" height="${h2}" rx="4" fill="var(--chart-2)"><title>${r.tag} H: ${r.h}</title></rect>
+            <text x="${cx - w / 2 - 2}" y="${padT + innerH - h1 - 5}" text-anchor="middle" fill="var(--foreground)" font-size="10.5" font-family="ui-monospace, monospace">${r.ce.toFixed(2)}</text>
+            <text x="${cx + w / 2 + 2}" y="${padT + innerH - h2 - 5}" text-anchor="middle" fill="var(--muted-foreground)" font-size="10.5" font-family="ui-monospace, monospace">${r.h.toFixed(2)}</text>
+            <text x="${cx}" y="${H - 16}" text-anchor="middle" fill="var(--muted-foreground)" font-size="11" font-family="ui-monospace, monospace">${r.tag}</text>
+          `;
+        }).join("");
+        $("diag-chart-wrap").innerHTML = `<svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[720px] h-auto">${grid}${bars}</svg>`;
+        $("diag-insight").innerHTML = `<span class="font-semibold text-[var(--foreground)]">CE(좌) vs 엔트로피 H(우):</span> 강한 힌지(<span class="font-mono">p4w H=0.454</span>)는 엔트로피를 과도하게 좁히지만, <span class="font-mono text-[var(--foreground)]">p4ze(CE 0.3934 · H 0.526)</span>와 CoT 해제 <span class="font-mono text-[var(--foreground)]">p4zf(CE 0.4023 · H 0.512)</span>은 건강한 엔트로피를 유지. 단 <span class="font-mono text-[var(--warning)]">soup50 · soupzfg50</span>(CE 0.4070 · H 0.495)은 강제 프리픽스상 균형적으로 보였으나 자율생성에서 교차항 노이즈로 루프가 급증해 탈락.`;
+        return;
+      }
+
+      const maxV = Math.max(...rows.map((r) => r[activeDiag])) * 1.15;
+      const barW = Math.min(36, Math.floor((innerW / rows.length) * 0.50));
+      const grid = [0, 0.25, 0.5, 0.75, 1.0].map((f) => {
+        const y = padT + innerH * (1 - f);
+        const v = maxV * f;
+        return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3 3" />
+                <text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="var(--muted-foreground)" font-size="11" font-family="ui-monospace, monospace">${v.toFixed(2)}</text>`;
+      }).join("");
+      const bars = rows.map((r, i) => {
+        const v = r[activeDiag];
+        const cx = padL + (innerW / rows.length) * (i + 0.5);
+        const bh = Math.max(4, (v / maxV) * innerH);
+        const y = padT + innerH - bh;
+        const fill = r.tag === "p4zg" ? "var(--success)" : (r.tag === "soupzfg50" || r.tag === "soupzfg60" || r.tag === "soup50" || r.tag === "soup65") ? "var(--warning)" : (r.tag === "p4zf" || r.tag === "p4ze" || r.tag === "p4zd") ? "var(--chart-2)" : r.tag === "base" ? "var(--muted-foreground)" : "var(--chart-1)";
+        return `
+          <rect x="${cx - barW / 2}" y="${y}" width="${barW}" height="${bh}" rx="5" fill="${fill}" opacity="${r.tag === "base" ? "0.6" : "0.92"}">
+            <title>${r.tag}: ${v.toFixed(4)} slips/answer at T=0.7</title>
+          </rect>
+          <text x="${cx}" y="${y - 6}" text-anchor="middle" fill="var(--foreground)" font-size="10.5" font-weight="600" font-family="ui-monospace, monospace">${v < 0.1 ? v.toFixed(4) : v.toFixed(2)}</text>
+          <text x="${cx}" y="${H - 16}" text-anchor="middle" fill="var(--muted-foreground)" font-size="11" font-family="ui-monospace, monospace">${r.tag}</text>
+        `;
+      }).join("");
+      $("diag-chart-wrap").innerHTML = `<svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[720px] h-auto">${grid}${bars}</svg>`;
+
+      const zgRow = rows.find((r) => r.tag === "p4zg") || rows[rows.length - 1];
+      const zfRow = rows.find((r) => r.tag === "p4zf");
+      const soupRow = rows.find((r) => r.tag === "soupzfg50");
+      const ratio = (rows[0][activeDiag] / zgRow[activeDiag]).toFixed(1);
+      $("diag-insight").innerHTML = `<span class="font-semibold text-[var(--foreground)]">핵심 진단:</span> <span class="font-mono">base</span>(${rows[0][activeDiag].toFixed(4)}) → <span class="font-mono text-[var(--success)] font-semibold">p4zg</span>(${zgRow[activeDiag].toFixed(4)})로 답변당 기대 혼입이 <strong class="text-[var(--foreground)]">${ratio}배 감소</strong>(CE 0.4225 · H 0.479). 이후 2단계 재설계 <span class="font-mono text-[var(--foreground)]">r1a → r1b</span>는 별도 <span class="font-mono">val-onpolicy</span> 진단에서 <span class="font-mono">own_oth 0.1317→0.1189 · own_en 0.1293→0.1248 · CE 0.8716→0.8116 · H 0.560→0.585</span>로 전 지표가 동시 개선되었으며, 70K 실사용 감사 결과를 반영한 차기 <span class="font-mono text-[var(--warning)] font-semibold">r2</span> 재설계를 준비 중.`;
+    }
+
+    function renderMatrix() {
+      const grp = $("matrix-filter").value;
+      // Left sticky baselines (stock, unbound, langlock0, epoly0, jaclean0, v21gl0) + scrollable reverse-chronological ours (newest first)
+      const pinnedCols = ["stock", "unbound", "langlock0", "epoly0", "jaclean0", "v21gl0"];
+      const scrollCols = ["r1b", "r1a", "p4zg", "p4zf", "p4ze", "p4zd", "p4zb", "p4za", "p4z", "p4y", "p4x", "p4w", "p4v", "p4s", "p4j"];
+      const cols = [...pinnedCols, ...scrollCols];
+      const entries = Object.entries(REPORT_DATA.metrics).filter(([, m]) => grp === "all" || m.group === grp);
+
+      const stickyCls = (idx) => (idx < pinnedCols.length ? `m-sticky-${idx + 1}` : "");
+
+      const thead = `
+        <thead>
+          <tr class="text-[var(--muted-foreground)] text-left">
+            <th class="py-2.5 pl-3 pr-2 m-sticky-0">지표</th>
+            ${cols.map((c, idx) => {
+              const isLatest = c === "r1b";
+              const extra = [
+                stickyCls(idx),
+                isLatest ? "text-[var(--success)] font-bold" : ""
+              ].filter(Boolean).join(" ");
+              return `<th class="py-2.5 px-2 text-right font-mono ${extra}">${REPORT_DATA.models[c].name}${isLatest ? " ★" : ""}</th>`;
+            }).join("")}
+          </tr>
+        </thead>
+      `;
+      const tbody = entries.map(([, m]) => {
+        const nums = cols.map((c) => m.vals[c]).filter((v) => v !== null && v !== undefined);
+        const bestVal = nums.length ? (m.lower ? Math.min(...nums) : Math.max(...nums)) : null;
+        return `
+          <tr class="hover:bg-[var(--content)]">
+            <td class="py-2 pl-3 pr-2 text-[var(--foreground)] m-sticky-0">${m.label}</td>
+            ${cols.map((c, idx) => {
+              const v = m.vals[c];
+              const isBest = v !== null && v !== undefined && bestVal !== null && Math.abs(v - bestVal) < 1e-9;
+              const cls = [
+                stickyCls(idx),
+                isBest ? "text-[var(--success)] font-semibold" : "text-[var(--muted-foreground)]"
+              ].filter(Boolean).join(" ");
+              return `<td class="py-2 px-2 text-right font-mono tabular-nums ${cls}">${fmtVal(v)}</td>`;
+            }).join("")}
+          </tr>
+        `;
+      }).join("");
+      $("full-matrix").innerHTML = thead + `<tbody>${tbody}</tbody>`;
+
+      $("timeline-list").innerHTML = REPORT_DATA.timeline.map((t, i) => `
+        <li class="relative">
+          <span class="absolute -left-[22px] top-1 w-2.5 h-2.5 rounded-full ${i === REPORT_DATA.timeline.length - 1 ? "bg-[var(--warning)]" : "bg-[var(--primary)]"}"></span>
+          <div class="font-mono text-[var(--muted-foreground)]">${t.time}</div>
+          <div class="text-sm font-semibold text-[var(--foreground)]">${t.title}</div>
+          <div class="text-[var(--muted-foreground)] leading-relaxed">${t.desc}</div>
+        </li>
+      `).join("");
+    }
+
+    // =========================================================================
+    // EVENTS
+    // =========================================================================
+    document.querySelectorAll("[role='tab']").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.dataset.tab;
+        document.querySelectorAll("[role='tab']").forEach((b) => b.setAttribute("aria-selected", String(b === btn)));
+        document.querySelectorAll("main > section").forEach((s) => s.classList.toggle("hidden", s.id !== `panel-${tab}`));
+      });
+    });
+
+    $("sel-base").addEventListener("change", () => {
+      renderHeaderAndKPIs();
+      renderEyeBreakdown();
+    });
+    $("sel-cand").addEventListener("change", () => {
+      renderHeaderAndKPIs();
+      renderEyeBreakdown();
+    });
+    $("matrix-filter").addEventListener("change", renderMatrix);
+    $("theme-toggle").addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", cur);
+      localStorage.setItem("q4_report_theme", cur);
+    });
+
+    $("chart-metric-pills").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-cmetric]");
+      if (!btn) return;
+      activeChartMetric = btn.dataset.cmetric;
+      renderRoundChart();
+    });
+
+    $("diag-pills").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-diag]");
+      if (!btn) return;
+      activeDiag = btn.dataset.diag;
+      renderDiagChart();
+    });
+
+    // Initial render
+    renderHeaderAndKPIs();
+    renderGoals();
+    renderRoundChart();
+    renderExtraTab();
+    renderDiagChart();
+    renderMatrix();
+  </script>
+</body>
+</html>

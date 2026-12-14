@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "engine": {
+    "vram-reserve-mib": 512,
+    "conversation-cache-disk-mib": 16384
+  },
+  "models": [
+    {
+      "alias": "qwen4-refinedml",
+      "model": "qwen4-refinedml-ud-q4_k_xl.basalt",
+      "kv": "k8v4",
+      "max-context": 32768,
+      "parallel": 6,
+      "vision": "off"
+    },
+    {
+      "alias": "gemma-4-31b-it",
+      "model": "gemma-4-31b-it.basalt",
+      "max-context": 32768,
+      "parallel": 4,
+      "vision": "off"
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8085,
+    "model-cache-mib": 49152
+  }
+}
