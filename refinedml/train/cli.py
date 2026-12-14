@@ -118,6 +118,8 @@ def _trainer_args(
     if hp.triton_grouped_mm is not None:
         args.append("--triton-grouped-mm" if hp.triton_grouped_mm else "--no-triton-grouped-mm")
     args.append("--fla-conv1d" if hp.fla_conv1d else "--no-fla-conv1d")
+    if hp.mask_empty_think:
+        args.append("--mask-empty-think")
     if resume is not None:
         args += ["--resume", str(resume)]
     return args

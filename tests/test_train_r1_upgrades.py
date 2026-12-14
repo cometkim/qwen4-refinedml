@@ -88,6 +88,63 @@ def test_fla_conv1d_flag_defaults_on_and_maps_to_the_trainer() -> None:
     off = _trainer_args(hp.model_copy(update={"fla_conv1d": False}), **common)
     assert "--no-fla-conv1d" in off
     assert "--fla-conv1d" not in off
+    # Empty-think masking is opt-in: off in the shipped recipes, forwarded when a recipe asks for it.
+    assert hp.mask_empty_think is False
+    assert "--mask-empty-think" not in _trainer_args(hp, **common)
+    assert "--mask-empty-think" in _trainer_args(hp.model_copy(update={"mask_empty_think": True}), **common)
+
+
+class _CharTokenizer:
+    """Character-level stand-in for the chat tokenizer: enough of `apply_chat_template` and `__call__` for encode_conv."""
+
+    def apply_chat_template(self, msgs, tools=None, add_generation_prompt=False, tokenize=False, reasoning_effort="high", **_):
+        out = []
+        for m in msgs:
+            if m["role"] == "assistant":
+                out.append("<|im_start|>assistant\n<think>" + ("</think>" if reasoning_effort == "off" else "") + "\n" + m.get("content", "") + "<|im_end|>\n")
+            else:
+                out.append(f"<|im_start|>{m['role']}\n{m.get('content', '')}<|im_end|>\n")
+        return "".join(out)
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": [ord(c) for c in text]}
+
+
+def _row(effort: str, think: str) -> dict:
+    return {
+        "id": "x",
+        "effort": effort,
+        "history": "keep",
+        "tools": False,
+        "turns": [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "think": think, "answer": "Hi there.", "tool_calls": []},
+        ],
+    }
+
+
+def test_mask_empty_think_drops_only_the_closing_of_an_empty_think() -> None:
+    pytest.importorskip("torch")
+    from refinedml.train import train_lora as tl
+
+    tok = _CharTokenizer()
+    close = tok(tl.NL + tl.NL + "</think>")["input_ids"]
+    base = len(tok(tok.apply_chat_template([{"role": "user", "content": "Hello"}], reasoning_effort="high") + tl.HEAD)["input_ids"])
+
+    plain_ids, plain = tl.encode_conv(tok, _row("high", ""), 4096)
+    assert plain_ids[base : base + len(close)] == close and plain[base] >= 0  # learned: "close the thinking at once"
+
+    ids, masked = tl.encode_conv(tok, _row("high", ""), 4096, mask_empty_think=True)
+    assert ids == plain_ids
+    assert masked[base : base + len(close)] == [-100] * len(close)
+    learned_after = [x for x in masked[base + len(close) :] if x >= 0]
+    assert "".join(chr(c) for c in learned_after).startswith(tl.NL * 2 + "Hi there.")  # the answer is still learned
+
+    # A turn that reasons, and a non-thinking row, are untouched by the option.
+    for effort, think in (("high", "Let me greet the user in their language."), ("off", "")):
+        a_ids, a_lab = tl.encode_conv(tok, _row(effort, think), 4096)
+        b_ids, b_lab = tl.encode_conv(tok, _row(effort, think), 4096, mask_empty_think=True)
+        assert (a_ids, a_lab) == (b_ids, b_lab) and any(x >= 0 for x in b_lab)
 
 
 def test_exempt_tool_calls_and_kl_math_with_torch() -> None:

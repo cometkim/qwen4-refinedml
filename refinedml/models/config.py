@@ -70,6 +70,7 @@ class TrainHyperparams(BaseModel, extra="forbid"):
     blackwell_fuse: bool = True
     triton_grouped_mm: bool | None = None
     fla_conv1d: bool = True
+    mask_empty_think: bool = False
 
 
 class TrainRecipeConfig(BaseModel, extra="forbid"):

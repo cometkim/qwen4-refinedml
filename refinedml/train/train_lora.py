@@ -533,7 +533,7 @@ def exempt_token_positions(tok, gen, ids, extra_char_spans=()):
     return out
 
 
-def encode_conv(tok, ex, max_len, focus=None, marks=None, exempt=None):
+def encode_conv(tok, ex, max_len, focus=None, marks=None, exempt=None, mask_empty_think=False):
     """(ids, labels) of a line with turns: the conversation as the chat template renders it, and where an assistant
     turn is learned, what the model generates for it (after the template's "<think>": the reasoning, the end of the
     thinking, the answer, a tool call, the end token) in place of the template's compact rendering of that turn.
@@ -542,7 +542,9 @@ def encode_conv(tok, ex, max_len, focus=None, marks=None, exempt=None):
     range asks, a turn whose ranges cannot be placed counted in "lost".  MARKS, a list, gets for each learned assistant
     turn (think_from, think_to, answer_from, answer_to) - the positions among IDS of its reasoning's tokens and of
     its answer's (tool calls with them), None where the tokenizer places neither.  EXEMPT, a list, gets the positions
-    among IDS of tokens inside <tool_call>...</tool_call> or fenced code blocks (```...```) so script-ban ignores them."""
+    among IDS of tokens inside <tool_call>...</tool_call> or fenced code blocks (```...```) so script-ban ignores them.
+    MASK_EMPTY_THINK: a learned turn of the thinking mode that carries no reasoning has the tokens that close its
+    <think> dropped from the labels, so the row teaches its answer and tool call but never "close the thinking at once"."""
     tools = ex["tools"] if isinstance(ex.get("tools"), list) else ([WRITE] if ex.get("tools") else None)
     effort = ex["effort"]
     keep = ex.get("history", "keep") == "keep"
@@ -596,6 +598,10 @@ def encode_conv(tok, ex, max_len, focus=None, marks=None, exempt=None):
                 gen = NL + (t.get("think") or "").strip() + NL + "</think>" + NL * 2 + answer + calls
             base = len(ids)
             piece(gen, True)
+            if mask_empty_think and effort != "off" and not (t.get("think") or "").strip():
+                close = tok(NL + NL + "</think>", add_special_tokens=False)["input_ids"]
+                if ids[base : base + len(close)] == close:
+                    labels[base : base + len(close)] = [-100] * len(close)
             a0 = len(gen) - len(answer) - len(calls)
             if focus is not None and answer and t.get("focus"):
                 found = focus_positions(tok, gen, a0, t["focus"], ids[base:])
@@ -1167,6 +1173,9 @@ def main():
                          "F.conv1d reference fallback (default: True when FLA is importable)")
     ap.add_argument("--tito-probe", action=argparse.BooleanOptionalAction, default=True,
                     help="run fail-fast startup probe verifying chat template thinking-carry and TITO prefix stability (default: True)")
+    ap.add_argument("--mask-empty-think", action=argparse.BooleanOptionalAction, default=False,
+                    help="a learned thinking-mode turn that carries no reasoning does not learn the tokens that close its <think> "
+                         "(default: False). Rows that reason are untouched; the model is only never taught to close the thinking at once.")
     a = ap.parse_args()
     if a.script_ban_answer is None:
         a.script_ban_answer = a.script_ban
@@ -1216,7 +1225,7 @@ def main():
         foc = {"pos": [], "lost": 0} if ("turns" in r and any(t.get("focus") for t in r["turns"] if t.get("role") == "assistant")) else None
         marks = [] if ("turns" in r and not r.get("kd")) else None
         ex_pos = [] if (a.exempt_tool_calls and "turns" in r and not r.get("kd")) else None
-        ex = encode_exit(tok, r, a.max_len, marks, ex_pos) if "prefix" in r else encode_conv(tok, r, a.max_len, foc, marks, ex_pos) if "turns" in r else encode(tok, r, a.max_len)
+        ex = encode_exit(tok, r, a.max_len, marks, ex_pos) if "prefix" in r else encode_conv(tok, r, a.max_len, foc, marks, ex_pos, mask_empty_think=a.mask_empty_think) if "turns" in r else encode(tok, r, a.max_len)
         if ex is None:
             long += 1
             continue
@@ -1268,6 +1277,17 @@ def main():
     n_kd = sum(len(kd_of[k]["ids"]) for k in kd_of)
     print("%d examples (%d dropped as longer than %d tokens), %.0f tokens each, %.0f of them learned; %d lines of on-policy distillation (%d tokens judged, %d left out: the teacher's tokens are not in the line)" % (
         len(data), long, a.max_len, n_tokens / max(1, len(data)), n_learn / max(1, len(data)), len(kd_of), n_kd, unmatched), flush=True)
+    if a.mask_empty_think and not a.eval_only:
+        # a learned turn of the thinking mode that carries no reasoning has its <think> closed for it; that closing is left out
+        n_unlearned_close = 0
+        for r in kept:
+            if "turns" not in r or r.get("kd") or r.get("effort") == "off":
+                continue
+            said = [t for t in r["turns"] if t.get("role") == "assistant"]
+            for k, t in enumerate(said):
+                if not (t.get("think") or "").strip() and (r.get("history", "keep") == "keep" or k == len(said) - 1):
+                    n_unlearned_close += 1
+        print("the closing of %d empty <think> blocks is not learned (mask-empty-think)" % n_unlearned_close, flush=True)
     ban_on = a.script_ban > 0 or a.script_ban_answer > 0
     eng_on = a.script_ban_english > 0 or a.script_ban_english_answer > 0
     if ban_on and (a.script_ban_answer != a.script_ban or (eng_on and a.script_ban_english_answer != a.script_ban_english)):
