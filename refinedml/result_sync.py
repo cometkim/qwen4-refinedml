@@ -1,0 +1,283 @@
+"""Lossless cross-host collection of tag/run-scoped evaluation & gate artifacts.
+
+Remote SSH nodes (e.g. DGX Spark) write evaluation output to their own `runs/` tree.  The
+scheduler/scorecard runs on the controller host (RTX 5090), so those files must be brought back
+without clobbering the large cumulative local ledgers (`runs.jsonl` currently holds 280+ MB of
+historical tag rows).
+
+Rules:
+  * Shared ledgers ``runs/eval/runs*.jsonl`` are **merged**, never overwritten: only rows whose
+    ``"tag"`` equals the requested tag are pulled from the peer, and new rows are appended only
+    when their ``(tag, id)`` key is not already present locally. Historical tags stay untouched.
+  * Tag-isolated artifacts (pfgen shards, jaclean_dev, ibench predictions/runs, records JSONs,
+    the requested run's loop diagnostic) are copied by relative path into the local ``runs/`` tree.
+  * All remote access uses the scheduler's native Windows OpenSSH resolution.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from refinedml.config import resolve_path
+from refinedml.dashboard import resolve_node_transport, resolve_scp_bin, resolve_ssh_bin
+
+_MANIFEST_TEMPLATE = r'''
+import glob, json, os
+workdir = os.path.expanduser(__WORKDIR__)
+os.chdir(workdir)
+tag = __TAG__
+run_name = __RUN__
+repo = os.getcwd()
+data_root = None
+envf = os.path.join(repo, ".env")
+if os.path.isfile(envf):
+    for line in open(envf, encoding="utf-8", errors="replace"):
+        s = line.strip()
+        if s.startswith("REFINEDML_DATA_DIR="):
+            data_root = s.split("=", 1)[1].strip().strip('"').strip("'")
+if data_root:
+    data_root = os.path.expanduser(data_root)
+    if not os.path.isabs(data_root):
+        data_root = os.path.abspath(os.path.join(repo, data_root))
+    runs_dir = os.path.join(data_root, "runs")
+else:
+    runs_dir = os.path.join(repo, "runs")
+out = {"runs_dir": runs_dir, "shared": [], "files": []}
+if os.path.isdir(runs_dir):
+    eval_dir = os.path.join(runs_dir, "eval")
+    if os.path.isdir(eval_dir):
+        for p in sorted(glob.glob(os.path.join(eval_dir, "runs*.jsonl"))):
+            if os.path.isfile(p):
+                out["shared"].append(os.path.basename(p))
+    patterns = [
+        "ext/pfgen-bench/result/p4-" + tag + "/**/*",
+        "eval/jaclean_dev/" + tag + "/**/*",
+        "ibench/*/pred." + tag + "*.jsonl*",
+        "ibench/*/runs." + tag + "*.jsonl*",
+        "ibench/*/eval." + tag + "-nd/**/*",
+        "ibench/meme/judge." + tag + "-nd/**/*",
+        "records/*-" + tag + ".json",
+    ]
+    if run_name:
+        patterns.append("train/" + run_name + "/loop-diag-64k.json")
+    for pat in patterns:
+        for p in sorted(glob.glob(os.path.join(runs_dir, pat), recursive=True)):
+            if os.path.isfile(p):
+                rel = os.path.relpath(p, runs_dir).replace(os.sep, "/")
+                if rel not in out["files"]:
+                    out["files"].append(rel)
+print(json.dumps(out))
+'''
+
+_FILTER_TEMPLATE = r'''
+import json, sys
+path = __PATH__
+tag = __TAG__
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+with open(path, "rb") as fh:
+    for raw in fh:
+        s = raw.decode("utf-8", errors="replace").strip()
+        if not s:
+            continue
+        try:
+            row = json.loads(s)
+        except Exception:
+            continue
+        if row.get("tag") == tag:
+            sys.stdout.write(s + "\n")
+'''
+
+
+def _b64(s: str) -> str:
+    return base64.b64encode(s.encode("utf-8")).decode("ascii")
+
+
+def _remote_cmd(script: str) -> str:
+    return f"echo {_b64(script)} | base64 -d | python3 -"
+
+
+def _manifest_script(tag: str, run_name: str, workdir: str) -> str:
+    return (
+        _MANIFEST_TEMPLATE.replace("__WORKDIR__", json.dumps(workdir))
+        .replace("__TAG__", json.dumps(tag))
+        .replace("__RUN__", json.dumps(run_name))
+    )
+
+
+def _filter_script(path: str, tag: str) -> str:
+    return _FILTER_TEMPLATE.replace("__PATH__", json.dumps(path)).replace("__TAG__", json.dumps(tag))
+
+
+def _ssh_capture(ssh_bin: str, host: str, script: str, timeout_s: int = 300) -> str:
+    proc = subprocess.run(
+        [ssh_bin, "-o", "BatchMode=yes", host, _remote_cmd(script)],
+        capture_output=True,
+        timeout=timeout_s,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace")[-400:]
+        raise RuntimeError(f"ssh {host} failed (rc={proc.returncode}): {err}")
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+def merge_tagged_jsonl(local_path: Path, tag: str, incoming_lines: list[str]) -> dict[str, int]:
+    """Append only new ``(tag, id)`` rows for ``tag``; leave every existing line untouched.
+
+    Returns counts of added rows and skipped duplicate rows.  Non-matching or malformed remote lines
+    are ignored defensively; this helper never rewrites the existing cumulative ledger.
+    """
+    local_path = Path(local_path)
+    seen: set[str] = set()
+    if local_path.is_file():
+        with local_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    row = json.loads(s)
+                except ValueError:
+                    continue
+                if row.get("tag") == tag and row.get("id") is not None:
+                    seen.add(str(row.get("id")))
+    new_lines: list[str] = []
+    duplicates = 0
+    for raw in incoming_lines:
+        s = raw.strip()
+        if not s:
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        if row.get("tag") != tag:
+            continue
+        ident = row.get("id")
+        if ident is not None:
+            key = str(ident)
+            if key in seen:
+                duplicates += 1
+                continue
+            seen.add(key)
+        new_lines.append(s)
+    if new_lines:
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        needs_newline = False
+        if local_path.is_file() and local_path.stat().st_size > 0:
+            with local_path.open("rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                needs_newline = fh.read(1) != b"\n"
+        with local_path.open("a", encoding="utf-8", newline="\n") as fh:
+            if needs_newline:
+                fh.write("\n")
+            for s in new_lines:
+                fh.write(s + "\n")
+    return {"added": len(new_lines), "duplicates": duplicates}
+
+
+def _manifest_for_node(node: Any, host: str, tag: str, run_name: str, ssh_bin: str) -> dict[str, Any]:
+    workdir = node.remote_workdir or "."
+    out = _ssh_capture(ssh_bin, host, _manifest_script(tag, run_name, workdir), timeout_s=120)
+    for line in reversed(out.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        return {
+            "runs_dir": str(data.get("runs_dir") or ""),
+            "shared": list(data.get("shared") or []),
+            "files": list(data.get("files") or []),
+        }
+    raise RuntimeError(f"sync-results: no JSON manifest returned by {host}: {out[-300:]!r}")
+
+
+def sync_results_from_remote(
+    cfg: Any,
+    *,
+    tag: str,
+    run_name: str = "",
+    dry_run: bool = False,
+    emit: Any = None,
+) -> dict[str, Any]:
+    """Collect tag/run-scoped remote artifacts from every enabled SSH node into the local runs tree."""
+    say = emit or (lambda msg: print(msg, flush=True))
+    local_runs = Path(resolve_path("runs"))
+    ssh_bin = resolve_ssh_bin()
+    scp_bin = resolve_scp_bin()
+    summary: dict[str, Any] = {
+        "tag": tag,
+        "run_name": run_name,
+        "rows_added": 0,
+        "shared_files": 0,
+        "files_copied": 0,
+        "nodes": [],
+    }
+    for node in cfg.nodes:
+        if not getattr(node, "enabled", False):
+            continue
+        mode, detail, _ = resolve_node_transport(node)
+        if mode != "ssh":
+            continue
+        host = detail
+        manifest = _manifest_for_node(node, host, tag, run_name, ssh_bin)
+        node_summary = {
+            "node_id": node.id,
+            "host": host,
+            "shared": {},
+            "files": [],
+            "rows_added": 0,
+            "files_copied": 0,
+        }
+        for rel in manifest["shared"]:
+            remote_path = f"{manifest['runs_dir']}/eval/{rel}".replace("//", "/")
+            lines = _ssh_capture(ssh_bin, host, _filter_script(remote_path, tag), timeout_s=300).splitlines()
+            if dry_run:
+                node_summary["shared"][rel] = {"would_fetch_rows": len(lines)}
+                say(f"[sync-results] DRY-RUN {node.id}: {rel}: {len(lines)} row(s) for tag={tag}")
+                continue
+            local_path = local_runs / "eval" / rel
+            stats = merge_tagged_jsonl(local_path, tag, lines)
+            node_summary["shared"][rel] = stats
+            node_summary["rows_added"] += stats["added"]
+            if stats["added"] or stats["duplicates"]:
+                say(
+                    f"[sync-results] {node.id}: {rel}: +{stats['added']} row(s) for tag={tag} "
+                    f"({stats['duplicates']} duplicate key(s) skipped)"
+                )
+        for rel in manifest["files"]:
+            node_summary["files"].append(rel)
+            if dry_run:
+                say(f"[sync-results] DRY-RUN {node.id}: would copy runs/{rel}")
+                continue
+            dest = local_runs / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + ".sync-part")
+            remote_spec = f"{host}:{manifest['runs_dir']}/{rel}".replace("//", "/")
+            rc = subprocess.run([scp_bin, "-q", remote_spec, str(tmp)]).returncode
+            if rc != 0 or not tmp.is_file():
+                raise RuntimeError(f"sync-results: scp failed ({rc}) for {remote_spec}")
+            os.replace(tmp, dest)
+            node_summary["files_copied"] += 1
+        summary["rows_added"] += node_summary["rows_added"]
+        summary["shared_files"] += len(manifest["shared"])
+        summary["files_copied"] += node_summary["files_copied"]
+        summary["nodes"].append(node_summary)
+        if not dry_run:
+            say(
+                f"[sync-results] {node.id}: merged {len(manifest['shared'])} shared ledger(s) "
+                f"(+{node_summary['rows_added']} rows) and copied {node_summary['files_copied']} file(s)"
+            )
+    if not summary["nodes"]:
+        say("[sync-results] no enabled remote SSH nodes in topology — nothing to collect")
+    return summary

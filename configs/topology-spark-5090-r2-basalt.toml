@@ -275,7 +275,7 @@ requires = ["metricx"]
 preferred_node = "rtx5090"
 movable = false
 priority = 70
-cmd = "uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate refinedml-eval --score metricx --tags {tag}"
+cmd = "uv run refinedml-schedule sync-results --topology configs/topology-spark-5090-r2-basalt.toml --tag {tag} --run-name {run_name} && uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate refinedml-eval --score metricx --tags {tag}"
 
 [[tasks]]
 id = "teacher-judge-eye"
@@ -286,7 +286,7 @@ work_units = 50.4
 depends_on = ["eval-core-s0", "eval-meme"]
 requires = ["teacher"]
 priority = 68
-cmd = "uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid} && uv run python engines/basalt/serve_basalt.py ensure --pid-file {basalt_pid} --log-file {basalt_log} && uv run --extra eval refinedml-teacher judge --tags {tag} --workers {teacher_workers} && uv run --extra eval refinedml-teacher spans --tags {tag} --limit 300 --workers {teacher_workers} && uv run --extra eval refinedml-eval --score meme-judge --tags {tag} --workers {teacher_workers} && uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid}"
+cmd = "uv run refinedml-schedule sync-results --topology configs/topology-spark-5090-r2-basalt.toml --tag {tag} --run-name {run_name} && uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid} && uv run python engines/basalt/serve_basalt.py ensure --pid-file {basalt_pid} --log-file {basalt_log} && uv run --extra eval refinedml-teacher judge --tags {tag} --workers {teacher_workers} && uv run --extra eval refinedml-teacher spans --tags {tag} --limit 300 --workers {teacher_workers} && uv run --extra eval refinedml-eval --score meme-judge --tags {tag} --workers {teacher_workers} && uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid}"
 
 [[tasks]]
 id = "score-summary"
@@ -299,4 +299,4 @@ requires = ["cpu"]
 preferred_node = "rtx5090"
 movable = false
 priority = 60
-cmd = "uv run refinedml-eval --score goals,euro6,toolbatch,translit,rpgbatch,cotstress,agentic,agentic-70k,pfgen,jaclean,ibench --tags stock,v21gl0,p4zfh0,r1b0,{tag}"
+cmd = "uv run refinedml-schedule sync-results --topology configs/topology-spark-5090-r2-basalt.toml --tag {tag} --run-name {run_name} && uv run refinedml-eval --score goals,euro6,toolbatch,translit,rpgbatch,cotstress,agentic,agentic-70k,pfgen,jaclean,ibench --tags stock,v21gl0,p4zfh0,r1b0,{tag}"
