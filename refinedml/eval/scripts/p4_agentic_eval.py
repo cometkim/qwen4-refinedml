@@ -1587,6 +1587,12 @@ def build_tasks_70k():
         print(f"  {t['id']:16s}: ~{chars // 3:,} est tokens ({chars:,} chars, {len(t['turns'])} turns)")
 
 
+def _short_request_error(exc):
+    """Slug for the `cut(...)` fail reason: `http_400` for a refused request, else a trimmed message."""
+    m = re.search(r"HTTP Error (\d+)", str(exc))
+    return f"http_{m.group(1)}" if m else re.sub(r"\W+", "_", str(exc)[:40]).strip("_")
+
+
 def run_task(task, tag, seed, preserve_thinking=True):
     t0 = time.time()
     sb = os.path.join(SANDBOX, f"{tag}_{task['id']}")
@@ -1678,16 +1684,33 @@ def run_task(task, tag, seed, preserve_thinking=True):
     raw_defects = []
     max_rounds = 4 if tools else 1
     new_turns = []
+    request_error = None
 
     for rnd in range(max_rounds):
-        reply = student(
-            messages_of(conv, with_reasoning=preserve_thinking),
-            effort=task.get("effort", "high"),
-            seed=(seed + 13 * rnd) % 2**31,
-            temperature=0.7,
-            max_tokens=8192,
-            tools=tools,
-        )
+        try:
+            reply = student(
+                messages_of(conv, with_reasoning=preserve_thinking),
+                effort=task.get("effort", "high"),
+                seed=(seed + 13 * rnd) % 2**31,
+                temperature=0.7,
+                max_tokens=8192,
+                tools=tools,
+            )
+        except RuntimeError as exc:
+            # A refused request -- typically a prompt that no longer fits the server's context window once the
+            # carried reasoning grows -- fails this task; it must not abandon the whole gate.
+            request_error = str(exc)
+            reply = {
+                "think": "",
+                "answer": "",
+                "tool_calls": [],
+                "finish": f"error:{_short_request_error(exc)}",
+                "reasoning_tokens": 0,
+                "completion_tokens": 0,
+            }
+            calls += 1
+            finish = reply["finish"]
+            break
         calls += 1
         rt += reply["reasoning_tokens"] or 0
         ct += reply["completion_tokens"] or 0
@@ -1732,6 +1755,7 @@ def run_task(task, tag, seed, preserve_thinking=True):
         "completion_tokens": ct,
         "finish": finish,
         "raw_defects": raw_defects,
+        "request_error": request_error,
         "ok": True,
     }
 

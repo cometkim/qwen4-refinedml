@@ -95,11 +95,17 @@ def write_basalt_config(
     teacher_alias: str = "gemma-4-31b-it",
     teacher_ctx: int = 32768,
     teacher_kv: str = "fp8",
+    fit_max_tokens: bool = True,
 ) -> Path:
     """Write a deterministic Basalt v2 JSON config (single student model or unified student+teacher router)."""
     s = RefinedMLSettings()
     out_path = s.resolve(out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    engine: dict[str, Any] = {"vram-reserve-mib": int(vram_reserve_mib)}
+    if fit_max_tokens:
+        # Basalt never truncates: a request whose prompt + max_tokens overruns the window is refused with HTTP 400.
+        # Shorten max_tokens to the room left instead, so a long-reasoning turn on a near-window prompt still runs.
+        engine["fit-max-tokens"] = True
     student_entry: dict[str, Any] = {
         "alias": alias,
         "model": str(s.resolve(pack_path)),
@@ -131,7 +137,7 @@ def write_basalt_config(
 
     cfg: dict[str, Any] = {
         "version": 2,
-        "engine": {"vram-reserve-mib": int(vram_reserve_mib)},
+        "engine": engine,
         "models": models,
         "server": {"host": host, "port": int(port)},
     }
