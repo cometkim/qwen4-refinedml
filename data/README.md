@@ -2,7 +2,7 @@
 
 All datasets in `data/` are 100% clean-room synthetic or curated from self-observed structural failure patterns and refined via **Teacher-Guided On-Policy Refinement** (`google/gemma-4-31b-it` + Stock `Qwen4` reference anchoring).
 
-The `5,009` training examples are partitioned losslessly by **structural schema and training intent** into seven subdirectories, alongside six held-out validation splits (`validation/`) and seven held-out evaluation suites (`eval_suites/`, including the 24-task `agentic` pre-deployment gate).
+The `5,009` training examples are partitioned losslessly by **structural schema and training intent** into seven subdirectories, alongside seven held-out validation splits (`validation/`, `222` rows) and eight held-out evaluation suites (`eval_suites/`, `1,407` IDs, including the 33-task multilingual `agentic` pre-deployment gate and the 6-task `67.4K–70.0K` `agentic-70k` long-horizon stress gate).
 
 ## Directory Overview
 
@@ -15,8 +15,8 @@ The `5,009` training examples are partitioned losslessly by **structural schema 
 | [`tool_calling_batch/`](tool_calling_batch/) | Train | 502 | `00_base`: 461 · `01_p4zh`: 6 · `02_r1_redesign`: 35 | 2–7 turns + `tools=true` | Batch localization via `Write`/`Read`/`Edit`/`Bash`/`Glob`, verbatim non-ASCII paths, control codes |
 | [`loop_exit_antidotes/`](loop_exit_antidotes/) | Train | 356 | `00_base`: 272 · `01_p4zh`: 64 · `02_r1_redesign`: 20 | `prefix`/`learn` (298) + direct (58) | Recovery from CoT cycling, Chinese `<think>` newline loops, glossary cycles, pre-tool stalls |
 | [`capability_anchors/`](capability_anchors/) | Train | 721 | `00_base`: 721 | 2-turn (`turns`) | Base coding, reasoning, writing, formatting, and non-Latin clean-answer preservation |
-| [`validation/`](validation/) | Val | 210 | 6 splits (`val*.jsonl`) | Held-out val | Single-load post-training cross-entropy & logit diagnostics across core/on-policy/euro6/translit |
-| [`eval_suites/`](eval_suites/) | Eval | 1,392 | 7 suites (`tasks_*.jsonl`) | Task specs | Strictly held-out benchmarks incl. `tasks_agentic_eval.jsonl` (24 tasks; `0/0` overlap with train) |
+| [`validation/`](validation/) | Val | 222 | 7 splits (`val*.jsonl`) | Held-out val | Single-load post-training cross-entropy & logit diagnostics across core/on-policy/euro6/translit/agentic-r2 |
+| [`eval_suites/`](eval_suites/) | Eval | 1,407 | 8 suites (`tasks_*.jsonl`) | Task specs | Strictly held-out benchmarks incl. 33-task `tasks_agentic_eval.jsonl` & 6-task 70K `tasks_agentic_70k.jsonl` (`0/0` overlap with train) |
 
 ## Incremental Shards & Dataset Operations (`refinedml-data`)
 
@@ -46,6 +46,6 @@ Every `assemble` run writes a sidecar `<out>.manifest.json` with shard SHA-256 d
 
 ## Leakage & Clean-Room Hygiene Policy
 
-- **Zero held-out overlap**: Every training row is verified against all `1,392` tasks in `eval_suites/` by both exact `id` match and normalized user-prompt hash.
+- **Zero held-out overlap**: Every training row is verified against all `1,407` tasks in `eval_suites/` by both exact `id` match and normalized user-prompt hash.
 - **Zero private/copyrighted content**: Zero personal paths, hostnames, API keys, or commercial game assets/titles are permitted in `data/`, Git, or HF Space.
 - **Native reasoning preservation**: Assistant turns preserve Qwen4 `<think>...</think>` reasoning rather than collapsing CoT into zero-thought templates.
