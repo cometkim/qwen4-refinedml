@@ -188,8 +188,9 @@ def test_r2_configs_validate_cleanly():
     assert {
         "data-verify",
         "train-s1",
+        "prepare-spark",
+        "prepare-5090",
         "diag-loop-64k",
-        "merge-q4",
         "gate-agentic",
         "gate-agentic-70k",
         "eval-ibench",
@@ -197,3 +198,54 @@ def test_r2_configs_validate_cleanly():
         "score-summary",
     } <= ids
     assert any("val-agentic-r2.jsonl" in p for p in rc.paths.eval_vals)
+
+    btopo = load_typed_toml(repo / "configs" / "topology-spark-5090-r2-basalt.toml", MultiNodeTopologyConfig)
+    bids = {t.id for t in btopo.tasks}
+    assert {
+        "data-verify",
+        "train-s1",
+        "prepare-basalt-spark",
+        "prepare-basalt-5090",
+        "diag-loop-64k",
+        "gate-agentic",
+        "gate-agentic-70k",
+        "score-summary",
+    } <= bids
+    assert all("strata" not in t.cmd.lower() for t in btopo.tasks)
+
+
+def test_deterministic_strata_and_basalt_config_writers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("REFINEDML_DATA_DIR", str(tmp_path))
+    from engines.basalt.prepare_eval import write_basalt_config
+    from engines.strata.make_gguf_cfg import write_strata_config
+
+    s_out = write_strata_config(
+        out=Path("runs/engines/strata-r2a0.json"),
+        trunk=Path("runs/engines/trunk40-UD-Q4_K_XL.r2a0.gguf"),
+        pack=Path("runs/engines/pack-r2a0"),
+        ctx=98304,
+        gpu=0,
+    )
+    assert s_out == (tmp_path / "runs" / "engines" / "strata-r2a0.json").resolve()
+    scfg = json.loads(s_out.read_text(encoding="utf-8"))
+    assert scfg["args"][scfg["args"].index("--kv") + 1] == "int8"
+    assert scfg["args"][scfg["args"].index("--max-context") + 1] == "98304"
+
+    b_out = write_basalt_config(
+        out=Path("runs/engines/basalt-r2a0-96k.json"),
+        pack_path=Path("runs/engines/qwen4-r2a0.basalt"),
+        alias="qwen4-35b-a3b",
+        ctx=98304,
+        kv="int8",
+        max_running=2,
+        gpu=0,
+        port=8095,
+        teacher_pack=tmp_path / "gemma4.basalt",
+    )
+    assert b_out == (tmp_path / "runs" / "engines" / "basalt-r2a0-96k.json").resolve()
+    bcfg = json.loads(b_out.read_text(encoding="utf-8"))
+    assert bcfg["version"] == 2
+    assert len(bcfg["models"]) == 2
+    assert bcfg["models"][0]["kv"] == "int8"
+    assert bcfg["models"][0]["max-context"] == 98304
+    assert bcfg["server"]["port"] == 8095

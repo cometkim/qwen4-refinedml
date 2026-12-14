@@ -76,6 +76,18 @@ def resolve_ssh_bin() -> str:
     return shutil.which("ssh") or "ssh"
 
 
+def resolve_scp_bin() -> str:
+    """Prefer native Windows OpenSSH `scp.exe` over Git Bash MSYS2 `scp.exe`."""
+    override = os.environ.get("REFINEDML_SCP_BIN")
+    if override:
+        return override
+    if os.name == "nt":
+        win_scp = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "OpenSSH" / "scp.exe"
+        if win_scp.is_file():
+            return str(win_scp)
+    return shutil.which("scp") or "scp"
+
+
 def energy_log_path() -> Path:
     return schedule_dir() / "energy.jsonl"
 

@@ -176,6 +176,18 @@ def main():
     ap.add_argument("--scale", type=float, default=1.0, help="the adapter's strength on top of its own scale")
     ap.add_argument("--records")
     a = ap.parse_args()
+    try:
+        from refinedml.models.settings import RefinedMLSettings
+
+        _s = RefinedMLSettings()
+        a.lora = str(_s.resolve(a.lora))
+        a.weights = str(_s.resolve(a.weights))
+        a.src_trunk = str(_s.resolve(a.src_trunk))
+        a.out_trunk = str(_s.resolve(a.out_trunk))
+        if a.records:
+            a.records = str(_s.resolve(a.records))
+    except Exception:
+        pass
     cfg = json.load(open(os.path.join(a.lora, "adapter_config.json"), encoding="utf-8"))
     if cfg.get("modules_to_save"):
         raise SystemExit("an adapter with modules to save whole: not taken here (only LoRA)")
@@ -255,6 +267,7 @@ def main():
     t0 = time.time()
     if os.path.abspath(a.src_trunk) == os.path.abspath(a.out_trunk):
         raise SystemExit("the merged trunk is a new file: --out-trunk must differ from --src-trunk")
+    os.makedirs(os.path.dirname(os.path.abspath(a.out_trunk)), exist_ok=True)
     shutil.copyfile(a.src_trunk, a.out_trunk)
     log("copied the trunk in %.0f s" % (time.time() - t0))
     with open(a.out_trunk, "r+b") as out:
@@ -271,6 +284,7 @@ def main():
     log("wrote %d tensors into %s in %.0f s; the re-encoding error at most %.5f of the weight rms" % (
         len(report), a.out_trunk, time.time() - t0, max(x["reencode_error_rms"] / max(1e-30, x["weight_rms"]) for x in report)))
     if a.records:
+        os.makedirs(os.path.dirname(os.path.abspath(a.records)), exist_ok=True)
         json.dump({"src": a.src_trunk, "out": a.out_trunk, "lora": a.lora, "scale": a.scale, "rslora": rs, "tensors": report},
                   open(a.records, "w", encoding="utf-8"), indent=1)
         log("record: %s" % a.records)

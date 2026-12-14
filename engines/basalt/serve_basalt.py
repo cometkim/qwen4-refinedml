@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import shutil
 import subprocess
@@ -89,7 +90,15 @@ def manage(
 ) -> None:
     """Start, stop, or health-check an independent Basalt server."""
     s = RefinedMLSettings()
-    eff_port = port if port is not None else s.basalt_port
+    pid_file = s.resolve(pid_file)
+    log_file = s.resolve(log_file)
+    cfg_path = s.resolve(config or s.basalt_config).resolve()
+    cfg_port: int | None = None
+    if cfg_path.is_file():
+        with contextlib.suppress(Exception):
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_port = int((raw_cfg.get("server") or {}).get("port") or 0) or None
+    eff_port = port if port is not None else (cfg_port or s.basalt_port)
     health_url = f"http://127.0.0.1:{eff_port}"
 
     if action == EngineAction.stop:
@@ -99,7 +108,6 @@ def manage(
         typer.echo(f"[basalt] {health_url}: {'READY' if ok else 'DOWN'} | {body[:240]}")
         raise typer.Exit(code=0 if ok else 1)
 
-    cfg_path = (config or s.basalt_config).resolve()
     if not cfg_path.is_file():
         typer.echo(f"[basalt] Missing config: {cfg_path}", err=True)
         raise typer.Exit(code=1)
@@ -107,8 +115,17 @@ def manage(
     if action == EngineAction.ensure:
         ok, body = _health(health_url)
         if ok:
-            typer.echo(f"[basalt] Already warm on {health_url} | {body[:160]}")
-            return
+            if not pid_file.is_file():
+                typer.echo(f"[basalt] Already warm on {health_url} | {body[:160]}")
+                return
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+                cmd_str = " ".join(psutil.Process(pid).cmdline())
+                if cfg_path.name.lower() in cmd_str.lower():
+                    typer.echo(f"[basalt] Already warm on {health_url} with {cfg_path.name} (PID {pid}).")
+                    return
+            except Exception:
+                pass
 
     _stop(pid_file)
     log_file.parent.mkdir(parents=True, exist_ok=True)
