@@ -26,7 +26,7 @@ from typing import Annotated, Any
 
 import typer
 
-from refinedml.dashboard import resolve_scp_bin
+from refinedml.dashboard import _read_dotenv_var, resolve_scp_bin
 from refinedml.models.settings import RefinedMLSettings
 
 app = typer.Typer(add_completion=False, help="Deterministic Basalt v2 pack build & config generator.")
@@ -241,7 +241,10 @@ def prepare(
         tmp_shard2 = engines_dir / f"qwen4-{tag}-00002-of-00002.gguf"
 
         if lora_dir is not None and sync_lora_from_env and not (lora_dir / "adapter_model.safetensors").is_file():
-            peer = os.environ.get(sync_lora_from_env, "").strip()
+            # The scheduler may run with a bare Windows process environment (its own settings were read
+            # from .env by pydantic, not exported to os.environ). Fall back to the .env entry so the
+            # detached multi-node DAG can still scp the LoRA from the peer host.
+            peer = (os.environ.get(sync_lora_from_env, "").strip() or _read_dotenv_var(sync_lora_from_env))
             if not peer:
                 typer.echo(f"[prepare-basalt] Peer env {sync_lora_from_env!r} unset.", err=True)
                 raise typer.Exit(code=1)

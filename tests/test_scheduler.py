@@ -20,6 +20,7 @@ from refinedml.dashboard import (
 from refinedml.models.scheduler import NodeProfile, NodeTelemetry, ScheduleRunState
 from refinedml.scheduler import (
     app,
+    apply_skip_tasks,
     apply_topology_overrides,
     audit_placement,
     compute_schedule,
@@ -652,3 +653,30 @@ def test_mid_task_node_migration_splits_timeline_segments() -> None:
     assert s2["start_min"] >= by_id["teacher-judge-eye"]["end_min"]
     # Segment 1 on spark must start after its upstream gate-agentic finishes!
     assert s1["start_min"] >= by_id["gate-agentic"]["end_min"]
+
+
+def test_skip_tasks_marks_slots_skipped_and_rejects_unknown() -> None:
+    cfg = load_multi_topology(TOPO_DUAL)
+    slots, makespan = compute_schedule(cfg, optimize=True)
+    state = ScheduleRunState(
+        run_name="skip-test",
+        topology_name=cfg.topology.name,
+        tag="skip0",
+        created_utc="2026-12-15T00:00:00Z",
+        updated_utc="2026-12-15T00:00:00Z",
+        slots=slots,
+        makespan_min=makespan,
+        status="running",
+    )
+    skipped = apply_skip_tasks(state, ["train-s1"])
+    assert skipped == {"train-s1"}
+    slot = next(s for s in state.slots if s.task_id == "train-s1")
+    assert slot.status == "skipped" and slot.exit_code == 0 and slot.actual_min == 0.0
+    assert slot.start_min == 0.0 and slot.end_min == 0.0
+    fixed_skip = {s.task_id: s for s in state.slots if s.task_id in skipped}
+    slots2, makespan2 = compute_schedule(cfg, optimize=True, fixed_slots=fixed_skip)
+    assert makespan2 < makespan * 0.5
+    assert next(s for s in slots2 if s.task_id == "gate-agentic").start_min <= 2.0
+    assert apply_skip_tasks(state, ["train-s1"]) == set()
+    with pytest.raises(ValueError, match="unknown task id"):
+        apply_skip_tasks(state, ["no-such-task"])
