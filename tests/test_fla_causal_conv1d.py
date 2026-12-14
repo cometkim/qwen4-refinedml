@@ -34,47 +34,69 @@ def patched():
     return q4m.causal_conv1d_forward
 
 
-def _conv(dilation: int = 1) -> torch.nn.Conv1d:
+def _conv(dtype: torch.dtype, dilation: int = 1) -> torch.nn.Conv1d:
     torch.manual_seed(0)
     conv = torch.nn.Conv1d(CHANNELS, CHANNELS, WIDTH, groups=CHANNELS, bias=True, dilation=dilation)
     with torch.no_grad():
         conv.weight.normal_(0.0, 0.05)
         conv.bias.normal_(0.0, 0.05)
-    return conv.to(device="cuda", dtype=DTYPE)
+    return conv.to(device="cuda", dtype=dtype)
 
 
 def _run(fn, base: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """One forward+backward through `fn` the way DeltaNet calls it: `[B, D, T]` view in, contiguous `[B, T, D]` out."""
-    conv = _conv()
+    conv = _conv(base.dtype)
     x_btd = base.clone().requires_grad_(True)
     y_btd = fn(conv, x_btd.transpose(1, 2), None, 0, activation="silu").transpose(1, 2)
     y_btd.float().square().sum().backward()
     return y_btd.detach().clone(), x_btd.grad.detach().clone(), conv.weight.grad.detach().clone()
 
 
-@pytest.mark.parametrize(("batch", "length"), [(2, 392), (1, 1024), (3, 72)])
-def test_route_matches_reference_forward_and_backward(patched, batch: int, length: int) -> None:
-    base = torch.randn(batch, length, CHANNELS, device="cuda", dtype=DTYPE)
+def _autotuner_cache(kernel):
+    """The tuned-config cache of a Triton kernel, unwrapping the heuristic/dispatch layers FLA stacks on it."""
+    node = kernel
+    for _ in range(4):
+        if isinstance(getattr(node, "cache", None), dict):
+            return node.cache
+        node = getattr(node, "fn", None)
+    pytest.skip("FLA autotuner does not expose its tuned-config cache")
+
+
+@pytest.mark.parametrize(
+    ("batch", "length", "dtype"), [(2, 392, DTYPE), (1, 1024, DTYPE), (3, 72, DTYPE), (2, 392, torch.float32)]
+)
+def test_route_matches_reference_forward_and_backward(patched, batch: int, length: int, dtype: torch.dtype) -> None:
+    base = torch.randn(batch, length, CHANNELS, device="cuda", dtype=dtype)
     reference = _run(patched._refinedml_orig, base)
     route = _run(patched, base)
-    # bf16 in and out with fp32 accumulation on both paths: a few bf16 ulps of the ~0.05-magnitude outputs.
     for name, want, got in zip(("output", "dx", "dweight"), reference, route, strict=True):
-        torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-3, msg=lambda m, name=name: f"{name}: {m}")
+        print(f"  {str(dtype):16} ({batch}, {length}): {name:8} max|diff|={(got.float() - want.float()).abs().max():.3e}")
+    if dtype == torch.float32:
+        # Same algorithm: everything, the weight gradient included, agrees to fp32 round-off.
+        for want, got in zip(reference, route, strict=True):
+            torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
+        return
+    # bf16 in and out with fp32 accumulation on both paths: a few bf16 ulps of the ~0.05-magnitude outputs.
+    torch.testing.assert_close(route[0], reference[0], rtol=2e-2, atol=2e-3)
+    torch.testing.assert_close(route[1], reference[1], rtol=2e-2, atol=2e-3)
+    # The weight gradient sums over every token and the two paths add in a different order, so entries that nearly
+    # cancel differ by a few bf16 ulps of the largest entry. Training never reads it: the conv is frozen.
+    ulp = torch.finfo(dtype).eps
+    scale = max(1.0, reference[2].abs().max().item())
+    torch.testing.assert_close(route[2], reference[2], rtol=2 * ulp, atol=4 * ulp * scale)
 
 
 def test_variable_lengths_reuse_one_tuned_config(patched) -> None:
     from fla.modules.causal_conv1d import ops
 
-    conv = _conv()
+    conv = _conv(DTYPE)
     for length in (96, 160, 392, 1024, 2048, 4096, 8192):
         x_btd = torch.randn(1, length, CHANNELS, device="cuda", dtype=DTYPE, requires_grad=True)
         y = patched(conv, x_btd.transpose(1, 2), None, 0, activation="silu")
         y.transpose(1, 2).float().sum().backward()
     # The autotuner keys on (channels, width, dtypes) only: seven different lengths must not grow its cache.
     for kernel in (ops.causal_conv1d_fwd_kernel, ops.causal_conv1d_bwd_kernel):
-        if not hasattr(kernel, "cache"):
-            pytest.skip("FLA autotuner does not expose its tuned-config cache")
-        assert len(kernel.cache) == 1
+        assert len(_autotuner_cache(kernel)) == 1
 
 
 def test_unsupported_calls_fall_back_to_the_reference(patched) -> None:
@@ -83,12 +105,12 @@ def test_unsupported_calls_fall_back_to_the_reference(patched) -> None:
     with torch.no_grad():
         # An activation FLA does not implement, and a dilated conv, both take the pristine path.
         assert torch.equal(
-            patched(_conv(), base.transpose(1, 2), None, 0, activation="gelu"),
-            reference(_conv(), base.transpose(1, 2), None, 0, activation="gelu"),
+            patched(_conv(DTYPE), base.transpose(1, 2), None, 0, activation="gelu"),
+            reference(_conv(DTYPE), base.transpose(1, 2), None, 0, activation="gelu"),
         )
         assert torch.equal(
-            patched(_conv(dilation=2), base.transpose(1, 2), None, 0, activation="silu"),
-            reference(_conv(dilation=2), base.transpose(1, 2), None, 0, activation="silu"),
+            patched(_conv(DTYPE, dilation=2), base.transpose(1, 2), None, 0, activation="silu"),
+            reference(_conv(DTYPE, dilation=2), base.transpose(1, 2), None, 0, activation="silu"),
         )
 
 
