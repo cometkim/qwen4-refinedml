@@ -25,11 +25,70 @@ def _nd_tag(tag: str) -> str:
     return tag if tag.endswith("-nd") else f"{tag}-nd"
 
 
+def merge_shards(bench_dir: Path, nd: str, key: str) -> Path:
+    """Merge any race-free shard files (`pred.<nd>.s*of*.jsonl`) into `pred.<nd>.jsonl` (deduplicated by `key`)."""
+    merged_pred = bench_dir / f"pred.{nd}.jsonl"
+    shard_preds = sorted(bench_dir.glob(f"pred.{nd}.s*of*.jsonl"))
+    if shard_preds:
+        by_key: dict[str, dict] = {}
+        sources = ([merged_pred] if merged_pred.is_file() else []) + shard_preds
+        for sp in sources:
+            for ln in sp.read_text(encoding="utf-8").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    row = json.loads(ln)
+                except Exception:  # noqa: BLE001
+                    continue
+                k = str(row.get(key, ""))
+                if k:
+                    by_key[k] = row
+        existing_n = (
+            sum(1 for ln in merged_pred.read_text(encoding="utf-8").splitlines() if ln.strip())
+            if merged_pred.is_file()
+            else 0
+        )
+        if len(by_key) > existing_n:
+            merged_pred.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in by_key.values()) + "\n",
+                encoding="utf-8",
+            )
+    merged_runs = bench_dir / f"runs.{nd}.jsonl"
+    shard_runs = sorted(bench_dir.glob(f"runs.{nd}.s*of*.jsonl"))
+    if shard_runs:
+        by_id: dict[str, dict] = {}
+        sources = ([merged_runs] if merged_runs.is_file() else []) + shard_runs
+        for sp in sources:
+            for ln in sp.read_text(encoding="utf-8").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    row = json.loads(ln)
+                except Exception:  # noqa: BLE001
+                    continue
+                k = str(row.get("id", ""))
+                if k:
+                    by_id[k] = row
+        existing_n = (
+            sum(1 for ln in merged_runs.read_text(encoding="utf-8").splitlines() if ln.strip())
+            if merged_runs.is_file()
+            else 0
+        )
+        if len(by_id) > existing_n:
+            merged_runs.write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in by_id.values()) + "\n",
+                encoding="utf-8",
+            )
+    return merged_pred
+
+
 def _ensure_rule_scores(tag: str) -> None:
     nd = _nd_tag(tag)
     # 1) InstTrans (600 subset, rule-based IF via --skip-judge)
     it_dir = IBENCH_RUNS / "insttrans"
-    it_pred = it_dir / f"pred.{nd}.jsonl"
+    it_pred = merge_shards(it_dir, nd, "case_id")
     it_out = it_dir / f"eval.{nd}"
     it_sum = it_out / "summary.json"
     it_eval = IBENCH_REPO / "insttrans" / "evaluate.py"
@@ -54,7 +113,7 @@ def _ensure_rule_scores(tag: str) -> None:
 
     # 2) Sandglass (3600 full, rule-based syllable reward via --skip-judge)
     sg_dir = IBENCH_RUNS / "sandglass"
-    sg_pred = sg_dir / f"pred.{nd}.jsonl"
+    sg_pred = merge_shards(sg_dir, nd, "case_id")
     sg_out = sg_dir / f"eval.{nd}"
     sg_sum = sg_out / "summary.json"
     sg_eval = IBENCH_REPO / "sandglass" / "evaluate.py"
@@ -76,7 +135,7 @@ def _ensure_rule_scores(tag: str) -> None:
 def _judge_meme(tag: str, workers: int = 4, limit: int = 1200) -> int:
     nd = _nd_tag(tag)
     mm_dir = IBENCH_RUNS / "meme"
-    mm_pred = mm_dir / f"pred.{nd}.jsonl"
+    mm_pred = merge_shards(mm_dir, nd, "sentence_id")
     mm_eval = IBENCH_REPO / "meme" / "evaluate.py"
     if not mm_pred.is_file():
         print(f"[ibench] meme predictions missing: {mm_pred}", file=sys.stderr)
