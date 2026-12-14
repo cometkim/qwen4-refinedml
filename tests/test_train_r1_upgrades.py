@@ -72,6 +72,24 @@ def test_r1_kl_sft_config_and_cli_args() -> None:
     assert mem_no_head.lora_and_optim_gib < mem_with_head.lora_and_optim_gib
 
 
+def test_fla_conv1d_flag_defaults_on_and_maps_to_the_trainer() -> None:
+    cfg = load_typed_toml(REPO_ROOT / "configs/train-r2a-kl-sft.toml", TrainRecipeConfig)
+    hp = cfg.train
+    # The FLA causal conv1d route replaces the F.conv1d reference fallback, so new rounds opt in by default.
+    assert hp.fla_conv1d is True
+    common = dict(
+        weights=Path("weights/Qwen4-35B-A3B"),
+        train_jsonl=Path("runs/assembled/train.jsonl"),
+        val_jsonl=None,
+        out_dir=Path("runs/train/r2a"),
+        resume=None,
+    )
+    assert "--fla-conv1d" in _trainer_args(hp, **common)
+    off = _trainer_args(hp.model_copy(update={"fla_conv1d": False}), **common)
+    assert "--no-fla-conv1d" in off
+    assert "--fla-conv1d" not in off
+
+
 def test_exempt_tool_calls_and_kl_math_with_torch() -> None:
     torch = pytest.importorskip("torch")
     import torch.nn.functional as F
