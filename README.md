@@ -117,7 +117,7 @@ uv run refinedml-data assemble --mode full --out runs/sft-r1/train.jsonl
 # Clean r2 assembly (drops legacy CoT-truncation rows & caps narrow toolbatch without mutating shards):
 uv run refinedml-data assemble --mode full \
   --exclude-groups toolexit,fastexit,tooldirect,writexit,listexit,cotexit \
-  --exclude-ids r1-anc-sub-yield- --cap-groups toolbatch=90 \
+  --exclude-ids r1-anc-sub-yield- --cap-groups toolbatch-write=30,toolbatch-rpg=30,toolbatch-chain=15,toolbatch-script=15 \
   --out runs/assembled/train-r2a.jsonl
 
 # Or incremental replay when continuing from an existing adapter at lower LR:
