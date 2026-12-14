@@ -130,6 +130,7 @@ class RefinedMLSettings(BaseSettings, env_file=REPO_ROOT / ".env", env_file_enco
     basalt_bin: str = Field(default="basalt", validation_alias=AliasChoices("BASALT_BIN"))
     basalt_dir: Path = Field(default=Path("."), validation_alias=AliasChoices("BASALT_DIR"))
     basalt_config: Path = Field(default=Path("basalt/gemma4-31b.json"), validation_alias=AliasChoices("BASALT_CONFIG"))
+    basalt_src_gguf: str = Field(default="", validation_alias=AliasChoices("BASALT_SRC_GGUF"))
     basalt_base_pack: str = Field(default="", validation_alias=AliasChoices("BASALT_BASE_PACK"))
     basalt_convert_py: str = Field(default="", validation_alias=AliasChoices("BASALT_CONVERT_PY"))
     basalt_teacher_pack: str = Field(default="", validation_alias=AliasChoices("BASALT_TEACHER_PACK"))
