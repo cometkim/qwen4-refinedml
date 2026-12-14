@@ -143,8 +143,13 @@ def attach_router_lora(
     alpha: float,
     rslora: bool = True,
     layer_ids: list[int] | None = None,
+    dtype: torch.dtype = torch.float32,
 ) -> list[nn.Parameter]:
-    """Attach low-rank trainable LoRA deltas directly onto `layer.mlp.gate` (`Qwen4MoeTextTopKRouter`)."""
+    """Attach low-rank trainable LoRA deltas directly onto `layer.mlp.gate` (`Qwen4MoeTextTopKRouter`).
+
+    Defaults to `float32` (`fp32_router`) because router LoRA uses tiny learning rates (e.g. `lr * 0.25 = 5e-6`),
+    where plain BF16 round-to-nearest stalls >90% of updates to zero (~1 MB total for 28 layers in FP32).
+    """
     if rank <= 0:
         return []
     layers = inner_model.model.layers
@@ -165,8 +170,8 @@ def attach_router_lora(
             params.extend([gate.lora_A, gate.lora_B])
             continue
         w = gate.weight
-        lora_a = nn.Parameter(torch.empty((rank, gate.hidden_dim), device=w.device, dtype=torch.bfloat16))
-        lora_b = nn.Parameter(torch.zeros((gate.num_experts, rank), device=w.device, dtype=torch.bfloat16))
+        lora_a = nn.Parameter(torch.empty((rank, gate.hidden_dim), device=w.device, dtype=dtype))
+        lora_b = nn.Parameter(torch.zeros((gate.num_experts, rank), device=w.device, dtype=dtype))
         nn.init.kaiming_uniform_(lora_a, a=math.sqrt(5))
         gate.lora_A = lora_a
         gate.lora_B = lora_b

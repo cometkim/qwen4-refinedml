@@ -79,3 +79,11 @@ exempt_tool_calls = true
 kl_anchor = 0.15
 kl_mode = "forward"
 kl_exempt_focus = true
+
+# Blackwell SM120/SM121 acceleration (empirically +89% tok/s on DGX Spark GB10: 194 -> 366 tok/s, identical loss):
+# - BF16 PEFT LoRA + AdamWBF16 (256-tensor fused Triton stochastic rounding on SM121) + FP32 Router LoRA (`fp32_router`)
+# - Zero-sync `live_rows` + Triton Grouped GEMM + selective Inductor fusion (`mHC`/`RMSNorm`/`RMSNormGated`)
+optimizer = "adamw_bf16"
+lora_dtype = "bf16"
+blackwell_fuse = true
+triton_grouped_mm = true

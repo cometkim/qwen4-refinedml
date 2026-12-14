@@ -624,6 +624,12 @@ def build_training_plan(
     if hp.kl_anchor > 0.0:
         # Extra no_grad reference forward pass via disable_adapter() adds ~22% wall time.
         base_toks *= 0.78
+    if hp.blackwell_fuse:
+        # Zero-sync live_rows + Triton grouped GEMM + selective Inductor fusion (empirically +31% over live_rows baseline).
+        base_toks *= 1.31
+    if hp.lora_dtype == "bf16":
+        # Eliminates 158x per-pass fp32 LoRA casts/matmuls paired with AdamWBF16 SR (+18% measured on GB10).
+        base_toks *= 1.18
     if hw.gpu_bw_gbs and hw.gpu_bw_gbs > 10.0:
         ratio = hw.gpu_bw_gbs / REF_GPU_BW_GBS
         est_tps = round(base_toks * min(4.5, max(0.25, ratio**0.72)), 1)

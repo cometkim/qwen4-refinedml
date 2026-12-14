@@ -121,29 +121,53 @@ class FrozenGroupedMM(torch.autograd.Function):
 
 
 def int8_experts_forward(self, hidden_states, top_k_index, top_k_weights):
-    """the experts forward of transformers: with bf16 weights on CUDA (training), torch._grouped_mm runs directly on
-    the sorted live token-expert rows with zero padding and zero host sync; otherwise falls back to the padded bmm slab."""
+    """the experts forward of transformers: with bf16 weights on CUDA (training), runs zero-sync Triton grouped GEMM
+    on Blackwell SM120/SM121 (or torch._grouped_mm elsewhere) over the sorted live token-expert rows; otherwise falls
+    back to the padded bmm slab.  Precomputed `live_rows` (1-D int64 indices set once per pass in loss_of) eliminates
+    per-layer `aten::nonzero` host synchronizations."""
+    from refinedml.train.triton_kernels import TritonFrozenGroupedMM, should_use_triton_grouped_mm
+
     n, k = hidden_states.shape[0], top_k_index.shape[-1]
     experts = (self.gate_up_q if hasattr(self, "gate_up_q") else self.gate_up_w).shape[0]
-    order = torch.argsort(top_k_index.reshape(-1), stable=True)
-    e = top_k_index.reshape(-1)[order].long()
-    t = torch.arange(n, device=e.device).repeat_interleave(k)[order]
-    weight = top_k_weights.reshape(-1)[order].to(hidden_states.dtype)
-    pad = getattr(self, "pad_rows", None)             # the rows of a padded pass that are padding (loss_of sets it)
-    if pad is not None:
-        live = ~pad[t]      # padded rows all route the same way and would crowd a few experts; they earn nothing
-        e, t, weight = e[live], t[live], weight[live]
-    if e.numel() == 0:
-        return torch.zeros_like(hidden_states)
+    live_rows = getattr(self, "live_rows", None)
+    if live_rows is not None:
+        if live_rows.numel() == 0:
+            return torch.zeros_like(hidden_states)
+        idx_use = top_k_index[live_rows]
+        wt_use = top_k_weights[live_rows]
+        n_live = live_rows.shape[0]
+        order = torch.argsort(idx_use.reshape(-1), stable=True)
+        e = idx_use.reshape(-1)[order].long()
+        t = live_rows[torch.arange(n_live, device=e.device).repeat_interleave(k)[order]]
+        weight = wt_use.reshape(-1)[order].to(hidden_states.dtype)
+    else:
+        order = torch.argsort(top_k_index.reshape(-1), stable=True)
+        e = top_k_index.reshape(-1)[order].long()
+        t = torch.arange(n, device=e.device).repeat_interleave(k)[order]
+        weight = top_k_weights.reshape(-1)[order].to(hidden_states.dtype)
+        pad = getattr(self, "pad_rows", None)             # legacy fallback when live_rows is not precomputed
+        if pad is not None:
+            live = ~pad[t]      # padded rows all route the same way and would crowd a few experts; they earn nothing
+            e, t, weight = e[live], t[live], weight[live]
+        if e.numel() == 0:
+            return torch.zeros_like(hidden_states)
     counts = torch.bincount(e, minlength=experts)
     w1, s1 = self.parts("gate_up")
     w2, s2 = self.parts("down")
     if s1 is None and s2 is None and hidden_states.is_cuda and hasattr(torch, "_grouped_mm"):
         offs = torch.cumsum(counts, 0, dtype=torch.int32)
         x = hidden_states[t].to(torch.bfloat16)
-        h = FrozenGroupedMM.apply(x, w1.transpose(1, 2), offs)
-        gate, up = h.chunk(2, dim=-1)
-        y = FrozenGroupedMM.apply(self.act_fn(gate) * up, w2.transpose(1, 2), offs)
+        use_triton_gmm = getattr(self, "use_triton_grouped_mm", None)
+        if use_triton_gmm is None:
+            use_triton_gmm = should_use_triton_grouped_mm(hidden_states.device)
+        if use_triton_gmm:
+            h = TritonFrozenGroupedMM.apply(x, w1, offs)
+            gate, up = h.chunk(2, dim=-1)
+            y = TritonFrozenGroupedMM.apply(self.act_fn(gate) * up, w2, offs)
+        else:
+            h = FrozenGroupedMM.apply(x, w1.transpose(1, 2), offs)
+            gate, up = h.chunk(2, dim=-1)
+            y = FrozenGroupedMM.apply(self.act_fn(gate) * up, w2.transpose(1, 2), offs)
         final_hidden_states = torch.zeros_like(hidden_states)
         return final_hidden_states.index_add(0, t, y.to(hidden_states.dtype) * weight[:, None])
     start = torch.cumsum(counts, 0) - counts
@@ -270,6 +294,7 @@ def load_int8(path, device, experts="int8", ngram="cuda"):
     from accelerate import init_empty_weights
     from transformers import Qwen4MoeConfig, Qwen4MoeForCausalLM
     from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+    from refinedml.train.triton_kernels import precompute_live_rows
 
     cfg = Qwen4MoeConfig.from_pretrained(path).get_text_config()
     cfg._attn_implementation = "sdpa"
@@ -536,7 +561,12 @@ def encode_conv(tok, ex, max_len, focus=None, marks=None, exempt=None):
             msgs.append({"role": "tool", "tool_call_id": t.get("tool_call_id", "call_0"), "content": t.get("content", "")})
         else:
             msgs.append({"role": t["role"], "content": t.get("content", "")})
-    full = tok.apply_chat_template(msgs, tools=tools, add_generation_prompt=False, tokenize=False, reasoning_effort=effort)
+    try:
+        full = tok.apply_chat_template(
+            msgs, tools=tools, add_generation_prompt=False, tokenize=False, reasoning_effort=effort, preserve_thinking=keep
+        )
+    except TypeError:
+        full = tok.apply_chat_template(msgs, tools=tools, add_generation_prompt=False, tokenize=False, reasoning_effort=effort)
     head = HEAD + ("</think>" if effort == "off" else "")
     end = tok(END, add_special_tokens=False)["input_ids"]
     ids, labels, pos, k = [], [], 0, 0
@@ -1124,6 +1154,16 @@ def main():
                     help="set KL weight to 0 on teacher-edited focus spans (and always on loop-exit antidote rows) so stock does not fight teacher edits (default: True)")
     ap.add_argument("--checkpoint-above", type=int, default=0,
                     help="enable gradient checkpointing proactively whenever a pass has > N padded tokens (0 disables; avoids wasted OOM retries on wide batches)")
+    ap.add_argument("--optimizer", choices=("auto", "adamw_fused", "adamw_bf16"), default="auto",
+                    help="optimizer backend: auto uses AdamWBF16 (SM90/SM100/SM120/SM121 fused Triton SR) whenever any trainable param is bf16, else fused fp32 AdamW")
+    ap.add_argument("--lora-dtype", choices=("fp32", "bf16"), default="fp32",
+                    help="parameter dtype for PEFT LoRA weights (bf16 halves optimizer memory and pairs automatically with AdamWBF16 stochastic rounding)")
+    ap.add_argument("--blackwell-fuse", action=argparse.BooleanOptionalAction, default=True,
+                    help="selectively torch.compile Qwen4 RMSNorm, RMSNormGated, and 4-stream GatedResidual mHC blocks on CUDA+Triton (default: True)")
+    ap.add_argument("--triton-grouped-mm", action=argparse.BooleanOptionalAction, default=None,
+                    help="use zero-sync Triton grouped GEMM for frozen bf16 experts (default: auto-enabled on SM120/SM121)")
+    ap.add_argument("--tito-probe", action=argparse.BooleanOptionalAction, default=True,
+                    help="run fail-fast startup probe verifying chat template thinking-carry and TITO prefix stability (default: True)")
     a = ap.parse_args()
     if a.script_ban_answer is None:
         a.script_ban_answer = a.script_ban
@@ -1142,6 +1182,24 @@ def main():
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(os.path.join(a.weights, "tokenizer-compat"))   # the checkpoint's own tokenizer wants tiktoken
+    if a.tito_probe and not a.eval_only:
+        from refinedml.eval.tito_probe import probe_chat_template
+
+        tito_rep = probe_chat_template(tok)
+        print(
+            "tito_probe: ok=%s effort_think=%s tool_think=%s preserve_think=%s tito_tool=%s tito_nudge=%s"
+            % (
+                tito_rep.ok,
+                tito_rep.effort_opens_think,
+                tito_rep.tool_chain_keeps_think,
+                tito_rep.preserve_thinking_keeps_think,
+                tito_rep.tito_tool_prefix_exact,
+                tito_rep.tito_nudge_prefix_exact,
+            ),
+            flush=True,
+        )
+        if not tito_rep.ok:
+            sys.exit("tito_probe failed: " + "; ".join(tito_rep.issues))
     rows = [] if a.eval_only else [json.loads(l) for l in open(a.train, encoding="utf-8") if l.strip()]
     if a.limit:
         rows = rows[: a.limit]
@@ -1310,6 +1368,16 @@ def main():
             a.router_lora_rank, a.router_lora_alpha, a.rslora, len(rtr_layers),
             sum(p.numel() for p in router_params), a.router_lr_mult), flush=True)
     model.print_trainable_parameters()
+    from refinedml.train.adamw_bf16 import AdamWBF16, clip_and_step
+    from refinedml.train.triton_kernels import enable_blackwell_fusions, precompute_live_rows
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+    from refinedml.train.triton_kernels import precompute_live_rows
+
+    if a.triton_grouped_mm is not None:
+        q4m.Qwen4MoeTextExperts.use_triton_grouped_mm = bool(a.triton_grouped_mm)
+    if a.blackwell_fuse and not a.eval_only and str(a.device).startswith("cuda"):
+        fused_counts = enable_blackwell_fusions(inner_base, enabled=True)
+        print("blackwell_fuse: compiled %s" % fused_counts, flush=True)
     if a.eval_only:
         val_files = ([a.val] if a.val else []) + list(a.eval_val or [])
         for vpath in val_files:
@@ -1320,12 +1388,34 @@ def main():
             forb_diag(a, tok, model, path)
         return
     rtr_set = {id(p) for p in router_params}
-    base_params = [p for p in model.parameters() if p.requires_grad and id(p) not in rtr_set]
+    if a.lora_dtype == "bf16":
+        with torch.no_grad():
+            for p in model.parameters():
+                if p.requires_grad and id(p) not in rtr_set and p.dtype != torch.bfloat16:
+                    p.data = p.data.to(torch.bfloat16)
+    base_named = [(n, p) for n, p in model.named_parameters() if p.requires_grad and id(p) not in rtr_set]
+    rtr_named = [(f"router_lora.{i}", p) for i, p in enumerate(router_params)]
+    base_params = [p for _, p in base_named]
     params = base_params + list(router_params)
-    param_groups = [{"params": base_params, "lr": a.lr}]
+    param_groups = [{"params": base_params, "param_names": [n for n, _ in base_named], "lr": a.lr}]
     if router_params:
-        param_groups.append({"params": list(router_params), "lr": a.lr * a.router_lr_mult})
-    opt = torch.optim.AdamW(param_groups, a.lr, betas=(0.9, 0.95), weight_decay=0.0, fused=True)
+        param_groups.append(
+            {"params": list(router_params), "param_names": [n for n, _ in rtr_named], "lr": a.lr * a.router_lr_mult}
+        )
+    has_bf16_trainable = any(p.dtype == torch.bfloat16 for p in params)
+    use_adamw_bf16 = a.optimizer == "adamw_bf16" or (a.optimizer == "auto" and has_bf16_trainable)
+    if use_adamw_bf16:
+        opt = AdamWBF16(param_groups, lr=a.lr, betas=(0.9, 0.95), weight_decay=0.0)
+        print("optimizer: %s" % opt.describe(), flush=True)
+    else:
+        opt = torch.optim.AdamW(
+            [{"params": g["params"], "lr": g["lr"]} for g in param_groups],
+            a.lr,
+            betas=(0.9, 0.95),
+            weight_decay=0.0,
+            fused=True,
+        )
+        print("optimizer: torch.optim.AdamW(fused=True), %d fp32 tensors" % len(params), flush=True)
     steps_per_epoch = math.ceil(len(data) / a.accum)
     total_steps = max(1, round(steps_per_epoch * a.epochs))
     warm = max(1, total_steps // 30)
@@ -1409,6 +1499,7 @@ def main():
         return {"input_ids": ids.to(a.device), "attention_mask": mask.to(a.device), "labels": lab.to(a.device)}
 
     from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+    from refinedml.train.triton_kernels import precompute_live_rows
     inner = model.base_model.model                  # the causal LM under the LoRA: its text model and its head
 
     def loss_of(g, chunk=True):
@@ -1422,7 +1513,8 @@ def main():
                                       [(str(kept[j].get("id", "?"))[:26], len(data[j][0]), learned[j]) for j in g]), flush=True)
         lab = t["labels"]
         take = lab[:, 1:] != -100                       # the label at p + 1 is predicted from the state at p
-        q4m.Qwen4MoeTextExperts.pad_rows = (t["attention_mask"] == 0).reshape(-1)
+        q4m.Qwen4MoeTextExperts.pad_rows = None
+        q4m.Qwen4MoeTextExperts.live_rows = precompute_live_rows(t["attention_mask"])
         # no attention mask goes in: the padding of a row comes after its real positions and a causal model never looks
         # ahead, so the real positions see what they would without it - while with a mask the kernel falls back to one
         # that writes the whole attention out (10 GiB and 25 times slower at 8,000 positions on the Spark; the longest
@@ -1783,8 +1875,7 @@ def main():
                 torch.cuda.synchronize()
                 t0 = time.time()
                 with region("pass.step"):
-                    torch.nn.utils.clip_grad_norm_(params, 1.0)
-                    opt.step()
+                    clip_and_step(opt, params, 1.0)
                     opt.zero_grad(set_to_none=True)
                 torch.cuda.synchronize()
                 timed["on"] = False
@@ -1808,8 +1899,7 @@ def main():
                         if attempt(g, shares(pass_of), a.checkpoint) is None and not a.checkpoint:
                             attempt(g, shares(pass_of), True)
                     with region("pass.step"):
-                        torch.nn.utils.clip_grad_norm_(params, 1.0)
-                        opt.step()
+                        clip_and_step(opt, params, 1.0)
                         opt.zero_grad(set_to_none=True)
                     torch.cuda.synchronize()
                 timed["on"] = False
@@ -1906,8 +1996,7 @@ def main():
                 w_sum += got
                 tokens += sum(len(data[k][0]) for k in g)
                 passes += 1
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
-            opt.step()
+            clip_and_step(opt, params, 1.0)
             sched.step()
             opt.zero_grad(set_to_none=True)
             step += 1
@@ -1955,8 +2044,10 @@ def evaluate(a, tok, model, path=None):
     caught): the mean over the lines as every round's end prints it, then by kind of line - what tells the rounds
     apart on one and the same lines (scripts/_evals.sh on the Spark, --eval-only)"""
     from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+    from refinedml.train.triton_kernels import precompute_live_rows
     model.eval()
     q4m.Qwen4MoeTextExperts.pad_rows = None
+    q4m.Qwen4MoeTextExperts.live_rows = None
     vals, by = [], collections.defaultdict(list)
     with torch.no_grad():
         for l in open(path or a.val, encoding="utf-8"):
@@ -2008,6 +2099,7 @@ def diag_read(inner, tok, rows, lined, groups, group_of, foreign, english, pad_i
     probability and the entropy - the columns of the report, one entry a token - and the greatest spikes seen, each with
     its three greatest banned tokens"""
     from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+    from refinedml.train.triton_kernels import precompute_live_rows
     cols = {k: [] for k in ("line", "seg", "g", "y", "pf", "pe", "pw", "h", "pf7", "pe7", "cos")}
     spikes, n_tokens = [], 0
     no = float("-inf")
@@ -2015,7 +2107,8 @@ def diag_read(inner, tok, rows, lined, groups, group_of, foreign, english, pad_i
     def forward(grp, ids, mask, width):
         """the hidden states of a pass, its padding costing no expert (as a training pass); at a pass that does not fit -
         with the n-gram table on the device there is little room - the lines one at a time, each alone"""
-        q4m.Qwen4MoeTextExperts.pad_rows = (mask == 0).reshape(-1).to(device)
+        q4m.Qwen4MoeTextExperts.pad_rows = None
+        q4m.Qwen4MoeTextExperts.live_rows = precompute_live_rows(mask.to(device))
         try:
             return inner.model(input_ids=ids.to(device)).last_hidden_state
         except torch.cuda.OutOfMemoryError:
@@ -2026,6 +2119,7 @@ def diag_read(inner, tok, rows, lined, groups, group_of, foreign, english, pad_i
             parts_ = []
             for r, k in enumerate(grp):
                 q4m.Qwen4MoeTextExperts.pad_rows = None
+                q4m.Qwen4MoeTextExperts.live_rows = None
                 parts_.append(inner.model(input_ids=ids[r:r + 1, :len(lined[k][1])].to(device)).last_hidden_state)
             out = parts_[0].new_zeros((len(grp), width, parts_[0].shape[-1]))
             for r, p in enumerate(parts_):
@@ -2033,6 +2127,7 @@ def diag_read(inner, tok, rows, lined, groups, group_of, foreign, english, pad_i
             return out
         finally:
             q4m.Qwen4MoeTextExperts.pad_rows = None
+            q4m.Qwen4MoeTextExperts.live_rows = None
 
     with torch.no_grad():
         for grp in groups:

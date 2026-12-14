@@ -16,7 +16,7 @@
 | **Phase 1** | `p4v → p4ze / p4zf / p4zg` (vs. external `v21gl0`) | Cumulative rsLoRA (`r=32`) + decoupled CoT/Answer script-ban logit hinge (`ε=3e-4`, 21,215 non-JIS Simplified-ZH tokens separated for JA) | Slashed script mixing `8.3% → 0.2%–0.3%` (`67.7×` logit-mass drop), `MetricX 0.357 → 0.130`, `HumanEval 157 → 159–161`; exposed CoT-entropy shrinkage and tool-call path fragility | Superseded |
 | **Phase 2** | `r1a` (Stage 1 KL-SFT) → `r1b` (Stage 2 Dual-Judge DPO) | Clean start from `stock`; freeze `lm_head` & `linear_attn`; `r=16` rsLoRA (`5.9M` params / `0.21%`) + selective forward-KL (`0.10`) + `<tool_call>`/code-fence hinge exemption + 3-signal on-policy DPO | **Unanimous benchmark wins** for `r1b0` (`pfgen 0.7411` #1, `ja-clean` ZH `1.7%` #1, `Toolbatch 24/24`, `MMLU 242/244`, `Batch 48 chrF 70.2`); **HELD** after real-world **70K-context Q8 field audit** uncovered 4 fatal agentic defects | **HOLD** |
 | **Phase 3** | Mechanistic BF16 Probes (`stock` & `r1b0`, 11K) | Exact 1-backward-pass causal attribution + causal interventions across all 5 Qwen4 components + QSA Indexer + EMNLP 2026 Eq. 4 (`k=16 + token_alpha`) | Proved **~75% of long-context loop drive lives in Gated DeltaNet readout (`linear_attn.out_proj`, 32–43%) + MoE Router lock-in (`mlp.gate`, steering 38% routed experts, `-31%` `uniq160`)**, both 100% frozen in `r1` | Complete |
-| **Phase 4** | `r2` Clean Redesign (Infra & 70K Gate Ready) | Clean data surgery (`410` legacy CoT-truncation rows dropped), unlock late `linear_attn.out_proj` (`L16..L39`) + `self_attn.q_proj` + gentle `mlp.gate` Router LoRA (`r=4, lr_mult=0.25, L12..L39`), `kl_anchor=0.15`, **Two-Tier `32K + 70K` multilingual gates** | All code, tests (`22 passed`), configs (`ALREADY OPTIMAL` 5.61h HEFT DAG), 7th val split, and calibrated `67.4K–70.0K` BPE stress suites built & verified | **Ready to Execute** |
+| **Phase 4** | `r2` Clean Redesign (Blackwell SM121 + Halo Hardening Complete) | Clean data surgery (`410` legacy CoT-truncation rows dropped), unlock late `linear_attn.out_proj` (`L16..L39`) + `self_attn.q_proj` + `fp32_router` `mlp.gate` Router LoRA (`r=4, lr_mult=0.25, L12..L39`), `kl_anchor=0.15`, **Two-Tier `32K + 70K` multilingual gates**, Blackwell SM121 Triton/Inductor/AdamWBF16 tuning, TITO probes, `pass@k` variance filter, oracle-first verifier hardening, & hardware-agnostic Basalt-only HEFT DAG | All code, tests (`33 passed`, `ruff 0`), empirically benchmarked SM121 kernels & Basalt-only DAG, 7th val split, and calibrated `67.4K–70.0K` BPE stress suites built & verified | **Ready to Execute** |
 
 ---
 
@@ -52,9 +52,10 @@
 | **RPG-Batch (12)** `pay_ok / ctrl / oth` | `9/12 / 99.5% / 6` | `9/12 / 98.5% / 0` | `8/12 / 97.5% / 0` | `8/12 / 100% / 0` | `9/12 / 98.5% / 0` | **`12/12`** `/ 92.2% / 0` | `9/12 /` **`100.0% / 0`** |
 | **`pfgen-bench` (50×30)** score (`flu/tru/hlp`) | `0.7223` | — | `0.7351` | `0.7316` | `0.7114` | `0.7339` | **`0.7411 (.790/.888/.545) #1`** |
 | **`ja-clean 300`** `pp15 oth(zh) / pp0 oth(zh)` | `144(139) / 124(120)` | — | `18(14) / 8(7)` | `17(15) / 14(12)` | **`13`**`(11) /` **`7`**`(6)` | `14(12) / 12(10)` | **`13(8=2.7%) / 9(5=1.7% #1)`** |
-| **Index-Translate (`-nd`)** `Sandglass / MEME / InstTrans` | `.371 / .723 / .752` | — | — | `.523* / .738 / .787` | **`.523 / .738 / .780`** | *(wired in `r2` DAG)* | *(wired in `r2` DAG)* |
+| **GSM8K (40)** | `39/40` | `39/40` | `38/40` | **`40/40`** | `38/40` | `39/40` | **`40/40`** |
+| **Index-Translate (`-nd`)** `Sandglass / MEME / InstTrans` | `.371 / .723 / .752` | `.426 / .672 / .770` | `.505 /` **`.739`** `/ .788` | `.511 / .732 / .787` | **`.523`** `/ .738 / .780` | `.468 / .727 /` **`.798`** | `.486 / .727 / .777` |
 
-*Paired McNemar (`r1a0` → `r1b0`, 1,106 core tasks): other-script `21 → 11` (`p=0.064`), every loop `16 → 9` (`p=0.189`).*
+*Paired McNemar (`r1a0` → `r1b0`, 1,106 core tasks): other-script `21 → 11` (`p=0.064`), every loop `16 → 9` (`p=0.189`). Additional `p4sh0` Index-Translate backfill: `Sandglass 0.384 / MEME 0.732 / InstTrans IF 0.805`.*
 
 ---
 
@@ -76,6 +77,61 @@ Before designing `r2`, we performed exact single-backward-pass causal attributio
 | **Shared Expert (`mlp.shared_expert`, 40)** | **2–6% / 4–9%** | `+0.177 / +0.271` | 14.6% / 16.3% | Smallest share; static attenuation worsens loops (`67.5% → 81.3%`). |
 | **QSA Sparse Indexer (`budget 2048 → 8192`)** | — | — | — | Falsified as primary driver at 11K (`75.2% → 70.3%`, still loops). At **70K**, however, `budget=2048` drops to `~2.9%` coverage, magnifying DeltaNet state saturation. |
 | **Test-Time `k=16 + Eq. 4` (`arXiv:2612.13386`)** | *(zero-training inference, $\alpha \approx 1.62$)* | — | — | **Strong on `stock`:** breaks final-answer loop (`<\|im_end\|>`), `bash -2.74`, **11K needle `+5.48` (`100%`)**, path `+1.25`, NLL `-0.002` (plain `k=16` without Eq. 4 rescale fails!). **Divergent on `r1b0`:** improves NLL (`-0.041`), needle (`+0.70`), and path (`+0.31`), **but worsens `final` loop `50.9% → 84.0%`** because `r1b0` only trained `shared_expert + o_proj` at `k=8`, so $\alpha = 1.63\times$ overpowers `shared_expert`'s EOS signal with untrained stock routed experts. |
+
+---
+
+## 3.5 Blackwell SM121 Tuning, Basalt Optimization & Halo-Inspired Hardening (Empirical Verification)
+
+Following a technical review of [`vsourirajan03/halo-gemma4-ft`](https://huggingface.co/spaces/vsourirajan03/halo-gemma4-ft) (Gemma-4-26B-A4B async RL & `opt-gemma` systems track), we audited and empirically verified every applicable training, evaluation, and data-curation technique directly on our **DGX Spark (`NVIDIA GB10`, `SM121`, 128 GB UMA, `273 GB/s`)** and **RTX 5090 (`SM120`, 32 GB)** hardware:
+
+### A. Blackwell `SM121` Training Bottlenecks & `router_lora` BF16-Stall Fix
+1. **Critical Bug Caught — `router_lora.py` BF16 Round-to-Nearest Stall (`92%` of Updates Lost!):**
+   - `refinedml/train/router_lora.py` previously initialized `mlp.gate` LoRA weights (`lora_A`, `lora_B`) in `torch.bfloat16` while stepping them with PyTorch `AdamW(fused=True)` at `router_lr = 5e-6` (`2e-5 × 0.25`).
+   - **Spark GB10 empirical proof (`100 steps @ lr=5e-6`, exact `(4, 2048)` Kaiming shape):**
+     - `FP32 AdamW`: `mean|dw| = 5.000e-04` (**100.0%**)
+     - Standard `BF16 AdamW(fused=True)`: `mean|dw| = 3.996e-05` (**8.0% — 92% of updates rounded to zero!**)
+     - New [`refinedml/train/adamw_bf16.py`](refinedml/train/adamw_bf16.py) (Philox stochastic rounding on `exp_avg_sq` + weights, extending Halo's multi-tensor fused launch to **`SM121 (12, 1)`** alongside SM90/SM100/SM103/SM120): `mean|dw| = 4.950e-04` (**99.0%**, **bit-identical** across all `372` `r2a` tensors between `1/launch` and `256/launch`, cutting BF16 step latency **`14.72 ms → 3.29 ms` [4.47×]** at half optimizer memory `57.4 MB vs 114.8 MB`).
+   - **Fix applied:** Default `router_lora` dtype switched to `float32` (`fp32_router`, ~1 MB total across 28 layers, zero rounding noise); `--optimizer auto` in `train_lora.py` / `train_dpo.py` automatically selects `AdamWBF16` (with `defer_grad_scale` fused clipping via `clip_and_step`) whenever any trainable parameter is `bfloat16`.
+2. **Real `r2a` Step Kernel Profile on Spark GB10 (`13.7 s/step` Baseline → 3 Hardware Hotspots Fixed in [`refinedml/train/triton_kernels.py`](refinedml/train/triton_kernels.py)):**
+   - **Hotspot 1 (`5.63 s` CPU stall = `35.8%` of step):** Per-layer boolean masking `e[live], t[live], weight[live]` inside `int8_experts_forward` triggered `503×` `aten::nonzero` (`cudaStreamSynchronize` = `6.44 s`). Replaced with one-shot `precompute_live_rows()` per pass (`0` in-layer syncs; alone lifted Step-1 throughput from `194 → 216 tok/s`, steady-state `236–244 tok/s` with `kl_anchor=0.15` double-forward).
+   - **Hotspot 2 (`82,406` `aten::item` + `86,305` `aten::mm` calls/step):** PyTorch `2.15+cu132`'s `torch._grouped_mm` lacks a native `SM121` kernel and fell back to a 257-expert host-synced CPU loop (`1.93 s` CPU / `1.59 s` CUDA). Replaced on `SM120/SM121` with a 1-launch zero-sync persistent Triton Grouped GEMM (`TritonFrozenGroupedMM`): `gate_up` (`21312×2048→1024`) `6.23 → 5.45 ms` (**1.14×**), `down` (`21312×512→2048`) `3.68 → 2.85 ms` (**1.29×**, `0.00` relative error), verified forward + backward `dx` parity (`10.3 ms/layer` @ 2,048 tok).
+   - **Hotspot 3 (`~3.3 s` LPDDR5X bandwidth tax):** Unfused 4-stream hyper-connections (`Qwen4MoeTextGatedResidual` `[B, T, 4, 2048]`), `Qwen4MoeTextRMSNorm`, and `Qwen4MoeTextRMSNormGated` accounted for `>40%` of CUDA time via redundant `bf16↔fp32` roundtrips. Added selective `enable_blackwell_fusions()` (`torch.compile(dynamic=True)` on leaf modules, `--blackwell-fuse`).
+   - **Hotspot 4 (`+18%` bonus from BF16 PEFT LoRA + `AdamWBF16`):** Casting PEFT LoRA weights to `bfloat16` (while keeping `router_lora` in `float32`) eliminated `158×` per-pass `bf16↔fp32` casts and non-TensorCore FP32 LoRA matmuls (`tf32=False` on GB10), jumping steady-state throughput **`310 → 366 tok/s`** at identical loss!
+   - **Honest negative/nuance on `fla.modules.causal_conv1d`:** Microbenchmarking `fla.modules.causal_conv1d` (`backend="triton"`) on fixed shape `(B=8, T=392, D=8192, W=4)` was **`2.68×` faster (`6.56 → 2.45 ms/layer`, `rel_err < 7.5e-3`)**, but in variable-length bucketed SFT (`Arm E`), FLA's `@triton.autotune` recompiled per sequence length and dropped 4-step throughput `366 → 335 tok/s`. Kept opt-in (`use_fla_conv1d=False` default) for fixed-shape long-context runs.
+
+   | Paired Spark GB10 `r2a` Arm (`64` rows, `kl_anchor=0.15` double-fwd, `seed=0`) | Steady `tok/s` (Step 4) | Step 4 Loss | Peak GiB | Key Profile Delta |
+   | :--- | ---: | ---: | ---: | :--- |
+   | **Pre-fix Baseline (`task-8322`)** (`pad_rows`, `torch._grouped_mm`, unfused, FP32 LoRA) | `194` (Step 1) | `0.7815` (S1) | `71.0` | `14.3 s` prof · `Self CUDA 9.58 s` (`66%` util) · `503× nonzero`, `82K item` |
+   | **Arm A** (`live_rows` zero-sync only, FP32 LoRA) | `236` | `0.6293` | `71.7` | Eliminates `5.63 s` `aten::nonzero` sync barrier |
+   | **Arm D1** (`live_rows` + `TritonFrozenGroupedMM` + `blackwell_fuse` + FP32 LoRA) | `310` (`+31%` vs A) | `0.6256` | `71.6` | **`7.3 s` prof (`1.96×`)** · `Self CUDA 6.41 s` (`88%` util) · `0` `nonzero`/`item` · `pass.step 15.8→2.25 ms` |
+   | **Arm D2 (NEW DEFAULT)** (`D1` + `BF16 LoRA` + `AdamWBF16` 256/launch SM121 + `fp32_router`) | **`366`** (`+89%` vs base / `+55%` vs A) | **`0.6249`** | **`71.6`** | Eliminates `158×` FP32 LoRA casts/matmuls + 50% LoRA optimizer memory |
+   | **Arm E** (`D2` + `fla_causal_conv1d` autotuned per seq-len) | `335` | `0.6256` | `71.6` | Re-autotunes on variable `T` (opt-in only for fixed-shape runs) |
+
+### B. Multi-Turn TITO & Thinking-Carry Probes ([`refinedml/eval/tito_probe.py`](refinedml/eval/tito_probe.py))
+- Audited `Qwen4-35B-A3B`'s Jinja chat template directly: confirmed `effort="high"` opens `<think>`, intra-turn tool chains retain `reasoning_content`, `preserve_thinking=True` keeps reasoning across user nudges, and incremental multi-turn rendering is **100% TITO prefix token-ID exact** (`tito_tool_first_diff = -1`, `tito_nudge_first_diff = -1`).
+- Wired fail-fast startup `probe_chat_template(tok)` into `train_lora.py` & `train_dpo.py`, passed `preserve_thinking=keep` in `encode_conv`, and fixed a live eval bug in `p4_agentic_eval.py` where `messages_of(conv)` defaulted to `with_reasoning=False` (stripping prior `<think>` on every tool call; now `--preserve-thinking` defaults to `True`).
+- **Live Basalt A/B on Spark (`r1a0`, 12 multi-turn tool tasks, `tasks_agentic_eval.jsonl`):**
+  - Legacy strip (`--no-preserve-thinking`): `pass 10/12`, `loops 2`, `path_fail 1`, `33` calls, `rt 355`, `wall 72.4 s`.
+  - **TITO carry (`--preserve-thinking`, new default):** **`pass 11/12` (+8.3 pp), `loops 1` (-50%), `path_fail 0` (-100%), `31` calls, `rt 403`, `wall 60.3 s` (`-16.7%` faster via hot KV prefix cache even with deeper CoT!)**.
+
+### C. Variance-Aware `pass@k` Difficulty Audit ([`refinedml/data/difficulty_filter.py`](refinedml/data/difficulty_filter.py))
+- Audited our real `r1_dpo` rollout pool (`267 prompts × 4 rollouts`, `build_r1_dpo.py --passk-report`):
+  - **Overall:** `pass@1 = 0.904`, `pass@4 = 0.948`, mean Bernoulli variance `0.021` — **`224/267 (83.9%)` were already `4/4 all_pass` (zero on-policy gradient!)**, while `27` were frontier (`1–3/4`), `14` were `0/4` (teacher-rescue only), and `2` exceeded the multi-turn `4/8` cap.
+  - **Key diagnostic discovery:** `dpo-agent-yield` (`6/6`) and `dpo-longctx` (`16/16`) were **100% saturated (`pass@1 = 1.000`, `var = 0.000`)**, explaining why `r1b` gained little long-horizon anti-loop leverage, whereas true frontier headroom concentrated in `dpo-trtrap` (`var = 0.109`), `dpo-write-translit` (`0.062`), `dpo-mtsw-high` (`0.049`), and `dpo-reg-off` (`0.042`).
+  - Wired `--variance-filter` (drops `all_pass` & `>24k` stragglers) and `--passk-report` into `build_r1_dpo.py` for `r2b` curation.
+
+### D. Oracle-First Verifier Hardening, Guarded Persona Rewrite & Contamination Firewall ([`refinedml/data/verifier_hardening.py`](refinedml/data/verifier_hardening.py))
+- Verified both `tasks_agentic_eval.jsonl` (`33` tasks) and `tasks_agentic_70k.jsonl` (`6` tasks) via `p4_agentic_eval.py --audit-verifiers`: **`100%` oracle pass rate** and **`0%` adversarial shortcut leaks** across empty/cut, CoT-circle-loop, answer-repeat, corrupted-path, casual-register, and duplicate-tool-call attacks.
+- Built `audit_contamination` (verified **`0` exact / `0` 8-gram near-duplicate** between `r1_dpo` prompts and all 8 `eval_suites`) and `guarded_rewrite` (strict round-trip invariant validator blocking dropped backticked paths, numeric thresholds, negations, `AND`/`OR`, tool names, or register/JSON cues while tracking 8-gram Jaccard diversity).
+- **Live Guarded Persona Rewrite Audit (`gemma-4-31b-it`, 24 stratified `r1_dpo` prompts across 4 personas, 27 s):**
+  - **Accepted `18/24 (75.0%)`** with mean 8-gram Jaccard **`0.3982`** (high paraphrase diversity with 100% invariant fidelity, e.g., `dpo-agpath-01` `0.258`).
+  - **Rejected `6/24 (25.0%)`** — every single rejection caught a real Gemma-4 defect and cleanly fell back to the deterministic oracle (`4` dropped numbers, `3` dropped negations, `2` dropped formal-register cues, `2` zero-diversity verbatim copies; including 3 cases where Gemma-4 answered the prompt instead of rewriting it!).
+
+### E. Basalt-Only Per-Host Tuning & Hardware-Agnostic Dynamic HEFT Scheduler
+- Locked `ple-io = direct` across hosts and empirically tuned Basalt `v0.7.3` (`UD-Q4_K_XL`, `kv=int8`):
+  - **DGX Spark (`GB10` UMA, bandwidth-bound):** Auto-attaching `RadixArk/Qwen4-35B-A3B-Dflash2` (`spec=8`, `vram-reserve-mib=4096`, `max-running=12`) lifted throughput **`+48%` (`147.1 → 218.1 tok/s` @ `c=12`, `+37%` @ `c=1` `82.6 tok/s`)**, matching `ple-io=ram` while saving `10.7 GiB` UMA RAM.
+  - **RTX 5090 (`32 GB` eGPU, `5.7 GB/s` PCIe):** `spec=0, max-running=16, vram-reserve-mib=512` (overrideable via `--node-var NODE:vram_reserve_mib=N`) hits **`932.1 tok/s` @ `c=16`** (`insttrans` `-27%` wall time); short-reply suites (`meme`, `sandglass`) use `short_workers=6` to avoid serialized prefill thrashing (`Copy 16%`).
+- Refactored `refinedml/scheduler.py` & `configs/topology-spark-5090-r2-basalt.toml` to reusable hardware `node_types` (`uma-128g`, `blackwell-32g`, `blackwell-24g`, `blackwell-96g`, `hopper-80g`), hardware-independent `work_units`, dynamic `--add-node`/`--drop-node`/`--node-var` (supporting Spark-only, temporary H100s, and dual-GPU single hosts), and **continuous empirical EWMA speed calibration** from `history.jsonl`. Also fixed Unsloth 2-shard fused DeltaNet views (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) in `merge_peft_gguf.py` (184 modules verified, max err `0.0111`).
 
 ---
 
@@ -138,6 +194,9 @@ Before designing `r2`, we performed exact single-backward-pass causal attributio
 8. **Design anti-loop gates and training data to be multilingual from day one.** Balancing probes and data across EN, KO, JA, and DE/FR/RU prevents overfitting fixes to Korean-only surface cues.
 9. **Test-time MoE scaling (`k=16 + Eq. 4`) interacts with which modules were fine-tuned.** Rescaling routed experts by $\alpha \approx 1.63$ works out of the box on `stock`, but fights adapters that only modified `shared_expert` at `k=8`. Fine-tuning `mlp.gate` alongside `shared_expert` aligns both regimes.
 10. **Clean-start + selective forward-KL beats cumulative LoRA chaining.** Starting fresh from `stock` with `disable_adapter()` forward-KL (`0.10–0.15`) exempt on focus-edited spans preserves base intelligence far more reliably than stacking sequential fine-tunes.
+11. **Never step BF16 parameters at low learning rates (`<= 2e-5`) with round-to-nearest `AdamW`.** At `lr = 5e-6`, standard BF16 `AdamW` stalls **92%** of `router_lora` updates to zero; either keep small adapters in `float32` (`fp32_router`) or pair BF16 weights with stochastic-rounding `AdamWBF16` (`99.0%` update fidelity, SM121 256-tensor fused launch).
+12. **Profile real training steps on the target silicon before optimizing.** On DGX Spark GB10 (`SM121`), per-layer boolean masking (`aten::nonzero`, `5.63 s` sync stall), PyTorch's missing SM121 `_grouped_mm` kernel (`82K` `aten::item` calls), and unfused 4-stream `mHC`/`RMSNorm` memory traffic dominated far more than optimizer step latency (`19 ms`).
+13. **Measure `pass@k` variance on candidate DPO/RL pools before paying judge or training compute.** Over `83%` of `r1_dpo` prompts were already `4/4` rule-pass (`var = 0`); dropping saturated `all_pass` items and hardening `agentic` / `longctx` prompts into the `1–4/8` frontier is critical for `r2b`.
 
 ---
 
@@ -171,3 +230,9 @@ Before designing `r2`, we performed exact single-backward-pass causal attributio
    - Extend `agentic-70k` beyond localization into multi-file code refactoring, test debugging, and document-level `MetricX-24` evaluation across non-ASCII repositories (adding Arabic, Thai, and Devanagari paths to verify zero-shot cross-script generalization).
 10. **Quantized KV-Cache Sensitivity Audit (`Q8_0` / `Q4_0` KV vs. `F16` KV at 70K–1M):**
     - Measure whether KV-cache quantization (`q8_0` vs `f16`) interacts with non-ASCII path recall and QSA Sparse Indexer selection at `70K+` context lengths.
+11. **MoE Off-Policy RLVR Stabilization (if Scaling to Multi-H100 On-Policy CISPO/GRPO):**
+    - Adopt the Halo 3-part MoE RL stack — **Rollout Routing Replay (R3, `arXiv:2510.11370`)**, **Keep Sampling Mask (`arXiv:2512.02556`)**, and **Score Centering (`arXiv:2609.20807`)** — to eliminate quantized-rollout vs. BF16-trainer router-flip noise across Qwen4's 256 experts.
+12. **Selective Multi-Agent Fan-Out & Critical-Path Length Shaping:**
+    - Informed by Halo's RLCR swarm finding (`b1–b3` dropping `0.667 → 0.478–0.510` on multi-turn tool tasks due to message-board chatter bloat) and our 70K field-test micro-subagent audit, train `r2`/`r3` coordinators to fan out ONLY on genuinely independent file batches and penalize critical-path latency rather than raw total tokens.
+13. **Fixed-Shape `fla.modules.causal_conv1d` Kernel (Tested; Opt-In for Fixed-Shape Long Context):**
+    - Verified `2.68×` faster (`6.56 → 2.45 ms/layer`) on fixed shapes `(B=8, T=392, D=8192, W=4)` via already-installed `fla.modules.causal_conv1d` (Triton), but variable-length SFT triggers per-length autotune overhead (`335 vs 366 tok/s`). Consider enabling `use_fla_conv1d=True` (or fixed power-of-two bucket padding) for dedicated `32K–64K` fixed-length training runs.

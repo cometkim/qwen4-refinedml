@@ -1405,6 +1405,9 @@ def main() -> None:
         "--gemma-edits", action="store_true", help="Precompute & cache Judge 2 (Gemma-4) minimal edits in parallel"
     )
     ap.add_argument("--judge", action="store_true")
+    ap.add_argument("--passk-report", action="store_true", help="Print unbiased pass@k + Bernoulli p(1-p) variance difficulty report over cached rollouts")
+    ap.add_argument("--variance-filter", action="store_true", help="Drop zero-gradient all-pass (k/k) & >max_median_tokens straggler prompts before judging; weight frontier pairs by Bernoulli variance")
+    ap.add_argument("--max-median-tokens", type=int, default=24000, help="Drop rollout stragglers whose median completion length exceeds this threshold")
     ap.add_argument("--student-api", default=os.environ.get("STUDENT_API_BASE", "http://127.0.0.1:8095/v1"))
     ap.add_argument("--student-model", default=os.environ.get("STUDENT_MODEL", "qwen4-35b-a3b-ud-q4_k_xl"))
     ap.add_argument("--teacher-api", default=os.environ.get("TEACHER_API_BASE", "http://127.0.0.1:8085/v1"))
@@ -1485,6 +1488,37 @@ def main() -> None:
         t0 = time.time()
         _work_steal_map(todo, _sample_one, student_apis, a.workers)
         print(f"[dpo] Rollout sampling done in {(time.time() - t0) / 60:.1f} min -> {rollouts_path}", flush=True)
+
+    if a.passk_report:
+        from refinedml.data.difficulty_filter import summarize_rollout_pool
+
+        ps = {
+            r["id"]: r
+            for r in (json.loads(ln) for ln in prompts_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+        }
+        rls = [json.loads(ln) for ln in rollouts_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        for rec in rls:
+            p_ref = ps.get(rec["id"])
+            if p_ref:
+                for r in rec["rollouts"]:
+                    r["rule_ok"], r["rule_reasons"] = rule_gate_check(p_ref, r)
+        rep = summarize_rollout_pool(ps, rls, max_median_tokens=a.max_median_tokens)
+        ov = rep["overall"]
+        print(
+            f"[dpo] PASS@K REPORT (n={ov['count']}, k={ov.get('k', 0)}): "
+            f"pass@1={ov['mean_pass1']:.3f} pass@k={ov['mean_passk']:.3f} var={ov['mean_variance']:.3f} | "
+            f"frontier={ov['frontier']} all_fail={ov['all_fail']} all_pass={ov['all_pass']} "
+            f"above_cap={ov['above_cap']} straggler={ov['straggler']} weighted_rows={ov['weighted_rows']}",
+            flush=True,
+        )
+        for g, st in rep["by_group"].items():
+            print(
+                f"  {g:22s}: n={st['count']:3d} p@1={st['mean_pass1']:.3f} p@k={st['mean_passk']:.3f} "
+                f"var={st['mean_variance']:.3f} | front={st['frontier']:2d} fail0={st['all_fail']:2d} "
+                f"passAll={st['all_pass']:2d} cap={st['above_cap']:2d} strag={st['straggler']:2d}",
+                flush=True,
+            )
+        (a.out_dir / "passk_report.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     if a.gemma_edits:
         ps = {
@@ -1588,6 +1622,16 @@ def main() -> None:
             # Always re-apply current deterministic rule_gate_check so bugfixes take effect immediately
             for r in rec["rollouts"]:
                 r["rule_ok"], r["rule_reasons"] = rule_gate_check(p, r)
+            if a.variance_filter:
+                from refinedml.data.difficulty_filter import score_prompt_difficulty
+
+                dstat = score_prompt_difficulty(p, rec["rollouts"], max_median_tokens=a.max_median_tokens)
+                if dstat.bucket == "straggler":
+                    stats["dropped_straggler"] += 1
+                    continue
+                if dstat.bucket == "all_pass":
+                    stats["dropped_all_pass_zero_grad"] += 1
+                    continue
             good = [r for r in rec["rollouts"] if r["rule_ok"]]
             bad = [r for r in rec["rollouts"] if not r["rule_ok"]]
 

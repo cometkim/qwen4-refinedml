@@ -205,6 +205,11 @@ def main() -> None:
     ap.add_argument("--router-lora-alpha", type=float, default=4.0, help="alpha for fresh mlp.gate Router LoRA")
     ap.add_argument("--router-lora-layers", default="", help="optional layer range/list for fresh Router LoRA (e.g. '12..39')")
     ap.add_argument("--router-lr-mult", type=float, default=0.25, help="LR multiplier for mlp.gate Router LoRA params relative to --lr")
+    ap.add_argument("--optimizer", choices=("auto", "adamw_fused", "adamw_bf16"), default="auto")
+    ap.add_argument("--lora-dtype", choices=("fp32", "bf16"), default="fp32")
+    ap.add_argument("--blackwell-fuse", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--triton-grouped-mm", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--tito-probe", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
 
@@ -232,6 +237,17 @@ def main() -> None:
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(os.path.join(a.weights, "tokenizer-compat"))
+    if a.tito_probe:
+        from refinedml.eval.tito_probe import probe_chat_template
+
+        tito_rep = probe_chat_template(tok)
+        print(
+            f"[dpo] tito_probe: ok={tito_rep.ok} effort_think={tito_rep.effort_opens_think} "
+            f"tool_think={tito_rep.tool_chain_keeps_think} preserve_think={tito_rep.preserve_thinking_keeps_think}",
+            flush=True,
+        )
+        if not tito_rep.ok:
+            sys.exit("tito_probe failed: " + "; ".join(tito_rep.issues))
     with open(a.pairs, encoding="utf-8") as pairs_fh:
         raw_rows = [json.loads(ln) for ln in pairs_fh if ln.strip()]
     pairs_enc: list[dict[str, Any]] = []
@@ -313,6 +329,16 @@ def main() -> None:
         flush=True,
     )
     model.print_trainable_parameters()
+    from refinedml.train.adamw_bf16 import AdamWBF16, clip_and_step
+    from refinedml.train.triton_kernels import enable_blackwell_fusions
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+
+    q4m.Qwen4MoeTextExperts.live_rows = None
+    if a.triton_grouped_mm is not None:
+        q4m.Qwen4MoeTextExperts.use_triton_grouped_mm = bool(a.triton_grouped_mm)
+    if a.blackwell_fuse and str(a.device).startswith("cuda"):
+        fused_counts = enable_blackwell_fusions(inner, enabled=True)
+        print(f"[dpo] blackwell_fuse: compiled {fused_counts}", flush=True)
 
     # Step 1: Precompute exact Stage-1 reference logps once (no grad, fast, zero extra VRAM!)
     t_ref = time.time()
@@ -336,12 +362,34 @@ def main() -> None:
 
     # Step 2: DPO optimization
     rtr_set = {id(p) for p in router_params}
-    base_params = [p for p in model.parameters() if p.requires_grad and id(p) not in rtr_set]
+    if a.lora_dtype == "bf16":
+        with torch.no_grad():
+            for p in model.parameters():
+                if p.requires_grad and id(p) not in rtr_set and p.dtype != torch.bfloat16:
+                    p.data = p.data.to(torch.bfloat16)
+    base_named = [(n, p) for n, p in model.named_parameters() if p.requires_grad and id(p) not in rtr_set]
+    rtr_named = [(f"router_lora.{i}", p) for i, p in enumerate(router_params)]
+    base_params = [p for _, p in base_named]
     params = base_params + list(router_params)
-    param_groups = [{"params": base_params, "lr": a.lr}]
+    param_groups = [{"params": base_params, "param_names": [n for n, _ in base_named], "lr": a.lr}]
     if router_params:
-        param_groups.append({"params": list(router_params), "lr": a.lr * a.router_lr_mult})
-    opt = torch.optim.AdamW(param_groups, a.lr, betas=(0.9, 0.95), weight_decay=0.0, fused=True)
+        param_groups.append(
+            {"params": list(router_params), "param_names": [n for n, _ in rtr_named], "lr": a.lr * a.router_lr_mult}
+        )
+    has_bf16_trainable = any(p.dtype == torch.bfloat16 for p in params)
+    use_adamw_bf16 = a.optimizer == "adamw_bf16" or (a.optimizer == "auto" and has_bf16_trainable)
+    if use_adamw_bf16:
+        opt = AdamWBF16(param_groups, lr=a.lr, betas=(0.9, 0.95), weight_decay=0.0)
+        print(f"[dpo] optimizer: {opt.describe()}", flush=True)
+    else:
+        opt = torch.optim.AdamW(
+            [{"params": g["params"], "lr": g["lr"]} for g in param_groups],
+            a.lr,
+            betas=(0.9, 0.95),
+            weight_decay=0.0,
+            fused=True,
+        )
+        print(f"[dpo] optimizer: torch.optim.AdamW(fused=True), {len(params)} fp32 tensors", flush=True)
     steps_per_epoch = math.ceil(len(pairs_enc) / a.accum)
     total_steps = max(1, round(steps_per_epoch * a.epochs))
     warm = max(1, total_steps // 10)
@@ -399,8 +447,7 @@ def main() -> None:
                     gc.collect()
                     torch.cuda.empty_cache()
             if valid:
-                torch.nn.utils.clip_grad_norm_(params, 1.0)
-                opt.step()
+                clip_and_step(opt, params, 1.0)
                 sched.step()
                 opt.zero_grad(set_to_none=True)
             step += 1
