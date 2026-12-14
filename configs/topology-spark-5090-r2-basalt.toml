@@ -40,6 +40,11 @@ remote_workdir = "~/Workspace/src/github.com/cometkim/qwen4-refinedml"
 gpu_index = 0
 enabled = true
 optional = false
+# Only what this host really has: no teacher pack and no MetricX checkout, and none of the external benchmark
+# checkouts (`runs/ext`), which the `uma-128g` preset would otherwise advertise.
+capabilities = [
+    "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long", "agentic", "long-ctx", "basalt-long", "cpu",
+]
 
 [[nodes]]
 id = "rtx5090"
@@ -51,6 +56,8 @@ ssh_host_env = "RTX5090_SSH_HOST"
 gpu_index = 1
 enabled = true
 optional = true
+# `ext-bench`: the external benchmark checkouts (`runs/ext/pfgen-bench`, `runs/ext/qwen4-ja-clean`) live only here.
+capabilities = ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu", "ext-bench"]
 [nodes.vars]
 sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
 sync_shard_args = "--sync-to-env SPARK_SSH_HOST"
@@ -186,7 +193,7 @@ role = "eval"
 workload = "memory_heavy"
 work_units = 41.8
 depends_on = ["gate-agentic"]
-requires = ["eval-long"]
+requires = ["ext-bench"]
 priority = 82
 cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites pfgen-a --tag {tag} --workers {student_workers} --student-api {student_api}"
 
@@ -197,7 +204,7 @@ role = "eval"
 workload = "memory_heavy"
 work_units = 41.8
 depends_on = ["gate-agentic"]
-requires = ["eval-long"]
+requires = ["ext-bench"]
 priority = 80
 cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers} --student-api {student_api}"
 
@@ -219,7 +226,7 @@ role = "eval"
 workload = "memory_heavy"
 work_units = 17.1
 depends_on = ["gate-agentic"]
-requires = ["eval-long"]
+requires = ["ext-bench"]
 priority = 73
 cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites jaclean-pp15 --tag {tag} --workers {student_workers} --student-api {student_api}"
 
@@ -230,7 +237,7 @@ role = "eval"
 workload = "memory_heavy"
 work_units = 12.5
 depends_on = ["gate-agentic"]
-requires = ["eval-long"]
+requires = ["ext-bench"]
 priority = 72
 cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers} --student-api {student_api}"
 
