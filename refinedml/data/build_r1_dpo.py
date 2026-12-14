@@ -1308,6 +1308,166 @@ def rule_gate_check(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> tupl
     return len(reasons) == 0, reasons
 
 
+def load_negative_pool(
+    path: Path, prompts: dict[str, dict[str, Any]]
+) -> dict[str, list[dict[str, Any]]]:
+    """Load another allowed on-policy rollout pool (e.g. unmodified ``stock``), keyed by prompt id.
+
+    Every pooled rollout is re-verified with the same ``rule_gate_check``. The sibling ``prompts.jsonl`` must carry
+    exactly the student's ``prompt_turns`` for each pooled id -- otherwise rollouts would be paired against a
+    different conversation.
+    """
+    pool_prompts = {
+        r["id"]: r
+        for r in (
+            json.loads(ln)
+            for ln in (path.parent / "prompts.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        )
+    }
+    pool: dict[str, list[dict[str, Any]]] = {}
+    for ln in path.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        rec = json.loads(ln)
+        p_ref = prompts.get(rec["id"])
+        if p_ref is None or json.dumps(
+            (pool_prompts.get(rec["id"]) or {}).get("prompt_turns"), sort_keys=True, ensure_ascii=False
+        ) != json.dumps(p_ref["prompt_turns"], sort_keys=True, ensure_ascii=False):
+            raise SystemExit(f"[dpo] negative pool prompt mismatch for {rec['id']!r}: {path}")
+        for r in rec["rollouts"]:
+            r["rule_ok"], r["rule_reasons"] = rule_gate_check(p_ref, r)
+        pool[rec["id"]] = rec["rollouts"]
+    return pool
+
+
+def _rollout_key(rollout: dict[str, Any]) -> tuple[str, str, str]:
+    return (
+        str(rollout.get("think") or ""),
+        str(rollout.get("answer") or ""),
+        json.dumps(rollout.get("tool_calls") or [], sort_keys=True, ensure_ascii=False),
+    )
+
+
+def merge_rollout_pools(
+    pools: list[dict[str, list[dict[str, Any]]]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Union several verified pools, dropping a rollout an earlier pool already holds (same text and tool calls)."""
+    merged: dict[str, list[dict[str, Any]]] = {}
+    for pool in pools:
+        for pid, rls in pool.items():
+            seen = {_rollout_key(r) for r in merged.setdefault(pid, [])}
+            for r in rls:
+                key = _rollout_key(r)
+                if key not in seen:
+                    seen.add(key)
+                    merged[pid].append(r)
+    return merged
+
+
+def select_contrast_pairs(
+    prompt: dict[str, Any],
+    rollouts: list[dict[str, Any]],
+    pool_rollouts: list[dict[str, Any]] | None = None,
+    *,
+    pool_label: str = "stock",
+    max_pairs: int = 1,
+) -> list[tuple[dict[str, Any], dict[str, Any], str]]:
+    """Ordered oracle-verified ``(chosen, rejected, kind)`` contrasts for one prompt.
+
+    Every side is an on-policy draft (the student itself, or ``pool_rollouts`` sampled from another allowed
+    unmodified-stock source) already verified by ``rule_gate_check``. The student's own pass/fail split comes first
+    (``onpolicy``), then its passes against pool failures (``<pool_label>neg``), then pool passes against its own
+    failures (``<pool_label>pos``); each pair must also satisfy ``_same_mode_think_ok``.
+    """
+    pool = pool_rollouts or []
+    ladders: list[tuple[list[tuple[dict[str, Any], dict[str, Any]]], str]] = [
+        ([(g, b) for g in rollouts if g.get("rule_ok") for b in rollouts if not b.get("rule_ok")], "onpolicy"),
+        ([(g, b) for g in rollouts if g.get("rule_ok") for b in pool if not b.get("rule_ok")], f"{pool_label}neg"),
+        ([(g, b) for g in pool if g.get("rule_ok") for b in rollouts if not b.get("rule_ok")], f"{pool_label}pos"),
+    ]
+    out: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+    seen: set[tuple[int, int]] = set()
+    for combos, kind in ladders:
+        for g, b in combos:
+            if (id(g), id(b)) in seen or not _same_mode_think_ok(prompt["effort"], g.get("think", ""), b.get("think", "")):
+                continue
+            seen.add((id(g), id(b)))
+            out.append((g, b, kind))
+            if len(out) >= max_pairs:
+                return out
+    return out
+
+
+def _contrast_pair(
+    prompt: dict[str, Any],
+    chosen: dict[str, Any],
+    rejected: dict[str, Any],
+    kind: str,
+    ordinal: int = 0,
+    *,
+    id_kind: str | None = None,
+) -> dict[str, Any]:
+    """One DPO record for an oracle-verified contrast.
+
+    A length-cut rejected turn with no answer keeps its raw reasoning as ``raw_gen`` (truncated ``<think>`` loop).
+    """
+    suffix = id_kind or kind
+    pair_id = f"{prompt['id']}-{suffix}" if ordinal == 0 else f"{prompt['id']}-{suffix}{ordinal + 1}"
+    cut_only = rejected.get("finish") == "length" and not rejected.get("answer") and bool(rejected.get("think"))
+    expect_tool = prompt.get("expect_tool")
+    good_side: dict[str, Any] = {"think": chosen["think"], "answer": chosen["answer"]}
+    bad_side: dict[str, Any] = {"think": rejected["think"], "answer": rejected["answer"]}
+    if expect_tool:
+        good_side["tool_calls"] = chosen.get("tool_calls") or []
+        if cut_only and not rejected.get("tool_calls"):
+            bad_side = {"raw_gen": rejected["think"]}
+        else:
+            bad_side["tool_calls"] = rejected.get("tool_calls") or []
+    elif cut_only:
+        bad_side = {"raw_gen": rejected["think"]}
+    return {
+        "id": pair_id,
+        "group": prompt["group"],
+        "effort": prompt["effort"],
+        "tools": prompt.get("tools", False) if expect_tool else False,
+        "prompt_turns": prompt["prompt_turns"],
+        "chosen": good_side,
+        "rejected": bad_side,
+        "meta": {
+            "source": kind,
+            "chosen_finish": chosen.get("finish"),
+            "rejected_finish": rejected.get("finish"),
+            "rule_reasons_chosen": list(chosen.get("rule_reasons") or []),
+            "rule_reasons_rejected": list(rejected.get("rule_reasons") or []),
+        },
+    }
+
+
+def _pair_source(pair: dict[str, Any]) -> str:
+    return str((pair.get("meta") or {}).get("source") or "onpolicy")
+
+
+def balance_pairs_per_group(
+    accepted: list[dict[str, Any]], cap: int
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Cap every group at ``cap`` pairs, keeping its own on-policy contrasts before borrowed ones.
+
+    Returns the kept pairs in their original order and how many were dropped per group. ``cap <= 0`` keeps all.
+    """
+    dropped: dict[str, int] = {}
+    if cap <= 0:
+        return list(accepted), dropped
+    keep: set[int] = set()
+    for group in sorted({str(pr["group"]) for pr in accepted}):
+        idxs = [i for i, pr in enumerate(accepted) if str(pr["group"]) == group]
+        own = [i for i in idxs if _pair_source(accepted[i]) == "onpolicy"]
+        kept = (own + [i for i in idxs if i not in set(own)])[:cap]
+        keep.update(kept)
+        dropped[group] = len(idxs) - len(kept)
+    return [pr for i, pr in enumerate(accepted) if i in keep], dropped
+
+
 def gemma_edit_and_score(
     teacher_api: str,
     teacher_model: str,
@@ -1457,6 +1617,27 @@ def main() -> None:
         action="store_true",
         help="r2b: only emit on-policy boundary pairs; skip Gemma-4 minimal-edit and non-tool teacher-rescue cases.",
     )
+    ap.add_argument(
+        "--negative-pool",
+        type=Path,
+        action="append",
+        default=None,
+        help="r2b (repeatable): rollouts.jsonl (with sibling prompts.jsonl) sampled from another allowed on-policy source "
+        "such as unmodified stock. Its oracle-verified failures contrast the student's all-pass prompts and its passes "
+        "rescue the student's all-fail ones; the pool is never paired with itself.",
+    )
+    ap.add_argument(
+        "--negative-pool-label", default="stock", help="Pair-id and metadata label naming the --negative-pool source."
+    )
+    ap.add_argument(
+        "--pairs-per-prompt", type=int, default=1, help="Max oracle-verified (chosen, rejected) contrasts per prompt."
+    )
+    ap.add_argument(
+        "--max-pairs-per-group",
+        type=int,
+        default=0,
+        help="Cap pairs per group to balance the hard-negative families (0 = no cap); own on-policy contrasts first.",
+    )
     ap.add_argument("--passk-report", action="store_true", help="Print unbiased pass@k + Bernoulli p(1-p) variance difficulty report over cached rollouts")
     ap.add_argument("--variance-filter", action="store_true", help="Drop zero-gradient all-pass (k/k) & >max_median_tokens straggler prompts before judging; weight frontier pairs by Bernoulli variance")
     ap.add_argument("--max-median-tokens", type=int, default=24000, help="Drop rollout stragglers whose median completion length exceeds this threshold")
@@ -1470,6 +1651,19 @@ def main() -> None:
     ap.add_argument("--teacher-api-key", default=os.environ.get("TEACHER_API_KEY", ""))
     ap.add_argument("--student-api-key", default=os.environ.get("STUDENT_API_KEY", ""))
     ap.add_argument("--rollouts-k", type=int, default=4)
+    ap.add_argument(
+        "--rollout-seed-base",
+        type=int,
+        default=2026,
+        help="Base of each rollout seed (base + 31*k + id hash); raise it to draw an independent rollout batch.",
+    )
+    ap.add_argument(
+        "--rollout-temperature",
+        type=float,
+        default=0.8,
+        help="Rollout sampling temperature. Raising it (e.g. 1.0) surfaces rare hard-negative behaviours the oracle can "
+        "then reject; the model itself still drafts every rollout.",
+    )
     ap.add_argument(
         "--calibrate-n", type=int, default=30, help="Print Dual-Judge agreement/veto report on first N candidate pairs"
     )
@@ -1527,9 +1721,9 @@ def main() -> None:
                     api_url,
                     a.student_model,
                     api_msgs,
-                    temperature=0.8,
+                    temperature=a.rollout_temperature,
                     max_tokens=4096,
-                    seed=2026 + k * 31 + sum(ord(c) for c in p["id"]),
+                    seed=a.rollout_seed_base + k * 31 + sum(ord(c) for c in p["id"]),
                     effort=p["effort"],
                     tools=p["tools"] if isinstance(p.get("tools"), list) else None,
                     api_key=a.student_api_key or None,
@@ -1675,6 +1869,9 @@ def main() -> None:
         stats = collections.Counter()
         # Collect candidate pairs needing Stock Qwen4 blind A/B veto so we can judge them in parallel!
         pending_veto: list[dict[str, Any]] = []
+        neg_pool = merge_rollout_pools(
+            [load_negative_pool(resolve_path(pool_path), ps) for pool_path in (a.negative_pool or [])]
+        )
 
         for rec in rls:
             p = ps.get(rec["id"])
@@ -1683,6 +1880,7 @@ def main() -> None:
             # Always re-apply current deterministic rule_gate_check so bugfixes take effect immediately
             for r in rec["rollouts"]:
                 r["rule_ok"], r["rule_reasons"] = rule_gate_check(p, r)
+            pool_bad = [r for r in neg_pool.get(rec["id"], []) if not r["rule_ok"]]
             if a.variance_filter:
                 from refinedml.data.difficulty_filter import score_prompt_difficulty
 
@@ -1690,81 +1888,39 @@ def main() -> None:
                 if dstat.bucket == "straggler":
                     stats["dropped_straggler"] += 1
                     continue
-                if dstat.bucket == "all_pass":
+                # An all-pass prompt still carries a contrast when the pool failed it (see `select_contrast_pairs`).
+                if dstat.bucket == "all_pass" and not pool_bad:
                     stats["dropped_all_pass_zero_grad"] += 1
                     continue
             good = [r for r in rec["rollouts"] if r["rule_ok"]]
             bad = [r for r in rec["rollouts"] if not r["rule_ok"]]
 
-            # Case 1: Boundary on-policy rule split (at least 1 pass AND 1 fail from student itself!)
-            if good and bad:
-                # Prefer same-mode non-lobotomized pairs (avoid pairing empty think chosen vs rich think rejected!)
-                matched = next(
-                    (
-                        (g, b)
-                        for g in good
-                        for b in bad
-                        if _same_mode_think_ok(p["effort"], g.get("think", ""), b.get("think", ""))
-                    ),
-                    None,
-                )
-                if matched is None:
-                    stats["skipped_think_mode_mismatch"] += 1
-                    continue
-                ch_r, rj_r = matched
-                split_meta = {
-                    "chosen_finish": ch_r.get("finish"),
-                    "rejected_finish": rj_r.get("finish"),
-                    "rule_reasons_chosen": list(ch_r.get("rule_reasons") or []),
-                    "rule_reasons_rejected": list(rj_r.get("rule_reasons") or []),
-                }
-                if p.get("expect_tool"):
-                    pair = {
-                        "id": f"{p['id']}-onpolicy",
-                        "group": p["group"],
-                        "effort": p["effort"],
-                        "tools": p.get("tools", False),
-                        "prompt_turns": p["prompt_turns"],
-                        "chosen": {
-                            "think": ch_r["think"],
-                            "answer": ch_r["answer"],
-                            "tool_calls": ch_r.get("tool_calls") or [],
-                        },
-                        "rejected": (
-                            {"raw_gen": rj_r["think"]}
-                            if rj_r.get("finish") == "length"
-                            and not rj_r["answer"]
-                            and not rj_r.get("tool_calls")
-                            and rj_r["think"]
-                            else {
-                                "think": rj_r["think"],
-                                "answer": rj_r["answer"],
-                                "tool_calls": rj_r.get("tool_calls") or [],
-                            }
-                        ),
-                    }
-                    pair["meta"] = split_meta
-                    accepted.append(pair)
+            # Case 1: oracle-verified on-policy contrasts -- the student's own pass/fail split first, then contrasts
+            # borrowed from the allowed pool (own pass vs pool failure, pool pass vs own failure).
+            cands = select_contrast_pairs(
+                p,
+                rec["rollouts"],
+                neg_pool.get(rec["id"]),
+                pool_label=a.negative_pool_label,
+                max_pairs=a.pairs_per_prompt,
+            )
+            if cands and p.get("expect_tool"):
+                for i, (ch_r, rj_r, kind) in enumerate(cands):
+                    accepted.append(_contrast_pair(p, ch_r, rj_r, kind, i))
                     stats["onpolicy_tool_pair"] += 1
-                    continue
-                if a.accept_rule_split:
-                    direct_pair = {
-                        "id": f"{p['id']}-rulesplit",
-                        "group": p["group"],
-                        "effort": p["effort"],
-                        "tools": False,
-                        "prompt_turns": p["prompt_turns"],
-                        "chosen": {"think": ch_r["think"], "answer": ch_r["answer"]},
-                        "rejected": (
-                            {"raw_gen": rj_r["think"]}
-                            if rj_r.get("finish") == "length" and not rj_r["answer"] and rj_r["think"]
-                            else {"think": rj_r["think"], "answer": rj_r["answer"]}
-                        ),
-                        "meta": split_meta,
-                    }
-                    accepted.append(direct_pair)
+                    stats[f"source_{kind}"] += 1
+                continue
+            if cands and a.accept_rule_split:
+                for i, (ch_r, rj_r, kind) in enumerate(cands):
+                    accepted.append(_contrast_pair(p, ch_r, rj_r, kind, i, id_kind="rulesplit"))
                     stats["onpolicy_rulesplit_direct"] += 1
-                    continue
+                    stats[f"source_{kind}"] += 1
+                continue
+            if cands:
+                # r1 mode: a non-tool boundary pair still needs the Stock Qwen4 blind A/B veto.
+                ch_r, rj_r, _kind = cands[0]
+                veto_pair = _contrast_pair(p, ch_r, rj_r, "onpolicy", id_kind="rulesplit")
+                del veto_pair["meta"]
                 pending_veto.append(
                     {
                         "p": p,
@@ -1773,22 +1929,14 @@ def main() -> None:
                         "issues": "",
                         "chosen_txt": ch_r["answer"],
                         "rejected_txt": rj_r["answer"],
-                        "pair": {
-                            "id": f"{p['id']}-rulesplit",
-                            "group": p["group"],
-                            "effort": p["effort"],
-                            "tools": False,
-                            "prompt_turns": p["prompt_turns"],
-                            "chosen": {"think": ch_r["think"], "answer": ch_r["answer"]},
-                            "rejected": (
-                                {"raw_gen": rj_r["think"]}
-                                if rj_r.get("finish") == "length" and not rj_r["answer"] and rj_r["think"]
-                                else {"think": rj_r["think"], "answer": rj_r["answer"]}
-                            ),
-                        },
+                        "pair": veto_pair,
                         "stat_key": "accepted_rulesplit",
                     }
                 )
+                continue
+            if good and bad:
+                # Only same-mode pairs: never pair an empty-think chosen with a reasoning rejected.
+                stats["skipped_think_mode_mismatch"] += 1
                 continue
 
             if a.skip_teacher_rescue:
@@ -1988,6 +2136,16 @@ def main() -> None:
                 flush=True,
             )
 
+        if a.max_pairs_per_group > 0 and accepted:
+            accepted, dropped = balance_pairs_per_group(accepted, a.max_pairs_per_group)
+            for g_name, n_drop in dropped.items():
+                if n_drop:
+                    stats[f"balanced_drop_{g_name}"] += n_drop
+            print(
+                f"[dpo] Balanced to <= {a.max_pairs_per_group} pair(s) per group "
+                f"(dropped {sum(dropped.values())}): {dict(collections.Counter(x['group'] for x in accepted))}",
+                flush=True,
+            )
         pairs_path.write_text(
             "\n".join(json.dumps(x, ensure_ascii=False) for x in accepted) + "\n", encoding="utf-8", newline="\n"
         )
@@ -1995,7 +2153,12 @@ def main() -> None:
             json.dumps({"stats": dict(stats), "calibration": cal_records}, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        print(f"[dpo] Final accepted pairs: {len(accepted)} -> {pairs_path} | stats={dict(stats)}", flush=True)
+        by_source = collections.Counter(_pair_source(x) for x in accepted)
+        print(
+            f"[dpo] Final accepted pairs: {len(accepted)} -> {pairs_path} | sources={dict(by_source)} | "
+            f"stats={dict(stats)}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
