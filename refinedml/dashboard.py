@@ -1887,6 +1887,9 @@ def overlay_live_telemetry_on_schedule(
         s.start_min = start_min
         s.est_min = plan_dur
         s.end_min = round(start_min + plan_dur, 2)
+        # the part it really ran (actual_min) is the progress fill; the rest stays red as failed
+        if s.actual_min is not None and plan_dur > 0:
+            s.progress_pct = round(min(100.0, 100.0 * float(s.actual_min) / plan_dur), 1)
     live_now_min: float | None = None
     any_overlaid = False
 
@@ -4179,7 +4182,7 @@ async function refresh() {
         const rawW = Math.min(((seg.end_min - seg.start_min) / span) * 100, Math.max(0, 100 - left));
         const cls = seg.status === 'pending' && s.on_critical_path ? 'crit' : seg.status;
         const pct = seg.progress_pct ?? (seg.status === 'done' ? 100 : 0);
-        const progDiv = (seg.status === 'running' || seg.status === 'paused') && pct > 0 ? `<div class="prog" style="width:${pct.toFixed(1)}%;"></div>` : '';
+        const progDiv = (seg.status === 'running' || seg.status === 'paused' || seg.status === 'failed') && pct > 0 ? `<div class="prog" style="width:${pct.toFixed(1)}%;"></div>` : '';
         const ps = s.planned_start_min ?? s.start_min;
         const pe = s.planned_end_min ?? s.end_min;
         const planDur = Math.max(0.5, pe - ps);
