@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import pytest
@@ -680,3 +681,55 @@ def test_skip_tasks_marks_slots_skipped_and_rejects_unknown() -> None:
     assert apply_skip_tasks(state, ["train-s1"]) == set()
     with pytest.raises(ValueError, match="unknown task id"):
         apply_skip_tasks(state, ["no-such-task"])
+
+
+def test_critical_path_trace_ends_with_several_skipped_tasks_per_node() -> None:
+    # The r2a0 resume of 2026-12-15 09:30: twelve skipped tasks, six of them pinned at 0.0->0.0 on each node.
+    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r2-basalt.toml")
+    slots, makespan = compute_schedule(cfg, optimize=True)
+    state = ScheduleRunState(
+        run_name="skip-many",
+        topology_name=cfg.topology.name,
+        tag="skip0",
+        created_utc="2026-12-15T00:00:00Z",
+        updated_utc="2026-12-15T00:00:00Z",
+        slots=slots,
+        makespan_min=makespan,
+        status="running",
+    )
+    apply_skip_tasks(
+        state,
+        [
+            "ensure-r2-shard",
+            "data-verify",
+            "train-s1",
+            "diag-loop-64k",
+            "gate-agentic",
+            "eval-core-s0",
+            "eval-meme",
+            "eval-sandglass",
+            "eval-extra-stress",
+            "eval-code-mmlu",
+            "eval-pfgen-a",
+            "eval-pfgen-b",
+        ],
+    )
+    fixed = {s.task_id: s for s in state.slots if s.status == "skipped"}
+    assert {n: sum(1 for s in fixed.values() if s.node_id == n) for n in ("spark", "rtx5090")} == {
+        "spark": 6,
+        "rtx5090": 6,
+    }
+
+    planned: dict[str, object] = {}
+
+    def _plan() -> None:
+        planned["slots"], planned["makespan"] = compute_schedule(cfg, optimize=True, fixed_slots=fixed)
+
+    worker = threading.Thread(target=_plan, daemon=True)
+    worker.start()
+    # Without the visited guard the critical-path walk circles between the zero-length slots and never returns.
+    worker.join(60.0)
+    assert not worker.is_alive(), "critical-path trace did not terminate"
+    resumed = planned["slots"]
+    assert all(next(s for s in resumed if s.task_id == tid).start_min == 0.0 for tid in fixed)
+    assert planned["makespan"] < makespan
