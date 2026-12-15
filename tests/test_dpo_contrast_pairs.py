@@ -8,6 +8,7 @@ import pytest
 
 from refinedml.data.build_r1_dpo import (
     _contrast_pair,
+    append_pair_files,
     balance_pairs_per_group,
     load_negative_pool,
     merge_rollout_pools,
@@ -209,3 +210,55 @@ def test_load_negative_pool_refuses_a_different_conversation(tmp_path) -> None:
         load_negative_pool(_pool(tmp_path, [other], [rollout]), {"p-01": _text_prompt(turns)})
     with pytest.raises(SystemExit, match="prompt mismatch"):
         load_negative_pool(_pool(tmp_path, [_text_prompt(turns)], [rollout]), {"p-99": _text_prompt(turns)})
+
+
+def test_append_pair_files_skips_known_ids_and_refuses_incomplete_rows(tmp_path) -> None:
+    def row(pair_id: str, group: str) -> dict:
+        return {
+            "id": pair_id,
+            "group": group,
+            "effort": "high",
+            "prompt_turns": [],
+            "chosen": {},
+            "rejected": {},
+            "meta": {"source": "onpolicy"},
+        }
+
+    own = row("a-01-onpolicy", "anchor")
+    other = tmp_path / "other_dpo_pairs.jsonl"
+    other.write_text(
+        "\n".join(
+            [json.dumps(row("a-01-onpolicy", "copied")), "", json.dumps(row("r2b-x-01-onpolicy", "r2b-dupescape"))]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out = append_pair_files([own], [other])
+    assert [(p["id"], p["group"]) for p in out] == [
+        ("a-01-onpolicy", "anchor"),
+        ("r2b-x-01-onpolicy", "r2b-dupescape"),
+    ]
+
+    broken = tmp_path / "broken.jsonl"
+    broken.write_text(json.dumps({"id": "z-03", "chosen": {}, "rejected": {}}) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="lacks"):
+        append_pair_files([], [broken])
+
+
+def test_pair_audit_also_knows_the_r1_pool_and_lets_an_off_pair_think_nothing() -> None:
+    from refinedml.data.build_r2_dpo import audit_pairs, audit_prompt_index
+
+    index = audit_prompt_index()
+    assert any(pid.startswith("dpo-") for pid in index), "the r1 pool's prompts belong to a merged Stage-2 file"
+    off = {
+        "id": "x-01-onpolicy",
+        "group": "g",
+        "effort": "off",
+        "prompt_turns": [],
+        "chosen": {"think": "", "answer": "a"},
+        "rejected": {"think": "", "answer": "b"},
+        "meta": {},
+    }
+    assert audit_pairs([off], list(index.values())) == []
+    thinking = {**off, "id": "x-02-onpolicy", "effort": "high"}
+    assert "x-02-onpolicy: chosen think is empty" in audit_pairs([thinking], list(index.values()))
