@@ -262,3 +262,25 @@ def test_pair_audit_also_knows_the_r1_pool_and_lets_an_off_pair_think_nothing() 
     assert audit_pairs([off], list(index.values())) == []
     thinking = {**off, "id": "x-02-onpolicy", "effort": "high"}
     assert "x-02-onpolicy: chosen think is empty" in audit_pairs([thinking], list(index.values()))
+
+
+def test_long_rejected_think_is_split_off_for_thinking_pairs_only() -> None:
+    from refinedml.data.build_r1_dpo import drop_long_rejected_think
+
+    def pair(pid: str, effort: str, chosen: str, rejected: str, **extra) -> dict:
+        return {
+            "id": pid,
+            "effort": effort,
+            "chosen": {"think": chosen, "answer": "a"},
+            "rejected": {"think": rejected, "answer": "b", **extra},
+        }
+
+    rows = [
+        pair("balanced", "high", "x" * 200, "y" * 300),
+        pair("verbose", "high", "x" * 100, "y" * 500),
+        pair("cut", "high", "x" * 100, "", raw_gen="z" * 400),
+        pair("off", "off", "", "y" * 500),
+    ]
+    kept, dropped = drop_long_rejected_think(rows, 2.0)
+    assert [p["id"] for p in kept] == ["balanced", "off"]
+    assert [p["id"] for p in dropped] == ["verbose", "cut"]

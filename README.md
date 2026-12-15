@@ -164,6 +164,12 @@ uv run python -m refinedml.data.build_r1_dpo --prompt-set r1 --judge --variance-
   --append-pairs runs/r2b_dpo/dpo_pairs.jsonl --out-dir runs/r2b_anchor --workers 4
 uv run python -m refinedml.data.build_r2_dpo --audit-pairs runs/r2b_anchor/dpo_pairs.jsonl
 
+#     Same-mode on length, too: under --avg-logp a thinking pair whose rejected reasoning is much longer than its
+#     chosen reasoning rewards brevity (r2b1: medR 46 -> 16 after such an anchor was added). --max-rejected-think-ratio
+#     drops those pairs from the whole merged file, appended pools included.
+uv run python -m refinedml.data.build_r1_dpo --prompt-set r1 --judge --variance-filter --append-pairs runs/r2b_dpo/dpo_pairs.jsonl \
+  --max-rejected-think-ratio 2.0 --out-dir runs/r2b_anchor --workers 4
+
 # 1b) Legacy r1 Multilingual Dual-Judge Pool (Rule Gate + Gemma-4 minimal edits + Stock Qwen4 veto)
 uv run python -m refinedml.data.build_r1_dpo --prompt-set r1 --build-prompts --out-dir runs/r1_dpo
 uv run python -m refinedml.data.build_r1_dpo --prompt-set r1 --sample-rollouts --out-dir runs/r1_dpo --workers 4

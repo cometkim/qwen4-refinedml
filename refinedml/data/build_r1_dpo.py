@@ -1473,6 +1473,27 @@ def append_pair_files(accepted: list[dict[str, Any]], paths: list[Path]) -> list
     return out
 
 
+def drop_long_rejected_think(
+    accepted: list[dict[str, Any]], max_ratio: float
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split off the thinking-mode pairs whose rejected reasoning is much longer than their chosen reasoning.
+
+    Under ``--avg-logp`` such a pair rewards brevity: the r1b0 collapse had a reasoning rejected side against an
+    empty chosen one, and r2b1 fell from ``medR 46`` to ``16`` once a translation anchor with a median of 334
+    rejected characters against 207 chosen ones was added. A rejected side that is only a cut ``raw_gen`` loop
+    counts by its raw length.
+    """
+    kept: list[dict[str, Any]] = []
+    long_rejected: list[dict[str, Any]] = []
+    for pair in accepted:
+        chosen_len = len(str((pair.get("chosen") or {}).get("think") or "").strip())
+        rejected = pair.get("rejected") or {}
+        rejected_len = len(str(rejected.get("think") or rejected.get("raw_gen") or "").strip())
+        too_long = str(pair.get("effort") or "") in ("medium", "high", "xhigh") and rejected_len > max_ratio * max(1, chosen_len)
+        (long_rejected if too_long else kept).append(pair)
+    return kept, long_rejected
+
+
 def balance_pairs_per_group(
     accepted: list[dict[str, Any]], cap: int
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -1700,6 +1721,13 @@ def main() -> None:
         default=[],
         help="Pair files of other pools (their dpo_pairs.jsonl) to append after this pool's own pairs, so one "
         "Stage-2 run can train on several families at once; a pair whose id is already present is skipped.",
+    )
+    ap.add_argument(
+        "--max-rejected-think-ratio",
+        type=float,
+        default=0.0,
+        help="Drop a thinking-mode pair whose rejected reasoning is longer than this multiple of its chosen "
+        "reasoning (0 keeps everything): under --avg-logp such a pair rewards brevity.",
     )
     ap.add_argument("--out-dir", type=Path, default=DPO_DIR)
     a = ap.parse_args()
@@ -2181,6 +2209,15 @@ def main() -> None:
             )
         if a.append_pairs:
             accepted = append_pair_files(accepted, [resolve_path(p) for p in a.append_pairs])
+        if a.max_rejected_think_ratio > 0 and accepted:
+            # After the append, so a merged Stage-2 file follows one length rule.
+            accepted, long_rejected = drop_long_rejected_think(accepted, a.max_rejected_think_ratio)
+            print(
+                f"[dpo] Dropped {len(long_rejected)} pair(s) whose rejected reasoning is more than "
+                f"{a.max_rejected_think_ratio:g}x its chosen reasoning "
+                f"({dict(collections.Counter(x['group'] for x in long_rejected))})",
+                flush=True,
+            )
         pairs_path.write_text(
             "\n".join(json.dumps(x, ensure_ascii=False) for x in accepted) + "\n", encoding="utf-8", newline="\n"
         )
