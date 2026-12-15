@@ -1494,6 +1494,13 @@ def drop_long_rejected_think(
     return kept, long_rejected
 
 
+def exclude_groups(accepted: list[dict[str, Any]], names: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Leave out every pair of the named groups (comma-separated); returns what is left and the names used."""
+    banned = sorted({g.strip() for g in names.split(",") if g.strip()})
+    kept = [pr for pr in accepted if str(pr.get("group")) not in banned]
+    return kept, banned
+
+
 def balance_pairs_per_group(
     accepted: list[dict[str, Any]], cap: int
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -1721,6 +1728,11 @@ def main() -> None:
         default=[],
         help="Pair files of other pools (their dpo_pairs.jsonl) to append after this pool's own pairs, so one "
         "Stage-2 run can train on several families at once; a pair whose id is already present is skipped.",
+    )
+    ap.add_argument(
+        "--exclude-groups",
+        default="",
+        help="Comma-separated pair groups to leave out of the emitted file (appended pools included).",
     )
     ap.add_argument(
         "--max-rejected-think-ratio",
@@ -2209,6 +2221,10 @@ def main() -> None:
             )
         if a.append_pairs:
             accepted = append_pair_files(accepted, [resolve_path(p) for p in a.append_pairs])
+        if a.exclude_groups and accepted:
+            before = len(accepted)
+            accepted, banned = exclude_groups(accepted, a.exclude_groups)
+            print(f"[dpo] Excluded {before - len(accepted)} pair(s) of groups {banned}", flush=True)
         if a.max_rejected_think_ratio > 0 and accepted:
             # After the append, so a merged Stage-2 file follows one length rule.
             accepted, long_rejected = drop_long_rejected_think(accepted, a.max_rejected_think_ratio)
