@@ -1828,13 +1828,16 @@ def overlay_live_telemetry_on_schedule(
             # Real start from the scheduler's started_at (against the run's created_utc): a step that spent minutes
             # in pack build or waited on an earlier task does not sit at its planned start.
             started_min: float | None = None
+            started_el: float | None = None
             if run_started_utc and s.started_at:
                 try:
                     t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
                     t_s = datetime.strptime(s.started_at, "%Y-%m-%dT%H:%M:%SZ")
                     started_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
+                    started_el = round(max(0.0, (datetime.utcnow() - t_s).total_seconds() / 60.0), 1)
                 except ValueError:
                     started_min = None
+                    started_el = None
             if st_ev == "done" and s.actual_min is not None and float(s.actual_min) > live_dur:
                 # the task's whole time (pack build, eval), not the eval alone
                 live_dur = round(float(s.actual_min), 2)
@@ -1943,7 +1946,11 @@ def overlay_live_telemetry_on_schedule(
                 node_free[s.node_id] = max(node_free[s.node_id], s.end_min)
                 eff_cursor = max(eff_cursor, s.end_min)
             else:
-                el = round(float(ev_el), 1) if ev_el is not None else round(live_dur * (s.progress_pct / 100.0), 1)
+                el = (
+                    round(float(ev_el), 1)
+                    if ev_el is not None
+                    else (started_el if started_el is not None else round(live_dur * (s.progress_pct / 100.0), 1))
+                )
                 s.actual_min = el
                 node_free[s.node_id] = max(node_free[s.node_id], s.end_min)
                 eff_cursor = max(eff_cursor, round(s.start_min + el, 2))
@@ -2124,6 +2131,69 @@ def _latest_local_train_run() -> tuple[str, str] | None:
     return best.parent.name, st
 
 
+_REMOTE_TRAIN_CACHE: dict[str, Any] = {"at": 0.0, "res": None}
+
+
+def _latest_remote_train_run(
+    cfg: MultiNodeTopologyConfig, limit: int, timeout_s: float
+) -> tuple[str, str, str, list[str], str] | None:
+    """Newest non-scratch training run of an SSH node (log lines, eval-diag text, state), for when it is done.
+
+    A run trained on the peer node keeps its `runs/train/<run>/log.jsonl` there after the process exits; the local
+    archive has no copy. Cached for 30 s so every dashboard poll does not pay an ssh round trip.
+    """
+    now = time.time()
+    if now - float(_REMOTE_TRAIN_CACHE.get("at") or 0.0) < 30.0:
+        return _REMOTE_TRAIN_CACHE.get("res")
+    res: tuple[str, str, str, list[str], str] | None = None
+    for node in cfg.nodes:
+        if not node.enabled:
+            continue
+        mode, detail, _ = resolve_node_transport(node)
+        if mode != "ssh" or not detail:
+            continue
+        workdir = node.remote_workdir or "."
+        remote = (
+            f"cd {workdir} 2>/dev/null && "
+            'd=$(ls -t runs/train/*/log.jsonl 2>/dev/null | grep -v "/_" | head -1); '
+            'if [ -n "$d" ]; then dir=$(dirname "$d"); '
+            'echo "___RUN_DIR___$(basename "$dir")"; '
+            f'tail -n {int(limit)} "$d"; '
+            'echo "___EVAL_DIAG___"; tail -n 120 "$dir/eval-diag.log" 2>/dev/null; '
+            'echo "___FINAL___"; '
+            'if [ -f "$dir/final/adapter_model.safetensors" ]; then echo yes; else echo no; fi; fi'
+        )
+        try:
+            out = run_capture(
+                [
+                    resolve_ssh_bin(),
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    f"ConnectTimeout={int(max(2, timeout_s - 1))}",
+                    detail,
+                    remote,
+                ],
+                timeout_s=timeout_s + 2.0,
+                text=True,
+                check=True,
+            ).stdout
+        except Exception:
+            continue
+        if "___RUN_DIR___" not in out:
+            continue
+        _, _, rest = out.partition("___RUN_DIR___")
+        rname, _, rest = rest.partition("\n")
+        log_part, _, tail = rest.partition("___EVAL_DIAG___")
+        eval_text, _, fin = tail.partition("___FINAL___")
+        state = "completed" if fin.strip().startswith("yes") else "paused"
+        res = (rname.strip(), node.id, state, log_part.splitlines(), eval_text)
+        break
+    _REMOTE_TRAIN_CACHE["at"] = now
+    _REMOTE_TRAIN_CACHE["res"] = res
+    return res
+
+
 def fetch_train_metrics_series(
     cfg: MultiNodeTopologyConfig,
     tels: list[NodeTelemetry],
@@ -2177,6 +2247,17 @@ def fetch_train_metrics_series(
             ev = _parse_eval_diag_text(eval_text) if eval_text.strip() else {"vals": {}, "diag": {}}
             if pts:
                 res = {"run_name": rname, "node_id": "local", "state": rst, "points": pts, "eval": ev}
+                _LAST_GOOD_TRAIN_METRICS.clear()
+                _LAST_GOOD_TRAIN_METRICS.update(res)
+                return res
+        # No live training anywhere: the newest run may have trained on the peer node (its log lives there).
+        remote_latest = _latest_remote_train_run(cfg, limit, timeout_s)
+        if remote_latest is not None:
+            rname, node_id, rst, raw_lines, eval_text = remote_latest
+            pts = parse_train_series_lines(raw_lines)
+            if pts:
+                ev = _parse_eval_diag_text(eval_text) if eval_text.strip() else {"vals": {}, "diag": {}}
+                res = {"run_name": rname, "node_id": node_id, "state": rst, "points": pts, "eval": ev}
                 _LAST_GOOD_TRAIN_METRICS.clear()
                 _LAST_GOOD_TRAIN_METRICS.update(res)
                 return res

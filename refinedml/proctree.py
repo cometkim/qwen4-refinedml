@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import locale
 import os
 import signal
 import subprocess
@@ -86,8 +85,10 @@ def run_capture(
     out = b"".join(readers[0][1])
     err = b"".join(readers[1][1])
     if text:
-        encoding = locale.getpreferredencoding(False)
-        out_text, err_text = out.decode(encoding), err.decode(encoding)
+        # ssh/scp output from the Linux peers is UTF-8; decoding with the controller's locale code page
+        # (e.g. cp949 on a Korean Windows, when the process has no PYTHONUTF8) fails on any non-ASCII byte.
+        out_text = out.decode("utf-8", errors="replace")
+        err_text = err.decode("utf-8", errors="replace")
     else:
         out_text, err_text = out, err
     if timed_out:

@@ -34,6 +34,13 @@ def test_capture_returns_output_and_status() -> None:
     cp_text = run_capture(cmd, timeout_s=60.0, text=True)
     assert cp_text.stdout.split() == ["out"]
     assert cp_text.stderr.split() == ["err"]
+    # Text mode decodes as UTF-8 whatever the controller's locale code page is (ssh peers are UTF-8).
+    cp_utf8 = run_capture(
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write('\\u2192 \\ubcc0\\ud658'.encode()); sys.stdout.flush()"],
+        timeout_s=60.0,
+        text=True,
+    )
+    assert cp_utf8.stdout == "\u2192 \ubcc0\ud658"
 
 
 def test_check_raises_for_nonzero_exit() -> None:
