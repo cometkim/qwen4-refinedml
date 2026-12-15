@@ -1632,6 +1632,140 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
     return out
 
 
+_REMOTE_EVAL_CACHE: dict[str, Any] = {"at": 0.0, "key": "", "data": {}}
+
+
+def detect_remote_eval_progress(
+    cfg: MultiNodeTopologyConfig, tag: str, *, timeout_s: float = 4.0
+) -> dict[str, dict[str, Any]]:
+    """Eval progress of `tag` counted in the `runs/` tree of an enabled SSH node (the steps that run there).
+
+    `detect_eval_progress` sees only the artifacts synced to this host, so a step running on the peer node stays at
+    0% until `sync-results` pulls its rows at the end. One ssh round trip counts the tag's rows in the eval ledgers
+    and the ibench prediction files there; cached 10 s.
+    """
+    if not tag:
+        return {}
+    key = f"{tag}|" + ",".join(n.id for n in cfg.nodes if n.enabled)
+    now = time.time()
+    if _REMOTE_EVAL_CACHE.get("key") == key and now - float(_REMOTE_EVAL_CACHE.get("at") or 0.0) < 10.0:
+        return dict(_REMOTE_EVAL_CACHE.get("data") or {})
+    nd = tag if tag.endswith("-nd") else f"{tag}-nd"
+    needle = f'"tag": "{tag}"'
+
+    def _remote_script(workdir: str) -> str:
+        return (
+            f"cd {workdir} 2>/dev/null || exit 0; "
+            'n() { if [ -f "$1" ]; then grep -cF "$2" "$1" 2>/dev/null || true; else echo 0; fi; }; '
+            f"echo agentic $(n runs/eval/runs_agentic.jsonl '{needle}'); "
+            f"echo agentic70k $(n runs/eval/runs_agentic_70k.jsonl '{needle}'); "
+            f"echo core $(n runs/eval/runs.jsonl '{needle}'); "
+            f"echo euro6 $(n runs/eval/runs_euro6.jsonl '{needle}'); "
+            f"echo toolbatch $(n runs/eval/runs_toolbatch.jsonl '{needle}'); "
+            f"echo translit $(n runs/eval/runs_translit.jsonl '{needle}'); "
+            f"echo rpgbatch $(n runs/eval/runs_rpgbatch.jsonl '{needle}'); "
+            f"echo cotstress $(n runs/eval/runs_cotstress.jsonl '{needle}'); "
+            f"echo qe $(n runs/eval/qe.jsonl '{needle}'); "
+            f"echo spans $(n runs/eval/spans.jsonl '{needle}'); "
+            f"echo ib_insttrans $(wc -l < runs/ibench/insttrans/pred.{nd}.jsonl 2>/dev/null || echo 0); "
+            f"echo ib_meme $(wc -l < runs/ibench/meme/pred.{nd}.jsonl 2>/dev/null || echo 0); "
+            f"echo ib_sandglass $(wc -l < runs/ibench/sandglass/pred.{nd}.jsonl 2>/dev/null || echo 0); "
+            f"echo rec_mmlu $([ -f runs/records/mmlu2-{tag}.json ] && echo 1 || echo 0); "
+            f"echo rec_humaneval $([ -f runs/records/humaneval-{tag}.json ] && echo 1 || echo 0)"
+        )
+
+    counts: dict[str, int] = {}
+    for node in cfg.nodes:
+        if not node.enabled:
+            continue
+        mode, detail, _ = resolve_node_transport(node)
+        if mode != "ssh" or not detail:
+            continue
+        try:
+            out = run_capture(
+                [
+                    resolve_ssh_bin(),
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    f"ConnectTimeout={int(max(2, timeout_s - 1))}",
+                    detail,
+                    _remote_script(node.remote_workdir or "."),
+                ],
+                timeout_s=timeout_s + 2.0,
+                text=True,
+                check=True,
+            ).stdout
+        except Exception:
+            continue
+        for ln in out.splitlines():
+            k, _, v = ln.partition(" ")
+            try:
+                counts[k.strip()] = int(v.strip() or 0)
+            except ValueError:
+                continue
+        if counts:
+            break
+
+    def _ent(done: int, total: int, detail: str) -> dict[str, Any]:
+        pct = round(100.0 * min(done, total) / max(1, total), 1)
+        st = "done" if (total > 0 and done >= total) else ("running" if done > 0 else "pending")
+        return {
+            "status": st,
+            "progress_pct": pct,
+            "done": min(done, total),
+            "total": total,
+            "detail": detail,
+            "elapsed_min": None,
+            "projected_min": None,
+        }
+
+    out_prog: dict[str, dict[str, Any]] = {}
+    if counts.get("agentic", 0) > 0:
+        out_prog["gate-agentic"] = _ent(counts["agentic"], 24, f"{counts['agentic']}/24")
+    if counts.get("agentic70k", 0) > 0:
+        out_prog["gate-agentic-70k"] = _ent(counts["agentic70k"], 6, f"{counts['agentic70k']}/6")
+    if counts.get("core", 0) > 0:
+        out_prog["eval-core-s0"] = _ent(counts["core"], 1106, f"{counts['core']}/1106")
+    e6, tb, tl, rp, cs = (counts.get(k, 0) for k in ("euro6", "toolbatch", "translit", "rpgbatch", "cotstress"))
+    if e6 + tb + tl + rp + cs > 0:
+        wfrac = (
+            0.44 * min(1.0, e6 / 162.0)
+            + 0.22 * min(1.0, tb / 24.0)
+            + 0.09 * min(1.0, tl / 48.0)
+            + 0.16 * min(1.0, rp / 12.0)
+            + 0.09 * min(1.0, cs / 6.0)
+        )
+        ent = _ent(min(e6 + tb + tl + rp + cs, 252), 252, f"e6:{e6} tb:{tb} tl:{tl} rpg:{rp} cs:{cs}")
+        if ent["status"] != "done":
+            ent["progress_pct"] = round(min(99.5, 100.0 * wfrac), 1)
+        out_prog["eval-extra-stress"] = ent
+    if counts.get("qe", 0) > 0:
+        out_prog["eval-qe"] = _ent(counts["qe"], 264, f"{counts['qe']}/264")
+    mm_ok = int(counts.get("rec_mmlu", 0) > 0) + int(counts.get("rec_humaneval", 0) > 0)
+    if mm_ok > 0:
+        out_prog["eval-code-mmlu"] = _ent(
+            mm_ok, 2, f"mmlu:{int(counts.get('rec_mmlu', 0) > 0)}/1 he:{int(counts.get('rec_humaneval', 0) > 0)}/1"
+        )
+    it, me, sg = min(counts.get("ib_insttrans", 0), 600), min(counts.get("ib_meme", 0), 1200), min(counts.get("ib_sandglass", 0), 3600)
+    if it + me + sg > 0:
+        out_prog["eval-ibench"] = _ent(it + me + sg, 5400, f"in:{it} me:{me} sa:{sg}")
+        if me > 0:
+            out_prog["eval-meme"] = _ent(me, 1200, f"meme:{me}/1200")
+        if sg > 0:
+            out_prog["eval-sandglass"] = _ent(sg, 3600, f"sandglass:{sg}/3600")
+        if it > 0:
+            ia = min(it, 300)
+            ib = max(0, min(300, it - 300))
+            out_prog["eval-insttrans-a"] = _ent(ia, 300, f"insttrans-a:{ia}/300")
+            if ib > 0:
+                out_prog["eval-insttrans-b"] = _ent(ib, 300, f"insttrans-b:{ib}/300")
+    _REMOTE_EVAL_CACHE["at"] = now
+    _REMOTE_EVAL_CACHE["key"] = key
+    _REMOTE_EVAL_CACHE["data"] = out_prog
+    return dict(out_prog)
+
+
 def save_peer_state(payload: dict[str, Any]) -> None:
     """Persist peer node telemetry + eval progress received via `POST /api/peer`."""
     p = peer_state_path()
@@ -1824,6 +1958,19 @@ def overlay_live_telemetry_on_schedule(
                 if s.planned_end_min is not None and s.planned_start_min is not None
                 else max(0.5, s.est_min)
             )
+            # Real start from the scheduler's started_at (against the run's created_utc): a step that spent minutes
+            # in pack build or waited on an earlier task does not sit at its planned start.
+            started_min: float | None = None
+            started_el: float | None = None
+            if run_started_utc and s.started_at:
+                try:
+                    t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
+                    t_s = datetime.strptime(s.started_at, "%Y-%m-%dT%H:%M:%SZ")
+                    started_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
+                    started_el = round(max(0.0, (datetime.utcnow() - t_s).total_seconds() / 60.0), 1)
+                except ValueError:
+                    started_min = None
+                    started_el = None
             ev_el = ev.get("elapsed_min")
             ev_proj = ev.get("projected_min")
             if st_ev == "done":
@@ -1843,22 +1990,17 @@ def overlay_live_telemetry_on_schedule(
                     live_dur = round(w * raw_proj + (1.0 - w) * plan_dur, 2)
                 else:
                     live_dur = round(raw_proj, 2)
+            elif started_el is not None and pct_ev >= 2.0:
+                # no elapsed from the detector (a step whose progress is counted from a cache): the wall time since
+                # it started projects its finish from the progress so far (ahead of plan -> saved early, behind -> overrun)
+                raw_proj = max(float(started_el) + 0.5, float(started_el) / (pct_ev / 100.0))
+                if pct_ev < 10.0 and float(started_el) < 3.0:
+                    w = max(0.0, min(1.0, pct_ev / 10.0))
+                    live_dur = round(w * raw_proj + (1.0 - w) * plan_dur, 2)
+                else:
+                    live_dur = round(raw_proj, 2)
             else:
                 live_dur = plan_dur
-
-            # Real start from the scheduler's started_at (against the run's created_utc): a step that spent minutes
-            # in pack build or waited on an earlier task does not sit at its planned start.
-            started_min: float | None = None
-            started_el: float | None = None
-            if run_started_utc and s.started_at:
-                try:
-                    t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
-                    t_s = datetime.strptime(s.started_at, "%Y-%m-%dT%H:%M:%SZ")
-                    started_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
-                    started_el = round(max(0.0, (datetime.utcnow() - t_s).total_seconds() / 60.0), 1)
-                except ValueError:
-                    started_min = None
-                    started_el = None
             if st_ev == "done" and s.actual_min is not None and float(s.actual_min) > live_dur:
                 # the task's whole time (pack build, eval), not the eval alone
                 live_dur = round(float(s.actual_min), 2)
@@ -2460,6 +2602,16 @@ def collect_dashboard_snapshot(
         lev = eval_prog.get(tid)
         if lev is None or float(pev.get("progress_pct", 0.0)) > float(lev.get("progress_pct", 0.0)):
             eval_prog[tid] = pev
+    if not viewing_history and active_run_label:
+        # a step running on the peer node has no local artifacts until sync-results: count its rows there
+        try:
+            remote_eval_prog = detect_remote_eval_progress(cfg, eval_tag_for_run(active_run_label), timeout_s=3.0)
+        except Exception:
+            remote_eval_prog = {}
+        for tid, pev in remote_eval_prog.items():
+            lev = eval_prog.get(tid)
+            if lev is None or float(pev.get("progress_pct", 0.0)) > float(lev.get("progress_pct", 0.0)):
+                eval_prog[tid] = pev
 
     active_task_label = ""
     if state:
