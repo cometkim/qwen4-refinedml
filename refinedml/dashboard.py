@@ -3545,9 +3545,8 @@ _WEB_HTML = """<!DOCTYPE html>
   .gantt-slot.paused { background: repeating-linear-gradient(135deg, #64748b, #64748b 5px, #475569 5px, #475569 10px); }
   .gantt-slot.crit { background: var(--crit); }
   .gantt-slot.failed { background: var(--bad); }
-  .gantt-early { position: absolute; top: 3px; bottom: 3px; border-radius: 0 5px 5px 0; z-index: 3; pointer-events: none;
-                 background: repeating-linear-gradient(45deg, rgba(22,163,74,0.42), rgba(22,163,74,0.42) 4px, rgba(22,163,74,0.12) 4px, rgba(22,163,74,0.12) 8px);
-                 border: 1px dotted var(--ok); }
+  .gantt-early { position: absolute; bottom: 0; height: 3px; border-radius: 2px; z-index: 4; pointer-events: none;
+                 background: repeating-linear-gradient(90deg, var(--ok) 0 4px, rgba(22,163,74,0.30) 4px 8px); }
   .gantt-plan-end { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1.5px dashed var(--muted); z-index: 4; pointer-events: none; opacity: 0.85; }
   .gantt-now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--bad); z-index: 5; pointer-events: none; }
   .legend { display: flex; gap: 10px 14px; flex-wrap: wrap; font-size: 0.76rem; color: var(--muted); margin: 6px 0 10px; }
@@ -3677,7 +3676,7 @@ _WEB_HTML = """<!DOCTYPE html>
       <span><i class="lg-sw" style="background:var(--warn);"></i>Running remaining</span>
       <span><i class="lg-sw" style="background:var(--crit);"></i>Critical-path pending</span>
       <span><i class="lg-sw" style="background:var(--bad);"></i>Overrun / NOW</span>
-      <span><i class="lg-sw" style="background:rgba(22,163,74,0.25);border:1px dotted var(--ok);"></i>Saved early</span>
+      <span><i class="lg-sw" style="background:repeating-linear-gradient(90deg,var(--ok) 0 3px,rgba(22,163,74,0.30) 3px 6px);"></i>Saved early (strip under the bar)</span>
     </div>
     <div class="gantt-scroll" id="gantt-scroll"><div id="gantt-box"></div></div>
     <div class="table-wrap">
