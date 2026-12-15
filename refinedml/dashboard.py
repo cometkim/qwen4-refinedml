@@ -2625,7 +2625,10 @@ def collect_dashboard_snapshot(
 
     state, has_saved = _load_active_schedule_state(cfg, requested_run or None)
     active_run_label = requested_run or live_run_name or (state.run_name if state else "")
-    local_eval_prog = detect_eval_progress(active_run_label) if active_run_label else {}
+    # The eval tag comes from the loaded schedule state when there is one: the live training label may already
+    # have moved on (r2d trains while the newest saved state is still the r2c round's).
+    eval_tag_active = (state.tag if state else "") or (eval_tag_for_run(active_run_label) if active_run_label else "")
+    local_eval_prog = detect_eval_progress(active_run_label, eval_tag_active or None) if active_run_label else {}
     peer_eval_prog: dict[str, dict[str, Any]] = {} if viewing_history else (peer.get("eval_progress") or {})
     eval_prog: dict[str, dict[str, Any]] = dict(local_eval_prog)
     for tid, pev in peer_eval_prog.items():
@@ -2635,7 +2638,7 @@ def collect_dashboard_snapshot(
     if not viewing_history and active_run_label:
         # a step running on the peer node has no local artifacts until sync-results: count its rows there
         try:
-            remote_eval_prog = detect_remote_eval_progress(cfg, eval_tag_for_run(active_run_label), timeout_s=3.0)
+            remote_eval_prog = detect_remote_eval_progress(cfg, eval_tag_active, timeout_s=3.0)
         except Exception:
             remote_eval_prog = {}
         for tid, pev in remote_eval_prog.items():
