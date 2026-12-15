@@ -1681,6 +1681,8 @@ def overlay_live_telemetry_on_schedule(
     migrations: dict[str, dict[str, Any]] | None = None,
     run_name: str = "",
     run_started_utc: str | None = None,
+    speed_scale: dict[str, float] | None = None,
+    history_medians: dict[tuple[str, str], float] | None = None,
 ) -> tuple[list[dict[str, Any]], float, float, float | None, str]:
     """Overlay live node training progress onto planned/saved slots and cascade downstream ETA shifts.
 
@@ -1974,8 +1976,16 @@ def overlay_live_telemetry_on_schedule(
                             if el <= 0.0 or wall_el > el:
                                 s.start_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
                                 el = wall_el
-                                s.est_min = round(max(el, 0.5), 1)
+                                # keep the planned estimate as the bar's length; stretch it only once the elapsed
+                                # time has outrun it (that is an overrun, not a bar growing from nothing)
+                                s.est_min = round(max(s.est_min, el, 0.5), 1)
                                 s.end_min = round(s.start_min + s.est_min, 2)
+                                plan_dur_s = (
+                                    s.planned_end_min - s.planned_start_min
+                                    if s.planned_end_min is not None and s.planned_start_min is not None
+                                    else s.est_min
+                                )
+                                s.live_delta_min = round((s.end_min - s.start_min) - max(0.5, plan_dur_s), 1)
                         except ValueError:
                             pass
                     aligned_start = round(max(s.start_min, live_now_min - el), 2)
@@ -1985,7 +1995,14 @@ def overlay_live_telemetry_on_schedule(
 
     if any_overlaid:
         eff_now = live_now_min if live_now_min is not None else 0.0
-        re_slots, live_ms = compute_schedule(cfg, optimize=True, fixed_slots=slot_map, now_min=eff_now)
+        re_slots, live_ms = compute_schedule(
+            cfg,
+            optimize=True,
+            speed_scale=speed_scale,
+            history_medians=history_medians,
+            fixed_slots=slot_map,
+            now_min=eff_now,
+        )
         re_dicts = [s.model_dump() for s in re_slots]
         if any(s.status == "running" for s in re_slots):
             eff_status = "running"
@@ -2377,7 +2394,7 @@ def collect_dashboard_snapshot(
     currency: str = "KRW",
 ) -> dict[str, Any]:
     """Collect live hardware telemetry, cumulative energy, placement audit, schedule state, and history."""
-    from refinedml.scheduler import audit_placement, compute_schedule
+    from refinedml.scheduler import _load_history_medians, audit_placement, compute_schedule
 
     tels = probe_all_nodes(cfg, timeout_s=5.0)
     peer = load_fresh_peer_state(max_age_s=180.0)
@@ -2479,6 +2496,8 @@ def collect_dashboard_snapshot(
             migrations=saved_migs,
             run_name=eff_run_key,
             run_started_utc=state.created_utc,
+            speed_scale={**state.node_speed_scale, **state.node_workload_scale},
+            history_medians=_load_history_medians(),
         )
         schedule_view = {
             "saved": has_saved,
@@ -3355,8 +3374,9 @@ _WEB_HTML = """<!DOCTYPE html>
   .gantt-slot.paused { background: repeating-linear-gradient(135deg, #64748b, #64748b 5px, #475569 5px, #475569 10px); }
   .gantt-slot.crit { background: var(--crit); }
   .gantt-slot.failed { background: var(--bad); }
-  .gantt-early { position: absolute; top: 3px; bottom: 3px; border-radius: 0 5px 5px 0; z-index: 1; pointer-events: none;
-                 background: rgba(22,163,74,0.22); border: 1px dotted var(--ok); }
+  .gantt-early { position: absolute; top: 3px; bottom: 3px; border-radius: 0 5px 5px 0; z-index: 3; pointer-events: none;
+                 background: repeating-linear-gradient(45deg, rgba(22,163,74,0.42), rgba(22,163,74,0.42) 4px, rgba(22,163,74,0.12) 4px, rgba(22,163,74,0.12) 8px);
+                 border: 1px dotted var(--ok); }
   .gantt-plan-end { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1.5px dashed var(--muted); z-index: 4; pointer-events: none; opacity: 0.85; }
   .gantt-now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--bad); z-index: 5; pointer-events: none; }
   .legend { display: flex; gap: 10px 14px; flex-wrap: wrap; font-size: 0.76rem; color: var(--muted); margin: 6px 0 10px; }
@@ -4035,9 +4055,10 @@ async function refresh() {
       const pe = s.planned_end_min ?? s.end_min;
       const planDur = pe - ps;
       const liveDur = s.end_min - s.start_min;
+      const notStarted = s.status === 'pending' || s.status === 'skipped';
       const dm = s.live_delta_min ?? (liveDur - planDur);
-      const dStyle = dm > 0.5 ? 'color:var(--bad);font-weight:600;' : (dm < -0.5 ? 'color:var(--ok);font-weight:600;' : 'color:var(--muted);');
-      const dStr = Math.abs(dm) >= 0.5 ? `${dm >= 0 ? '+' : ''}${dm.toFixed(1)}m` : 'on-pace';
+      const dStyle = notStarted ? 'color:var(--muted);' : (dm > 0.5 ? 'color:var(--bad);font-weight:600;' : (dm < -0.5 ? 'color:var(--ok);font-weight:600;' : 'color:var(--muted);'));
+      const dStr = notStarted ? '&#8212;' : (Math.abs(dm) >= 0.5 ? `${dm >= 0 ? '+' : ''}${dm.toFixed(1)}m` : 'on-pace');
       const segs = s.segments || [];
       const nodeCol = segs.length > 1 ? segs.map(g => g.node_id).join(' -> ') : s.node_id;
       const segNote = segs.length > 1
