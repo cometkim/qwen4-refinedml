@@ -24,54 +24,58 @@
 
 ### 2.1 Core Held-Out Suite (1,106 Tasks, 16 Languages) & Pre-Deploy Gate
 
-| Metric | `stock` | `v21gl0` (ext) | `p4zeh0` | `p4zfh0` | `p4zgh0` | `r1a0` (S1) | `r1b0` (S2 · HOLD) | `r2a0` (S1) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Gate** `agentic` (orig 24) · `medR` | `19/24` · `85` | `17/24` (`long 0/3`) · `19` | `18/24` (`pBad 2`) · `76` | `19/24` (`cotLp 2`) · `45` | — | **`21/24`** · `22` | `19/24` · **`4` (CoT collapse)** | `25/33` (33-task gate) · `19` |
-| **G1** Single-turn other-script (`/1,031`) | `86 (8.3%)` | `7 (0.7%)` | `5 (0.5%)` | `3 (0.3%)` | **`2 (0.2%)`** | `13 (1.3%)` | **`8 (0.8%)`** | `13 (1.3%)` |
-| └ Non-Latin trans (`/63`) · Code/Math (`/599`) | `18 · 14` | `3 · 0` | `2 · 0` | **`0 · 0`** | **`0 · 0`** | `4 · 1` | `3 ·` **`0`** | **`2`** `· 0` |
-| └ Third-lang / Wrong-target (`/1,031`) | `30 / 22` | `17 / 9` | `3 / 2` | **`2 / 1`** | `3 / 2` | `9 / 9` | `7 / 7` | `11 / 8` |
-| └ Residual EN words (non-Latin trans) | `9.87` | `1.59` | `0.52` | **`0.40`** | `0.43` | `1.70` | **`0.65`** (-62% vs `r1a0`) | `4.98` |
-| └ Teacher's Eye 300: `scr/lang` · `any` · `flt/ans` | `141 · 278 · 4.63` | `72 · 263 · 2.95` | `50 · 210 · 2.29` | `47 · 210 ·` **`2.18`** | **`38 · 209`** `· 2.47` | `56 · 225 · 2.87` | **`50 · 228 · 2.57`** | `68 · 251 · 3.59` |
-| **G2** Hard loops/cuts (`/1,106`) · 20×+ rep | `5 · 0` | `12 · 1` | `3 · 1` | `3 · 0` | **`2 · 0`** | **`2 · 0`** | `6 ·` **`0`** | `6 · 0` |
-| └ Every loop (`/1,106`) · Reasoning med/p90 | `18 · 315/2168` | `19 · 89/733` | **`9`** `· 112/1172` | `15 · 107/1013` | `11 · 109/1044` | `16 · 174/1415` | **`9` (tied #1)** `· 141/1194` | `16 · 263/1779` |
-| **G3** MetricX-24 trans / instr / ldoc (↓) | `.357/.236/.313` | `.220/.172/.326` | `.131/.146/.309` | `.132/.147/`**`.263`** | **`.130`**`/.154/.312` | `.170/.167/.312` | **`.151/.152/.309`** | `.25/.20/.31` |
-| └ Trans chrF (238) · Instr chrF (26) | `33.2 · 52.4` | `52.7 · 62.2` | `68.7 · 67.1` | `68.5 · 67.1` | `68.6 · 65.5` | `62.1 · 62.1` | **`66.0 · 65.1`** | `48.7 · 55.7` |
-| └ Judge everyday `cont/lang` (`/5.0`) | `4.59 / 3.98` | `4.65 / 4.76` | `4.82 / 4.76` | `4.58 / 4.78` | `4.65 / 4.80` | `4.85 / 4.82` | `4.80 /` **`4.91 (#1)`** | `4.81 / 4.89` |
-| **G4** Batch 48 parse · Write (`/18`) · chrF | `47 · 16 · 69.1` | `48 · 18 · 68.7` | `48 · 16 · 69.6` | `47 · 16 · 67.9` | `48 · 16 · 68.9` | `48 · 15 · 69.7` | **`48 · 17 · 70.2 (#1)`** | `48 · 18 · 69.8` |
-| **G6** Multi-turn (`/294`) other-script · loops | `34 · 6` | `10 · 4` | `7 · 1` | `5 · 3` | `6 ·` **`0`** | `9 · 3` | **`3 (#1)`** `· 2` | `8 · 5` |
-| **G7** HumanEval (`/164`) · CompMath (`/343`) | `157 · 295` | `150 · 287` | **`161`** `· 304` | `159 · 302` | `159 · 300` | `158 ·` **`304`** | `157 · 295` (`= stock`) | `155 · 299` |
-| └ MMLU (`/300`, 1st/2nd) | `219` | `243` | `234` | `236` | `237` | `235/238` | **`242/244 (#1)`** | `232/234` |
+| Metric | `stock` | `v21gl0` (ext) | `p4zeh0` | `p4zfh0` | `p4zgh0` | `r1a0` (S1) | `r1b0` (S2 · HOLD) | `r2a0` (S1) | `r2b0` (S2) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Gate** `agentic` (orig 24) · `medR` | `19/24` · `85` | `17/24` (`long 0/3`) · `19` | `18/24` (`pBad 2`) · `76` | `19/24` (`cotLp 2`) · `45` | — | **`21/24`** · `22` | `19/24` · **`4` (CoT collapse)** | `25/33` (33-task gate) · `19` | **`27/33`** · **`46`** |
+| **G1** Single-turn other-script (`/1,031`) | `86 (8.3%)` | `7 (0.7%)` | `5 (0.5%)` | `3 (0.3%)` | **`2 (0.2%)`** | `13 (1.3%)` | **`8 (0.8%)`** | `13 (1.3%)` | `19 (1.8%)` |
+| └ Non-Latin trans (`/63`) · Code/Math (`/599`) | `18 · 14` | `3 · 0` | `2 · 0` | **`0 · 0`** | **`0 · 0`** | `4 · 1` | `3 ·` **`0`** | **`2`** `· 0` | **`1`** `· 4` |
+| └ Third-lang / Wrong-target (`/1,031`) | `30 / 22` | `17 / 9` | `3 / 2` | **`2 / 1`** | `3 / 2` | `9 / 9` | `7 / 7` | `11 / 8` | `15 / 10` |
+| └ Residual EN words (non-Latin trans) | `9.87` | `1.59` | `0.52` | **`0.40`** | `0.43` | `1.70` | **`0.65`** (-62% vs `r1a0`) | `4.98` | `5.00` |
+| └ Teacher's Eye 300: `scr/lang` · `any` · `flt/ans` | `141 · 278 · 4.63` | `72 · 263 · 2.95` | `50 · 210 · 2.29` | `47 · 210 ·` **`2.18`** | **`38 · 209`** `· 2.47` | `56 · 225 · 2.87` | **`50 · 228 · 2.57`** | `68 · 251 · 3.59` | `71 · 247 · 3.40` |
+| **G2** Hard loops/cuts (`/1,106`) · 20×+ rep | `5 · 0` | `12 · 1` | `3 · 1` | `3 · 0` | **`2 · 0`** | **`2 · 0`** | `6 ·` **`0`** | `6 · 0` | **`3 (tied #1 fine-tuned)`** `· 0` |
+| └ Every loop (`/1,106`) · Reasoning med/p90 | `18 · 315/2168` | `19 · 89/733` | **`9`** `· 112/1172` | `15 · 107/1013` | `11 · 109/1044` | `16 · 174/1415` | **`9` (tied #1)** `· 141/1194` | `16 · 263/1779` | `17 · 253/1794` |
+| **G3** MetricX-24 trans / instr / ldoc (↓) | `.357/.236/.313` | `.220/.172/.326` | `.131/.146/.309` | `.132/.147/`**`.263`** | **`.130`**`/.154/.312` | `.170/.167/.312` | **`.151/.152/.309`** | `.25/.20/.31` | `.24/.19/.31` |
+| └ Trans chrF (238) · Instr chrF (26) | `33.2 · 52.4` | `52.7 · 62.2` | `68.7 · 67.1` | `68.5 · 67.1` | `68.6 · 65.5` | `62.1 · 62.1` | **`66.0 · 65.1`** | `48.7 · 55.7` | `49.8 · 55.3` |
+| └ Judge everyday `cont/lang` (`/5.0`) | `4.59 / 3.98` | `4.65 / 4.76` | `4.82 / 4.76` | `4.58 / 4.78` | `4.65 / 4.80` | `4.85 / 4.82` | `4.80 /` **`4.91 (#1)`** | `4.81 / 4.89` | `4.81 / 4.83` |
+| **G4** Batch 48 parse · Write (`/18`) · chrF | `47 · 16 · 69.1` | `48 · 18 · 68.7` | `48 · 16 · 69.6` | `47 · 16 · 67.9` | `48 · 16 · 68.9` | `48 · 15 · 69.7` | **`48 · 17 · 70.2 (#1)`** | `48 · 18 · 69.8` | `48 · 18 · 69.4` |
+| **G6** Multi-turn (`/294`) other-script · loops | `34 · 6` | `10 · 4` | `7 · 1` | `5 · 3` | `6 ·` **`0`** | `9 · 3` | **`3 (#1)`** `· 2` | `8 · 5` | `7 · 3` |
+| **G7** HumanEval (`/164`) · CompMath (`/343`) | `157 · 295` | `150 · 287` | **`161`** `· 304` | `159 · 302` | `159 · 300` | `158 ·` **`304`** | `157 · 295` (`= stock`) | `155 · 299` | `157 ·` **`305`** |
+| └ MMLU (`/300`, 1st/2nd) | `219` | `243` | `234` | `236` | `237` | `235/238` | **`242/244 (#1)`** | `232/234` | `236/238` |
 
 The Stage-1 `r2a0` column is the record of a trade, not a step forward: it is the first model to beat `r1b0` on Index-Translate (`0.800`), on transliteration accuracy (`88.3%`, equal to `stock`), on non-Latin mixing (`2/63`) and on multi-turn target-language retention (`5/294`), with the same hard-loop count (`6`) and the Tier-1 pass rate (`25/33`); but unlocking `linear_attn.out_proj` and `mlp.gate` with the CoT-shortening rows removed also let `stock`-like behaviour back in — reasoning tokens `141 → 263`, every loop `9 → 16`, residual English `0.65 → 4.98`, translation chrF `66.0 → 48.7`, Teacher's Eye `228 → 251`. `medR` is `19` on Tier 1 (floor `45`) and `37` on Tier 2.
 
+`r2b0` (Stage 2 on the 70 agentic pairs) moves the agentic side and nothing else: Tier-1 `27/33` with `medR 46`, hard loops down to `3`, RPG payloads `10/12`, competition mathematics `305` — while translation chrF (`48.7 → 49.8`), residual English (`4.98 → 5.00`) and the Teacher's Eye stay where Stage 1 left them, and other-script mixing (`13 → 19`) and ja-clean (`21 → 30`) give a little back. Paired on the 1,106 core tasks (`--score paired`): against `stock`, other-script `+8.05 pp` (`p < 0.001`), not-in-target `+1.08 pp` (`p = 0.029`), third language `+1.36 pp` (`p = 0.028`); against `r1b0`, other-script `−1.36 pp` (`95% range [−2.31, −0.40]`, `p = 0.008`) and nothing else significant; against `r2a0`, nothing significant.
+
 ### 2.2 Extra Stress Suites, External Japanese Benchmarks & Non-Thinking Translation
 
-| Suite | `stock` | `v21gl0` | `p4zeh0` | `p4zfh0` | `p4zgh0` | `r1a0` | `r1b0` (HOLD) | `r2a0` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Euro6 (162)** `1t_oth / lost / tr_chrf` | `22 / 4 / 41.3` | `1 / 1 / 57.3` | `1 / 0 / 66.4` | `1 / 0 / 66.3` | `1 / 0 /` **`66.6`** | `2 / 3 / 62.6` | **`1 / 0`** `/ 65.2` | `2 / 4 / 53.4` (`loops 7`) |
-| **Toolbatch (24)** `write / ok / malf / oth / med_r` | `23/22/0/6/371` | `23/23/1/1/27` | `24/24/0/0/654` | `23/23/0/1/90` | `24/24/0/1/128` | `24/22/0/0/137` | **`24/24/0/0/74 (PERFECT)`** | `24/24/0/1/177` |
-| **Translit & SFX (48)** `acc / raw / oth` | `88.3% / 14 / 10` | `79.9% / 9 / 1` | `79.4% / 2 / 0` | `80.4% / 2 / 1` | `77.6% / 6 / 0` | **`85.0% (#1 FT)`** `/ 5 / 1` | `83.2% / 2 /` **`0`** | **`88.3% (#1 FT)`** `/ 2 / 2` |
-| **RPG-Batch (12)** `pay_ok / ctrl / oth` | `9/12 / 99.5% / 6` | `9/12 / 98.5% / 0` | `8/12 / 97.5% / 0` | `8/12 / 100% / 0` | `9/12 / 98.5% / 0` | **`12/12`** `/ 92.2% / 0` | `9/12 /` **`100.0% / 0`** | `9/12 / 100% / 0` |
-| **`pfgen-bench` (50×30)** score (`flu/tru/hlp`) | `0.7223` | — | `0.7351` | `0.7316` | `0.7114` | `0.7339` | **`0.7411 (.790/.888/.545) #1`** | `0.7354 (.770/.885/.552)` |
-| **`ja-clean 300`** `pp15 oth(zh) / pp0 oth(zh)` | `144(139) / 124(120)` | — | `18(14) / 8(7)` | `17(15) / 14(12)` | **`13`**`(11) /` **`7`**`(6)` | `14(12) / 12(10)` | **`13(8=2.7%) / 9(5=1.7% #1)`** | `21(19) / 15(11)` |
-| **GSM8K (40)** | `39/40` | `39/40` | `38/40` | **`40/40`** | `38/40` | `39/40` | **`40/40`** | `39/40` |
-| **Index-Translate (`-nd`)** `Sandglass / MEME / InstTrans` | `.371 / .723 / .752` | `.426 / .672 / .770` | `.505 /` **`.739`** `/ .788` | `.511 / .732 / .787` | **`.523`** `/ .738 / .780` | `.468 / .727 /` **`.798`** | `.486 / .727 / .777` | `.438 / .723 /` **`.800 (#1)`** |
+| Suite | `stock` | `v21gl0` | `p4zeh0` | `p4zfh0` | `p4zgh0` | `r1a0` | `r1b0` (HOLD) | `r2a0` | `r2b0` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Euro6 (162)** `1t_oth / lost / tr_chrf` | `22 / 4 / 41.3` | `1 / 1 / 57.3` | `1 / 0 / 66.4` | `1 / 0 / 66.3` | `1 / 0 /` **`66.6`** | `2 / 3 / 62.6` | **`1 / 0`** `/ 65.2` | `2 / 4 / 53.4` (`loops 7`) | `4 / 4 / 53.9` (`loops 7`) |
+| **Toolbatch (24)** `write / ok / malf / oth / med_r` | `23/22/0/6/371` | `23/23/1/1/27` | `24/24/0/0/654` | `23/23/0/1/90` | `24/24/0/1/128` | `24/22/0/0/137` | **`24/24/0/0/74 (PERFECT)`** | `24/24/0/1/177` | `24/23/0/0/131` |
+| **Translit & SFX (48)** `acc / raw / oth` | `88.3% / 14 / 10` | `79.9% / 9 / 1` | `79.4% / 2 / 0` | `80.4% / 2 / 1` | `77.6% / 6 / 0` | **`85.0% (#1 FT)`** `/ 5 / 1` | `83.2% / 2 /` **`0`** | **`88.3% (#1 FT)`** `/ 2 / 2` | `87.9% / 9 / 3` |
+| **RPG-Batch (12)** `pay_ok / ctrl / oth` | `9/12 / 99.5% / 6` | `9/12 / 98.5% / 0` | `8/12 / 97.5% / 0` | `8/12 / 100% / 0` | `9/12 / 98.5% / 0` | **`12/12`** `/ 92.2% / 0` | `9/12 /` **`100.0% / 0`** | `9/12 / 100% / 0` | `10/12 / 99.6% / 0` |
+| **`pfgen-bench` (50×30)** score (`flu/tru/hlp`) | `0.7223` | — | `0.7351` | `0.7316` | `0.7114` | `0.7339` | **`0.7411 (.790/.888/.545) #1`** | `0.7354 (.770/.885/.552)` | `0.7345 (.775/.886/.543)` |
+| **`ja-clean 300`** `pp15 oth(zh) / pp0 oth(zh)` | `144(139) / 124(120)` | — | `18(14) / 8(7)` | `17(15) / 14(12)` | **`13`**`(11) /` **`7`**`(6)` | `14(12) / 12(10)` | **`13(8=2.7%) / 9(5=1.7% #1)`** | `21(19) / 15(11)` | `30(25) / 22(18)` |
+| **GSM8K (40)** | `39/40` | `39/40` | `38/40` | **`40/40`** | `38/40` | `39/40` | **`40/40`** | `39/40` | `39/40` |
+| **Index-Translate (`-nd`)** `Sandglass / MEME / InstTrans` | `.371 / .723 / .752` | `.426 / .672 / .770` | `.505 /` **`.739`** `/ .788` | `.511 / .732 / .787` | **`.523`** `/ .738 / .780` | `.468 / .727 /` **`.798`** | `.486 / .727 / .777` | `.438 / .723 /` **`.800 (#1)`** | `.450 / .728 / .785` |
 
-*Paired McNemar (`r1a0` → `r1b0`, 1,106 core tasks): other-script `21 → 11` (`p=0.064`), every loop `16 → 9` (`p=0.189`). Additional `p4sh0` Index-Translate backfill: `Sandglass 0.384 / MEME 0.732 / InstTrans IF 0.805`.*
+*Paired McNemar (`r1a0` → `r1b0`, 1,106 core tasks): other-script `21 → 11` (`p=0.064`), every loop `16 → 9` (`p=0.189`). `r1b0` against `r2b0` (a fault of one alone, the other alone, both): other-script `11 / 26 / 4` (`p=0.008`, the only significant difference), every loop `9 / 17 / 3` (`p=0.115`), hard loop or cut `6 / 3 / 1` (`p=0.453`). Additional `p4sh0` Index-Translate backfill: `Sandglass 0.384 / MEME 0.732 / InstTrans IF 0.805`.*
 
 ### 2.3 Two-Tier Multilingual Gate and 64K Diagnostic — `r2` Round (`2026-12-15`)
 
 Tier 1 (`32K`, 33 tasks, RTX 5090, `UD-Q4_K_XL`, `int8` KV) and Tier 2 (`70K`, 6 tasks at `67.4K–70.0K` tokens, `96K` context). `medR` is the per-task median of reasoning tokens (floor `45`); `tlLp` counts unended tool loops, `pBad` path failures.
 
-| Gate | `stock` | `r1b0` | `r2a0` (Stage 1) |
-| :--- | ---: | ---: | ---: |
-| **Tier 1 `agentic` (33)** pass | `23/33` | `25/33` | `25/33` |
-| └ path · loop · gloss · reg · long · r2hard | `6/6 · 6/6 · 2/6 · 2/3 · 3/3 · 4/9` | `5/6 · 5/6 · 4/6 · 3/3 · 2/3 · 6/9` | `5/6 · 6/6 · 3/6 · 3/3 · 3/3 · 5/9` |
-| └ `cotLp` · `ansRp` · `tlLp` · `pBad` | `0 · 0 · 5 · 1` | `0 · 0 · 3 · 3` | `0 · 0 · 4 · 2` |
-| └ `medR` | `79` | `4` | `19` |
-| **Tier 2 `agentic-70k` (6)** pass † | `4/6` (`tlLp 1`, `pBad 1`, `medR 108`) | `4/6` (`tlLp 2`, `pBad 1`, `medR 59`) | `4/6` (`tlLp 1`, `pBad 1`, `medR 37`) — on the DGX Spark setup; `ag70k-bash-en` (duplicate `Bash`) and `ag70k-bash-ko` (path lost, no `Agent`, duplicate `Bash`) fail as they do for every model |
-| **`diag-loop-64k` k=8** ‡ | pending | pending | `bash 0.0003` · `osc 0.91` · `eos-ko −0.12` · `eos-ja +1.50` · `path-ko +8.12` · `needle +10.68` · `nll 2.24` |
-| **`diag-loop-64k` k=16 + Eq. 4** ‡ | pending | pending | `bash 0.0001` · `osc 0.95` · `eos-ko +0.62` · `eos-ja +2.12` · `path-ko +8.00` · `needle +12.47` · `nll 2.49` |
+| Gate | `stock` | `r1b0` | `r2a0` (Stage 1) | `r2b0` (Stage 2) |
+| :--- | ---: | ---: | ---: | ---: |
+| **Tier 1 `agentic` (33)** pass | `23/33` | `25/33` | `25/33` | **`27/33`** |
+| └ path · loop · gloss · reg · long · r2hard | `6/6 · 6/6 · 2/6 · 2/3 · 3/3 · 4/9` | `5/6 · 5/6 · 4/6 · 3/3 · 2/3 · 6/9` | `5/6 · 6/6 · 3/6 · 3/3 · 3/3 · 5/9` | **`6/6 · 5/6 · 3/6 · 3/3 · 3/3 · 7/9`** |
+| └ `cotLp` · `ansRp` · `tlLp` · `pBad` | `0 · 0 · 5 · 1` | `0 · 0 · 3 · 3` | `0 · 0 · 4 · 2` | `0 · 0 · 2 ·` **`0`** |
+| └ `medR` | `79` | `4` | `19` | **`46` (floor `45`)** |
+| **Tier 2 `agentic-70k` (6)** pass † | `4/6` (`tlLp 1`, `pBad 1`, `medR 108`) | `4/6` (`tlLp 2`, `pBad 1`, `medR 59`) | `4/6` (`tlLp 1`, `pBad 1`, `medR 37`) — on the DGX Spark setup; `ag70k-bash-en` (duplicate `Bash`) and `ag70k-bash-ko` (path lost, no `Agent`, duplicate `Bash`) fail as they do for every model | `4/6` (`tlLp 1`, `pBad 0`, `medR 28`) |
+| **`diag-loop-64k` k=8** ‡ | pending | pending | `bash 0.0003` · `osc 0.91` · `eos-ko −0.12` · `eos-ja +1.50` · `path-ko +8.12` · `needle +10.68` · `nll 2.24` | `bash 0.0001` · `osc 0.90` · `eos-ko −0.12` · `eos-ja +1.38` · `path-ko +9.37` · `needle +11.29` · `nll 2.31` |
+| **`diag-loop-64k` k=16 + Eq. 4** ‡ | pending | pending | `bash 0.0001` · `osc 0.95` · `eos-ko +0.62` · `eos-ja +2.12` · `path-ko +8.00` · `needle +12.47` · `nll 2.49` | `bash 0.0001` · `osc 0.94` · `eos-ko +0.88` · `eos-ja +2.12` · `path-ko +8.25` · `needle +12.34` · `nll 2.475` |
+
+`r2b0` is `r2a0` after Stage 2 on the 70 agentic pairs (18 steps): the reasoning-depth floor is met again (`19 → 46`), path `6/6`, `pBad 0`, r2hard `5 → 7/9`, and it is the first model to take `ag-dup-escape-01` (`ag-subagent-02` comes back from `r1b0`). The gate still fails on `tlLp`: the two remaining unended tool loops are not runaway loops but **budget spent on reconnaissance** — on `ag-subagent-01` the model lists the directory (`Bash`), globs and reads all four files, and makes the one batched `Agent` call the task asks for only as its 4th call, where the harness stops (`r2a0` never called `Agent`); `ag-30k-bash-01` re-runs the trap script once and then verifies. The 64K diagnostic did not move.
 
 † Tier-2 baselines were taken on the RTX 5090 (`96K` context, `spec=0`), not on the DGX Spark setup the DAG uses; both models drop `ag70k-bash-en` and `ag70k-bash-ko` (duplicate `Bash`, no `Agent`). ‡ Diagnostic cells give the probability of the loop token for the four loop probes (`bash` = `P(Bash)`, lower is better; `osc` = `P("Let")` of the oscillation, lower is better; `eos` = logit margin of `"\n\n"` over `<|im_end|>`, negative is better) and the margin of the correct token for the control probes; `nll` is the multilingual clean-probe NLL. On `r2a0` the Bash hijack, the verbatim-path and the needle probes are healthy in both modes, the CoT oscillation and the Japanese summary repetition persist, and `k=16 + Eq. 4` is **not** neutral after the Router LoRA was trained (`nll 2.24 → 2.49`), unlike the `stock` result of §3.
 
@@ -203,7 +207,7 @@ Following a technical review of [`vsourirajan03/halo-gemma4-ft`](https://hugging
 - **Symptom:** After the 410 CoT-truncation rows were dropped and `r2a` trained (`566` steps, `OOM 0`), `r2a0` scores `25/33` on Tier 1 (`r1b0` `25/33`, `stock` `23/33`) but with a median of only `19` reasoning tokens per task (`stock` `79`, `r1b0` `4`): reasoning depth recovered only partly. It gains `loop 6/6`, `long 3/3`, `ag-dup-escape-02` and `ag-path-03` over `r1b0` and loses `ag-path-04`, `ag-subagent-02` and `ag-gloss-01/04`; the duplicate-`Bash`/no-`Agent` family (`ag-subagent-01/02`, `ag-dup-escape-01`, `ag-30k-bash-01`) still fails, as it does for `stock` and `r1b0`.
 - **Diagnosis:** `r2a0` is bimodal. It reasons as long as `stock` or longer on gloss, long-context and subagent tasks (`243–2,457` tokens) yet skips reasoning (`1–4` tokens) on first-turn path/`Bash`/register tool tasks (`ag-path-02` `92 → 3`, `ag-reg-01` `309 → 4`, `ag-path-long-01` `71 → 3`). Training-set audit: tool-call turns do carry reasoning (`421` turns, median `116` chars), but under `effort=high` the empty-`<think>` turns cluster in tool contexts — `toolbatch-agentpath` (`20/30` tool turns before `Bash` path commands and `16/16` closing turns), `toolbatch-longctx` (`6/8`), `toolbatch-agentformal` (`4/7`), and the after-tool closing turns of `r2-verbatimpath` (`19/20`) and `r2-agent-delegate` (`14/18`) — while the bulk of the set (`part=sft-p4z`, `3,833` rows) thinks in one-line formulas of `40–60` chars. Dropping the truncation rows alone could not change that: `r1a0` (`22`) and `r2a0` (`19`) share it. Rollouts agree: on the `r2b` prompts `r2a0` leaves `<think>` empty in `52%` of `1,856` rollouts against `36%` for `stock`, and the gap sits in the families whose history carries real reasoning (`microbatch 40%` vs `8%`, `verbatimpath 42%` vs `13%`), not in the two whose prior turns are all empty-think (`dupescape 93%`, `oscillate 92%` for both).
 - **What is *not* the cause:** an empty `<think>` is not by itself a defect. Unmodified `stock` leaves it empty in `35%` of rollouts on the `r2b` prompts (`dupescape 93%`, `oscillate 89%`, whose prior assistant turns are all empty-think), and those rollouts pass the rule gate at `98%`, the same as thinking ones — so "empty think" must not be made an oracle failure.
-- **Status:** Stage 2 is run on `r2a0` first. The Stage-1 recalibration candidate is to exclude the empty-think thinking-mode tool rows and retrain.
+- **Status:** resolved by Stage 2, without retraining Stage 1 — `r2b0` reaches `medR 46` and `27/33` (§2.3). Half of the 70 pairs contrast a thinking side against a non-thinking one, and that was the first thing the 18 steps moved.
 
 ### Failure 9 — The 64K Diagnostic Could Not Have Run as Written
 - **Symptom:** `p4_loop_diag.py --ctx 64k` had never produced a saved report. One ~68K-token forward allocates ~31 GiB of logits and tens of GiB of QSA indexer scores beside the `65 GiB` of bf16 weights — over the `90%` memory cap on a `128 GB` host — and, being a plain DAG task, any failure would have aborted the whole evaluation DAG.
@@ -220,6 +224,10 @@ Following a technical review of [`vsourirajan03/halo-gemma4-ft`](https://hugging
 ### Failure 12 — Two Silent Stalls of the Unattended Evaluation DAG
 - **Symptom:** (a) The `r2a0` evaluation DAG sat still for `40` minutes in the first step of `teacher-judge-eye`, the standalone `sync-results`. Its `ssh` to the DGX Spark authenticated but never opened a command (the remote `sshd` session stayed up without a child), hit its `120` s timeout, and the call never returned: Python had killed `ssh.exe` alone, the Tailscale `ProxyCommand` helper that `ssh` had spawned survived with the captured pipe handles still open, and the post-kill drain of `subprocess.run` waited for an EOF that could not come. The web dashboard had leaked one request thread the same way at `08:42`, on a node probe that timed out. (b) The relaunch with twelve `--skip-tasks` (six per node, each pinned at `0.0 → 0.0`) printed no plan and spun at `100%` of one core inside `compute_schedule`: the end-of-plan critical-path walk treats every same-node slot ending within `0.05` of a slot's start as its predecessor, so with two zero-length slots on a node it steps from one to the other forever. Every earlier launch had one skipped task per node on the walked path and could not reach the cycle.
 - **Fix Applied:** `refinedml.proctree.run_capture` — pipes read by daemon threads, the whole child tree terminated on expiry (`taskkill /T`, `killpg`), every later wait bounded — replaces captured `subprocess.run`/`check_output` in `sync-results` (every `ssh` and `scp`, one retry for a login that stalls) and in the dashboard's two `ssh` probes. The walk keeps a visited set. Both have regression tests that fail without the fix (the second by never returning). Orphaned helpers are cleaned up together with a stalled run. Cost: about `45` minutes of DAG time and one idle RTX 5090.
+
+### Failure 13 — Stage 2 on Agentic Pairs Alone Left Translation Where Stage 1 Put It
+- **Symptom:** `r2b0` gains on the agentic side (Tier 1 `25 → 27/33`, `medR 19 → 46`, hard loops `6 → 3`, RPG payloads `10/12`) and leaves the translation drift untouched: chrF `48.7 → 49.8` against `r1b0`'s `66.0`, residual English `4.98 → 5.00` against `0.65`, MetricX `0.24` against `0.15`, Teacher's Eye `247` against `228`; other-script mixing (`13 → 19`, `p = 0.008` against `r1b0`) and ja-clean (`21 → 30`) give a little back. The two unended tool loops that keep the Tier-1 gate open are **budget spent on reconnaissance**, not runaway loops: on `ag-subagent-01` the model lists the directory, globs and reads all four files, and makes the one batched `Agent` call the task asks for only as its 4th call, where the harness stops; `ag-30k-bash-01` re-runs the trap script once and then verifies. `ag70k-bash-en/ko` are the same at 70K.
+- **What was done:** the Stage-2 pair set was widened instead of retraining Stage 1 — the agentic pool re-balanced to `20` pairs per family (all `20` of the `microbatch` `Agent`-versus-`Bash`/`Glob` contrasts kept) plus a translation anchor of `73` pairs drafted by `r2a0` on the `r1` prompt set (`K=4 + 8`; `20` of `75` rule-passing candidates vetoed by the stock judge), merged with `build_r1_dpo.py --append-pairs` and re-audited as one file (`167` pairs, PASS). Only `93` of `267` anchor prompts ever fail in `12` rollouts, so the anchor is as large as the pool allows. Trained as `r2b1` from `r2a0` with the hyperparameters of `r2b0`; results in §2.3.
 
 ---
 
@@ -244,6 +252,7 @@ Following a technical review of [`vsourirajan03/halo-gemma4-ft`](https://hugging
 17. **Parent unattended processes where no shell can reap them, and never let one diagnostic abort an evaluation DAG.** A lost controller killed a 2.7-hour training at step `510/566`; WMI-parented launchers, `allow_fail` probes and `--skip-tasks` relaunches turned the next loss into a 20-minute delay.
 18. **A timeout that kills only the direct child is not a deadline.** Behind a `ProxyCommand` helper an `ssh` leaves a grandchild holding the captured pipes, and `subprocess.run`'s post-kill drain never returns; one stalled login cost 40 minutes of DAG time. Terminate the tree, read from daemon threads and bound the drain, everywhere a controller talks to a peer through `ssh`.
 19. **Zero-length slots are mutual predecessors.** Skipped and already-done tasks sit at `0.0 → 0.0`; a backward walk that may step between same-node slots needs a visited set, or a resume with two or more skips per node never prints its plan. Take a stack sample of a spinning process at once — it names the line in seconds.
+20. **Read the turns before naming a failure.** Two tasks counted as unended tool loops were reconnaissance that spent the four-call budget before the one right call; the fix is "delegate first", not "stop looping". And a pair set decides what DPO moves first: with half of it contrasting thinking against not thinking, reasoning depth moved before tool choice and nothing moved in translation, which had no pairs at all.
 
 ---
 
