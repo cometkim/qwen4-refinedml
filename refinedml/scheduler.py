@@ -757,8 +757,12 @@ def compute_schedule(
         s.on_critical_path = False
     slot_map = {s.task_id: s for s in slots}
     if slots:
+        # Visited guard: skipped / already-done tasks sit at 0.0->0.0 and are mutual tight predecessors on
+        # their node, so a walk that may step between them would otherwise circle forever (two or more per node).
         cur = max(slots, key=lambda s: s.end_min)
-        while cur is not None:
+        seen: set[str] = set()
+        while cur is not None and cur.task_id not in seen:
+            seen.add(cur.task_id)
             cur.on_critical_path = True
             t = tasks[cur.task_id]
             pred_cands: list[ScheduledSlot] = [slot_map[d] for d in t.depends_on if d in slot_map]
