@@ -284,3 +284,13 @@ def test_long_rejected_think_is_split_off_for_thinking_pairs_only() -> None:
     kept, dropped = drop_long_rejected_think(rows, 2.0)
     assert [p["id"] for p in kept] == ["balanced", "off"]
     assert [p["id"] for p in dropped] == ["verbose", "cut"]
+
+
+def test_excluded_groups_leave_the_emitted_file() -> None:
+    from refinedml.data.build_r1_dpo import exclude_groups
+
+    rows = [{"id": "a-1", "group": "tool-anchor"}, {"id": "b-1", "group": "translation"}, {"id": "c-1", "group": "tool-anchor"}]
+    kept, banned = exclude_groups(rows, "tool-anchor, ,nosuch")
+    assert [p["id"] for p in kept] == ["b-1"]
+    assert banned == ["nosuch", "tool-anchor"]
+    assert exclude_groups(rows, "")[0] == rows
