@@ -191,7 +191,7 @@ def prepare(
     convert_py: Annotated[Path | None, typer.Option("--convert-py", help="Basalt v0.7.3 tools/convert/convert.py path.")] = None,
     weights: Annotated[Path | None, typer.Option("--weights", help="Base HF Qwen4 weights dir.")] = None,
     src_trunk: Annotated[Path | None, typer.Option("--src-trunk", help="Base 2-shard GGUF (`*-00001-of-00002.gguf`).")] = None,
-    static_edit: Annotated[Path | None, typer.Option("--static-edit", help="JSON of static weight edits (head scaling, router row scaling) baked into the pack after the LoRA; see merge_peft_gguf.py --edit.")] = None,
+    static_edit: Annotated[Path | None, typer.Option("--static-edit", help="JSON of static weight edits (head scaling, router row scaling) baked into the pack with the LoRA (against the base checkpoint's matrix, the adapter's change on top); see merge_peft_gguf.py --edit.")] = None,
     suffix: Annotated[str, typer.Option("--suffix", help="Config suffix (e.g. '' or '-spark').")] = "",
     alias: Annotated[str | None, typer.Option("--alias", help="OpenAI model alias (default STUDENT_MODEL).")] = None,
     ctx: Annotated[int, typer.Option("--ctx", min=1024)] = 32768,
