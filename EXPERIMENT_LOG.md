@@ -103,13 +103,32 @@ Before designing `r2`, we performed exact single-backward-pass causal attributio
 
 | Component (Count) | +Loop Drive Share (`stock` / `r1b0`) | Corr `r(loop, ctrl)` | Top-2% Share | Causal Intervention Result |
 | :--- | ---: | ---: | ---: | :--- |
-| **Gated DeltaNet (`linear_attn.out_proj`, 960)** | **32–37% / 36–43%** | **`-0.111 / -0.118`** (anti-correlated!) | 26.4% / 25.4% | **#1 lever:** Scaling just `16/960` (`1.67%`) late heads (`L17/L33/L37/L38`) to `0.3×` drops final-answer loop **`67.5% → 6.0%`** (`stock`) and **`51.1% → 21.5%`** (`r1b0`) with immediate `<\|im_end\|>` exit, while **boosting** 11K katakana path (`+3.62 / +3.31`) & needle (`+2.70 / +1.01`) at only `+0.005` NLL (`r1b0`). |
+| **Gated DeltaNet (`linear_attn.out_proj`, 960)** | **32–37% / 36–43%** | **`-0.111 / -0.118`** (anti-correlated!) | 26.4% / 25.4% | **#1 lever:** Scaling just `16/960` (`1.67%`) value heads (`L37` ×6, `L33` ×2, `L17`, `L16`, `L06` ×2, `L05`, `L02` ×2, `L14`; the list is below the table) to `0.3×` drops final-answer loop **`67.5% → 6.0%`** (`stock`) and **`51.1% → 21.5%`** (`r1b0`) with immediate `<\|im_end\|>` exit, while **boosting** 11K katakana path (`+3.62 / +3.31`) & needle (`+2.70 / +1.01`) at only `+0.005` NLL (`r1b0`). |
 | **MoE Router (`mlp.gate`, 10,240 logits)** | *(steers 38% routed)* | **`+0.026 / -0.072`** (orthogonal!) | **46.2% / 51.4%** | **#2 lever:** Loop contexts collapse active experts per 160 tokens (`uniq160`: `152–164 → 105–114`, **`-31%` lock-in**; universal loop expert `L35.E253` ranked #1/#2). Pushing `mlp.gate` logits (`-2.0` to `-5.0`) evicts loop experts from Top-8 → `final` loop **`67.5% → 8.5%`** (`stock`, **`-0.134` better NLL**) & clean `<\|im_end\|>` on both models. |
 | **Routed Experts (`mlp.experts`, 10,240)** | **38–40% / 32–40%** | `+0.009 / -0.061` | 47.8% / 52.6% | Post-routing zeroing (`top128 × 0.0`) **fails** (`stock final 67.5% → 91.0%`) because muted experts still occupy Top-8 slots; **rerouting via `mlp.gate` strictly dominates**. |
 | **Full Attention (`self_attn`, 160)** | 22–23% / 18–21% | `-0.084 / +0.113` | 27.9% / 15.9% | Moderate auxiliary lever (`top8 × 0.5` halves `stock` final loop `75% → 38%`). `self_attn.q_proj` carries the untrained sigmoid output gate. |
 | **Shared Expert (`mlp.shared_expert`, 40)** | **2–6% / 4–9%** | `+0.177 / +0.271` | 14.6% / 16.3% | Smallest share; static attenuation worsens loops (`67.5% → 81.3%`). |
 | **QSA Sparse Indexer (`budget 2048 → 8192`)** | — | — | — | Falsified as primary driver at 11K (`75.2% → 70.3%`, still loops). At **70K**, however, `budget=2048` drops to `~2.9%` coverage, magnifying DeltaNet state saturation. |
 | **Test-Time `k=16 + Eq. 4` (`arXiv:2612.13386`)** | *(zero-training inference, $\alpha \approx 1.62$)* | — | — | **Strong on `stock`:** breaks final-answer loop (`<\|im_end\|>`), `bash -2.74`, **11K needle `+5.48` (`100%`)**, path `+1.25`, NLL `-0.002` (plain `k=16` without Eq. 4 rescale fails!). **Divergent on `r1b0`:** improves NLL (`-0.041`), needle (`+0.70`), and path (`+0.31`), **but worsens `final` loop `50.9% → 84.0%`** because `r1b0` only trained `shared_expert + o_proj` at `k=8`, so $\alpha = 1.63\times$ overpowers `shared_expert`'s EOS signal with untrained stock routed experts. |
+
+**The heads as they were scaled (the saved probe reports, 2026-12-14).** The stock probe scaled sixteen DeltaNet value heads: `L33.H09`, `L17.H05`, `L37.H30`, `L16.H03`, `L06.H04`, `L05.H12`, `L33.H07`, `L37.H16`, `L37.H04`, `L02.H25`, `L37.H14`, `L06.H31`, `L14.H15`, `L37.H03`, `L37.H24`, `L02.H07` — six of them below `L16`, which is why the `r2a` LoRA on `L16..L39` did not reach them. The selection was the largest *pure loop drive* (`loop − 1.5·ctrl⁺ − ctrl_max⁺`); the router push was proportional, `−η · pure / pure_max` over the top-128 router logits. The map moves with training: `r1b0`'s sixteen share three heads with stock's (`L17.H05`, `L37.H14`, `L02.H25`), `r2b3`'s four (`L37.H30`, `L37.H24`, `L37.H14`, `L02.H25`); `r2b3`'s are `L37.H29`, `L37.H30`, `L37.H12`, `L01.H18`, `L38.H27`, `L37.H24`, `L36.H24`, `L37.H14`, `L06.H01`, `L33.H05`, `L17.H28`, `L25.H03`, `L26.H24`, `L16.H29`, `L08.H04`, `L02.H25`.
+
+**The edits as weights (2026-12-15).** The same edits were baked into the served trunks (`merge_peft_gguf.py --edit`, the DeltaNet tensor's 16×2 head order included) and the Tier-1 gate taken on them; the 64K diagnostic took the same JSON in place.
+
+| Checkpoint → edit | Tier 1 | `tlLp` | `pBad` | `medR` |
+| :--- | ---: | ---: | ---: | ---: |
+| `stock` | `23/33` | `5` | `1` | `79` |
+| `stock` + its 16 loop heads `0.3×` | **`27/33`** | `2` | `1` | `80` |
+| `stock` + the same `0.5×` | `24/33` | `3` | `2` | `96` |
+| `r2b3` | `27/33` | `2` | `2` | `40` |
+| `r2b3` + its own 16 loop heads `0.5×` | `26/33` | `3` | `3` | `38` |
+| `r2b3` + the same `0.3×` | `26/33` | `2` | `3` | `36` |
+| `r2b3` + heads `0.5×` + 6 attention heads `0.5×` | `26/33` | `3` | `3` | `31` |
+| `r2b3` + 16 loop experts' router rows `0.1×` | `19/33` | `2` | `6` | `129` |
+
+64K diagnostic, k=8, `stock` against `stock` with the `0.3×` edit: final-answer repetition Korean `+1.62 → −3.25` and Japanese `+2.00 → −2.75` (both rollouts end with `<|im_end|>`), CoT oscillation `0.926 → 0.828`, katakana path `+6.87 → +9.12`, needle `+14.29 → +15.04`, clean NLL `2.764 → 2.800`. The 11K probe on `r2b3` (hooks): final loop `0.508 → 0.144` at `0.5×` and `0.083` at `0.3×`, CoT `0.906 → 0.783 / 0.611`, path kept at `1.000`, NLL `+0.040 / +0.117`; the router push and the expert zeroing left the final loop where it was on `r2b3` (`0.511` at `η=2`, `0.755` with 128 experts zeroed).
+
+Three things follow. The edit does what it was measured to do, where the heads are the ones measured: on stock it ends the final-answer repetition at 64K and takes the gate up four tasks. It does not touch tool loops — the repeated-`Bash` probe never moved in any arm — so `tlLp` stays at `2`. And it is not portable across training: on `r2b3`, whose heads moved, it trades path accuracy for glossary and long-context tasks, and evicting experts by scaling their router rows wrecks path copying. Hence the `r2c` round: Stage 1 trained from the edited stock (`configs/static-edits/stock-lin16-x03.json`), so what is learned stands on a base that no longer repeats itself, with the KL anchor holding to that edited model.
 
 ---
 
@@ -270,6 +289,7 @@ Following a technical review of [`vsourirajan03/halo-gemma4-ft`](https://hugging
 19. **Zero-length slots are mutual predecessors.** Skipped and already-done tasks sit at `0.0 → 0.0`; a backward walk that may step between same-node slots needs a visited set, or a resume with two or more skips per node never prints its plan. Take a stack sample of a spinning process at once — it names the line in seconds.
 20. **Read the turns before naming a failure.** Two tasks counted as unended tool loops were reconnaissance that spent the four-call budget before the one right call; the fix is "delegate first", not "stop looping". And a pair set decides what DPO moves first: with half of it contrasting thinking against not thinking, reasoning depth moved before tool choice and nothing moved in translation, which had no pairs at all.
 21. **Two sides of a pair must match in reasoning length, not only in mode.** A chosen side that reasons less than its rejected side is a reward for brevity under `--avg-logp`; an anchor of such pairs took `medR` from `46` to `16` while improving translation. And check whether a gate is seeded before calling a spread noise: this one reproduces a checkpoint to the task, so a one-task move between checkpoints is a real effect of the change, to be read task by task.
+22. **A weight edit holds where it was measured.** The Phase-3 head scaling took `stock`'s gate from `23/33` to `27/33` and ended its 64K final-answer loops; on `r2b3`, whose loop heads had moved under training, the same kind of edit bought glossary tasks with path accuracy and left the tool loops alone. Re-measure the map on the checkpoint in hand, or train from the edited base (`r2c`), before judging the lever — and never conclude from a checkpoint the lever was never characterised on.
 
 ---
 
