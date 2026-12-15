@@ -120,6 +120,8 @@ def _trainer_args(
     args.append("--fla-conv1d" if hp.fla_conv1d else "--no-fla-conv1d")
     if hp.mask_empty_think:
         args.append("--mask-empty-think")
+    if hp.static_edit:
+        args += ["--static-edit", str(resolve_path(hp.static_edit))]
     if resume is not None:
         args += ["--resume", str(resume)]
     return args

@@ -1112,6 +1112,8 @@ def main():
     ap.add_argument("--head-edit", help="a LoRA on the output head that was not trained (a directory with adapter_model.safetensors and adapter_config.json): "
                                         "in the model, frozen, while it trains - the edit the round will be served under, so that what it learns stands with it")
     ap.add_argument("--head-scale", type=float, default=1.0, help="that edit's strength on top of alpha / r")
+    ap.add_argument("--static-edit", default="", help="a JSON of static weight edits against loops (refinedml.train.static_edit; the file the served trunk is "
+                                                     "baked with): in the weights, frozen, while it trains - loop heads' readout columns and router rows scaled")
     ap.add_argument("--script-ban", type=float, default=0.0, help="the weight of the script-ban loss beside the cross-entropy: where a token of one script is to come, the "
                                                                  "probability of a token of a script that one never writes (the LoRA learns what the head edit overrides; no head edit then)")
     ap.add_argument("--script-ban-eps", type=float, default=1e-3, help="that probability is brought under this and no further")
@@ -1342,6 +1344,13 @@ def main():
 
     torch.cuda.set_per_process_memory_fraction(a.mem_cap, torch.cuda.current_device())
     model = load_int8(a.weights, a.device, a.experts, a.ngram)
+    if a.static_edit:
+        # the edit the checkpoint is trained, probed and served under, in the weights the loss reads; frozen - the
+        # round's LoRA learns on top of it, and the KL anchor holds to this edited model
+        from refinedml.train.static_edit import apply_static_edit, load_edit
+
+        edit = load_edit(a.static_edit)
+        print("the static edit %s: %d matrices scaled" % (a.static_edit, apply_static_edit(model, edit)), flush=True)
     if a.head_edit:
         # the edit the round will be served under, in the weight the loss reads: scale x B A on the output head, as
         # merge_lora_gguf.py adds it to the served trunk (the round's own LoRA is added after it there: sums are free
