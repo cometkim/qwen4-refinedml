@@ -302,7 +302,8 @@ def _find_local_train_pid_and_out() -> tuple[int | None, str]:
             if not exe.startswith("python"):
                 continue
             joined = " ".join(cmd)
-            if "train_lora.py" not in joined and "train_dpo.py" not in joined:
+            # script path (train_lora.py / train_dpo.py) or module call (`-m refinedml.train.train_dpo`)
+            if not any(tok in joined for tok in ("train_lora.py", "train_dpo.py", "refinedml.train.train_lora", "refinedml.train.train_dpo")):
                 continue
             rname = ""
             for i, tok in enumerate(cmd):
@@ -642,7 +643,7 @@ def probe_node(node: NodeProfile, timeout_s: float = 5.0, local_node_override: s
         f'if [ -n "$cfg" ]; then echo "SVC|$eng ($(basename "$cfg" .json))"; else echo "SVC|$eng serve"; fi; '
         f"fi; "
         f"cd {workdir} 2>/dev/null && "
-        f'proc=$(pgrep -af "python.*train_(lora|dpo)\\.py" 2>/dev/null | grep -v pgrep | head -n 1 || true); '
+        f'proc=$(pgrep -af "python.*train_(lora|dpo)" 2>/dev/null | grep -v pgrep | head -n 1 || true); '
         f'if [ -n "$proc" ]; then '
         f"pid=$(echo \"$proc\" | awk '{{print $1}}'); "
         f'outarg=$(echo "$proc" | sed -n "s/.*--out \\([^ ]*\\).*/\\1/p"); '
