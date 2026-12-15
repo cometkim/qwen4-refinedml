@@ -48,10 +48,21 @@ def test_static_deltas_scale_head_columns_and_router_rows() -> None:
     out = full + deltas[FULL]
     assert np.allclose(out[:, 0:6], 0.5 * full[:, 0:6]) and np.allclose(out[:, 6:12], full[:, 6:12])
 
-    # The edit lands on the matrix it is given: with an adapter already added, on that merged one.
-    merged = lin + 2.0
+    # The edit lands on the base checkpoint's matrix and the adapter's change is added on top: the edited base plus
+    # the adapter delta, as the trainer applies the edit to the loaded weights before the adapter is attached (the
+    # adapter's change on an edited head is not scaled by that head's factor).
+    delta_lora = rng.standard_normal(lin.shape).astype(np.float32) * 0.01
     edit_one = {"deltanet_heads": {"head_dim": 4, "factor": 0.3, "heads": [[33, 1]]}}
-    assert np.allclose(merged + m.static_deltas(edit_one, lambda module: merged)[LIN], np.where((np.arange(24) // 4) == 1, 0.3, 1.0) * merged)
+    changes, edited = m.trunk_changes({LIN: delta_lora}, edit_one, lambda module: lin)
+    assert edited == {LIN}
+    edited_weight = lin + m.static_deltas(edit_one, lambda module: lin)[LIN]
+    assert np.allclose(lin + changes[LIN], edited_weight + delta_lora)
+    assert np.allclose((lin + changes[LIN])[:, 4:8], 0.3 * lin[:, 4:8] + delta_lora[:, 4:8])
+    # An edit alone is its own change; an adapter alone is left as it is.
+    alone, _ = m.trunk_changes({}, edit_one, lambda module: lin)
+    assert np.allclose(lin + alone[LIN], edited_weight)
+    lora_only, none_edited = m.trunk_changes({LIN: delta_lora}, None, lambda module: lin)
+    assert not none_edited and np.allclose(lora_only[LIN], delta_lora)
 
 
 def test_a_head_outside_its_matrix_is_refused() -> None:

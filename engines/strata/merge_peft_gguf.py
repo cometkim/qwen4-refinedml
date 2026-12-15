@@ -16,10 +16,11 @@ adapter made elsewhere:
     (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K), so that its size and offset stay.
 --check-only stops after the reading of every tensor: where it lies, how far it is from the checkpoint (the quantizer's
 error and no more), and what the adapter would change in it.
---edit JSON bakes static weight edits in through the same road, after the adapter: a DeltaNet or attention head scaled
-by scaling its block of columns in its readout (`deltanet_heads` / `attention_heads`), a routed expert evicted by
-scaling its router row (`router_rows`). Either --lora or --edit or both; an edit lands on the matrix as the adapter
-leaves it, as a hook at run time would."""
+--edit JSON bakes static weight edits in through the same road: a DeltaNet or attention head scaled by scaling its
+block of columns in its readout (`deltanet_heads` / `attention_heads`), a routed expert evicted by scaling its router
+row (`router_rows`). Either --lora or --edit or both. The edit is taken against the checkpoint's (the base trunk's)
+matrix and the adapter's change is added on top of the edited matrix, as the trainer and the 64K probe apply it to
+the loaded weights before the adapter is attached (edited base + adapter delta)."""
 import argparse
 import json
 import os
@@ -237,10 +238,24 @@ def static_deltas(edit: dict, weight) -> dict:
     return out
 
 
+def trunk_changes(lora_changes: dict, edit: dict | None, weight) -> tuple[dict, set]:
+    """the change added to each matrix of the trunk and the modules an edit touches.
+
+    The edit is taken against the checkpoint's matrix (`weight`), not the adapter-merged one, and the adapter's
+    change is added on top: the trainer and the 64K probe apply the edit to the loaded weights before the adapter
+    is attached, so the model they read has the edited base plus the adapter delta.
+    """
+    changes = {m: np.asarray(d, dtype=np.float32) for m, d in lora_changes.items()}
+    edited = static_deltas(edit, weight) if edit else {}
+    for module, delta in edited.items():
+        changes[module] = (changes.get(module, 0.0) + delta).astype(np.float32)
+    return changes, set(edited)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--lora", default="", help="the adapter folder (adapter_model.safetensors, adapter_config.json)")
-    ap.add_argument("--edit", default="", help="JSON of static edits baked in after the adapter, in the checkpoint's layout: "
+    ap.add_argument("--edit", default="", help="JSON of static edits baked in against the base checkpoint's matrix (the adapter's change is added on top), in the checkpoint's layout: "
                     "deltanet_heads / attention_heads {head_dim, factor, heads: [[layer, head, factor?], ...]} scale a head's block of "
                     "columns in its readout; router_rows {factor, rows: [[layer, expert, factor?], ...]} scales a routed expert's router row")
     ap.add_argument("--weights", required=True, help="the HF checkpoint, to read every tensor against")
@@ -295,13 +310,11 @@ def main():
             raise SystemExit("%s: the LoRA is over %d features into %d, the checkpoint's matrix %d into %d" % (module, A.shape[1], B.shape[0], w.shape[1], w.shape[0]))
         changes[module] = (scale * (B.astype(np.float64) @ A.astype(np.float64))).astype(np.float32)   # [output features, input features]
         rank_of[module], scale_of[module] = r, scale
-    edited = {}
+    edit_json = None
     if a.edit:
-        # an edit lands on the matrix as the adapter leaves it, as a hook at run time would
         with open(a.edit, encoding="utf-8") as fh:
-            edited = static_deltas(json.load(fh), lambda m: hf(m) + changes.get(m, 0.0))
-        for module, delta in edited.items():
-            changes[module] = (changes.get(module, 0.0) + delta).astype(np.float32)
+            edit_json = json.load(fh)
+    changes, edited = trunk_changes(changes, edit_json, hf)
 
     version, data_start, tensors = read_gguf_header(a.src_trunk)
     _expand_fused_views(tensors)

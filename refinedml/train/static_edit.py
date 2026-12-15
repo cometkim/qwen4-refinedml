@@ -1,7 +1,8 @@
 """Static weight edits against long-context loops, applied in place to the HF model.
 
 The same JSON `engines/strata/merge_peft_gguf.py --edit` bakes into a served trunk, so a checkpoint is trained, probed
-and served under one edit:
+and served under one edit (the edit is taken against the base checkpoint's matrix there too, the adapter's change
+added on top, as applying this to the loaded weights before the adapter is attached gives here):
 
     {"deltanet_heads":  {"head_dim": 128, "factor": 0.3, "heads": [[layer, head, factor?], ...]},
      "attention_heads": {"head_dim": 256, "factor": 0.5, "heads": [[layer, head, factor?], ...]},
