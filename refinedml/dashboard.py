@@ -49,6 +49,7 @@ from refinedml.models.scheduler import (
     NodeTelemetry,
     ScheduleRunState,
 )
+from refinedml.proctree import run_capture
 
 # ---------------------------------------------------------------------------
 # Paths & safe parsing helpers
@@ -670,7 +671,7 @@ def probe_node(node: NodeProfile, timeout_s: float = 5.0, local_node_override: s
     last_err = ""
     for attempt in range(2):
         try:
-            out = subprocess.check_output(
+            out = run_capture(
                 [
                     resolve_ssh_bin(),
                     "-o",
@@ -680,10 +681,10 @@ def probe_node(node: NodeProfile, timeout_s: float = 5.0, local_node_override: s
                     host,
                     remote_script,
                 ],
+                timeout_s=timeout_s + 2.0,
                 text=True,
-                stderr=subprocess.DEVNULL,
-                timeout=timeout_s + 2.0,
-            )
+                check=True,
+            ).stdout
             last_err = ""
             break
         except subprocess.TimeoutExpired:
@@ -2154,7 +2155,7 @@ def fetch_train_metrics_series(
                 f'if [ -f "{rdir}/eval-diag.log" ]; then tail -n 120 "{rdir}/eval-diag.log"; fi'
             )
             try:
-                out = subprocess.check_output(
+                out = run_capture(
                     [
                         resolve_ssh_bin(),
                         "-o",
@@ -2164,10 +2165,10 @@ def fetch_train_metrics_series(
                         detail,
                         remote,
                     ],
+                    timeout_s=timeout_s + 2.0,
                     text=True,
-                    stderr=subprocess.DEVNULL,
-                    timeout=timeout_s + 2.0,
-                )
+                    check=True,
+                ).stdout
                 if "___EVAL_DIAG___" in out:
                     log_part, eval_text = out.split("___EVAL_DIAG___", 1)
                     raw_lines = log_part.splitlines()
