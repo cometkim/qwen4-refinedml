@@ -213,6 +213,8 @@ def main() -> None:
                     help="route the DeltaNet causal conv1d through fla.modules.causal_conv1d (Triton) instead of the "
                          "F.conv1d reference fallback (default: True when FLA is importable)")
     ap.add_argument("--tito-probe", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--static-edit", default="", help="a JSON of static weight edits against loops (refinedml.train.static_edit): in the weights, frozen, "
+                                                     "under the Stage-1 adapter - the edit the stage's checkpoints are served under")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
 
@@ -287,6 +289,11 @@ def main() -> None:
 
     torch.cuda.set_per_process_memory_fraction(a.mem_cap, torch.cuda.current_device())
     model = TL.load_int8(a.weights, a.device, a.experts, a.ngram)
+    if a.static_edit:
+        # the same edit Stage 1 trained under, before the adapter goes on (the reference model is this edited model)
+        from refinedml.train.static_edit import apply_static_edit, load_edit
+
+        print("[dpo] the static edit %s: %d matrices scaled" % (a.static_edit, apply_static_edit(model, load_edit(a.static_edit))), flush=True)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.enable_input_require_grads()
 

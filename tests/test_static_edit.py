@@ -76,3 +76,48 @@ def test_head_edit_follows_the_trunk_s_head_order() -> None:
     delta = m.static_deltas(edit, lambda module: w)[LIN]
     want = w * np.where((np.arange(4096) // 128) == 5, 0.3, 1.0)
     assert np.allclose(g + delta[rows][:, cols], want[:, trunk_cols], atol=1e-4)
+
+
+def test_the_hf_model_takes_the_same_edit_as_the_trunk() -> None:
+    """What the trainer and the probe load in place is what the merger bakes into the served trunk."""
+    import torch
+
+    from refinedml.train.static_edit import apply_static_edit
+
+    m = _merger()
+    rng = np.random.default_rng(2)
+    lin, gate, full = (rng.standard_normal(s).astype(np.float32) for s in ((8, 6 * 4), (5, 7), (8, 2 * 6)))
+
+    class Layer:
+        def __init__(self):
+            self.linear_attn = type("M", (), {})()
+            self.linear_attn.out_proj = type("M", (), {})()
+            self.linear_attn.out_proj.weight = torch.nn.Parameter(torch.from_numpy(lin.copy()))
+            self.self_attn = type("M", (), {})()
+            self.self_attn.o_proj = type("M", (), {})()
+            self.self_attn.o_proj.weight = torch.nn.Parameter(torch.from_numpy(full.copy()))
+            self.mlp = type("M", (), {})()
+            self.mlp.gate = type("M", (), {})()
+            self.mlp.gate.weight = torch.nn.Parameter(torch.from_numpy(gate.copy()))
+
+    layers = [Layer() for _ in range(34)]
+    model = type("M", (), {})()
+    model.model = type("M", (), {})()
+    model.model.layers = layers
+    weights = {LIN: lin, GATE: gate, FULL: full}
+    edit = {
+        "deltanet_heads": {"head_dim": 4, "factor": 0.3, "heads": [[33, 1], [33, 3, 0.0]]},
+        "router_rows": {"factor": 0.0, "rows": [[33, 2]]},
+        "attention_heads": {"head_dim": 6, "factor": 0.5, "heads": [[15, 0]]},
+    }
+    assert apply_static_edit(model, edit) == 3
+    where = {LIN: (33, "linear_attn.out_proj"), GATE: (33, "mlp.gate"), FULL: (15, "self_attn.o_proj")}
+    for module, weight in weights.items():
+        layer, rest = where[module]
+        obj = layers[layer]
+        for part in rest.split("."):
+            obj = getattr(obj, part)
+        assert np.allclose(obj.weight.detach().numpy(), weight + m.static_deltas(edit, lambda name: weights[name])[module], atol=1e-5)
+    # An edit past the matrix is refused.
+    with pytest.raises(SystemExit, match="outside"):
+        apply_static_edit(model, {"router_rows": {"factor": 0.0, "rows": [[33, 9]]}})

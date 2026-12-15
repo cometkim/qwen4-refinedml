@@ -71,6 +71,8 @@ class TrainHyperparams(BaseModel, extra="forbid"):
     triton_grouped_mm: bool | None = None
     fla_conv1d: bool = True
     mask_empty_think: bool = False
+    # A JSON of static weight edits against loops (refinedml.train.static_edit) the run trains under, frozen.
+    static_edit: str = ""
 
 
 class TrainRecipeConfig(BaseModel, extra="forbid"):

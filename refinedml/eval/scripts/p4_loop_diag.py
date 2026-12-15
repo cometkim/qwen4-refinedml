@@ -456,6 +456,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", default="weights/Qwen4-35B-A3B")
     ap.add_argument("--adapter", default="", help="Optional LoRA/Router-LoRA adapter dir to merge in-place")
+    ap.add_argument("--static-edit", default="", help="Optional JSON of static weight edits against loops (refinedml.train.static_edit), "
+                                                     "the file the served trunk is baked with: in the weights, before the adapter")
     ap.add_argument("--experts", choices=("bf16", "int8"), default="bf16")
     ap.add_argument("--ctx", choices=("11k", "64k"), default="11k", help="Context scale: 11k (~11K tok fast check) or 64k (~65K-72K true 70K stress on Spark 128GB)")
     ap.add_argument("--test-k16", action="store_true", help="Also evaluate k=16 + Eq. 4 (`token_alpha`)")
@@ -485,6 +487,11 @@ def main() -> None:
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
+    if a.static_edit:
+        from refinedml.train.static_edit import apply_static_edit, load_edit
+
+        edit = load_edit(a.static_edit)
+        print(f"[diag] The static edit {a.static_edit}: {apply_static_edit(model, edit)} matrices scaled", flush=True)
     if a.adapter:
         n_app = apply_adapter_in_place(model, a.adapter)
         print(f"[diag] Applied {n_app} adapter delta matrices from {a.adapter}", flush=True)
