@@ -15,7 +15,11 @@ adapter made elsewhere:
     patterns give one), is re-ordered the same way and added to the decoded tensor, which is encoded again in its format
     (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K), so that its size and offset stay.
 --check-only stops after the reading of every tensor: where it lies, how far it is from the checkpoint (the quantizer's
-error and no more), and what the adapter would change in it."""
+error and no more), and what the adapter would change in it.
+--edit JSON bakes static weight edits in through the same road, after the adapter: a DeltaNet or attention head scaled
+by scaling its block of columns in its readout (`deltanet_heads` / `attention_heads`), a routed expert evicted by
+scaling its router row (`router_rows`). Either --lora or --edit or both; an edit lands on the matrix as the adapter
+leaves it, as a hook at run time would."""
 import argparse
 import json
 import os
@@ -194,9 +198,51 @@ def gguf_of(module):
     return ggs, int(block)
 
 
+STATIC_GROUPS = {  # a group of --edit -> (what is scaled, the module it reads or routes through)
+    "deltanet_heads": ("linear_attn.out_proj", "a DeltaNet value head: the columns its readout reads it with"),
+    "attention_heads": ("self_attn.o_proj", "an attention head: the columns its output projection reads it with"),
+    "router_rows": ("mlp.gate", "a routed expert: its row of the router, so its logit is scaled everywhere"),
+}
+
+
+def static_deltas(edit: dict, weight) -> dict:
+    """the change of the static edits in the checkpoint's layout: module -> [output features, input features].
+
+    `weight(module)` gives the matrix the edit is applied to (the checkpoint's, or the checkpoint's with its
+    adapter already added). A head is scaled with `factor` by scaling its block of columns, a routed expert by
+    scaling its row; a list item may carry its own factor as a third element.
+    """
+    out = {}
+    for key, (rest, what) in STATIC_GROUPS.items():
+        grp = edit.get(key) or {}
+        if not grp.get("heads") and not grp.get("rows"):
+            continue
+        head_dim = int(grp.get("head_dim") or 0)
+        by_layer = {}
+        for item in grp.get("heads") or grp.get("rows"):
+            by_layer.setdefault(int(item[0]), []).append((int(item[1]), float(item[2]) if len(item) > 2 else float(grp["factor"])))
+        for layer, items in by_layer.items():
+            module = "model.language_model.layers.%d.%s" % (layer, rest)
+            w = weight(module)
+            delta = np.zeros(w.shape, dtype=np.float32)
+            for unit, factor in items:
+                lo, hi = (unit * head_dim, (unit + 1) * head_dim) if head_dim else (unit, unit + 1)
+                if unit < 0 or hi > (w.shape[1] if head_dim else w.shape[0]):
+                    raise SystemExit("%s: %s %d is outside %s (%d into %d)" % (key, what, unit, module, *w.shape))
+                if head_dim:
+                    delta[:, lo:hi] = (factor - 1.0) * w[:, lo:hi]
+                else:
+                    delta[lo:hi, :] = (factor - 1.0) * w[lo:hi, :]
+            out[module] = delta
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--lora", required=True, help="the adapter folder (adapter_model.safetensors, adapter_config.json)")
+    ap.add_argument("--lora", default="", help="the adapter folder (adapter_model.safetensors, adapter_config.json)")
+    ap.add_argument("--edit", default="", help="JSON of static edits baked in after the adapter, in the checkpoint's layout: "
+                    "deltanet_heads / attention_heads {head_dim, factor, heads: [[layer, head, factor?], ...]} scale a head's block of "
+                    "columns in its readout; router_rows {factor, rows: [[layer, expert, factor?], ...]} scales a routed expert's router row")
     ap.add_argument("--weights", required=True, help="the HF checkpoint, to read every tensor against")
     ap.add_argument("--src-trunk", required=True)
     ap.add_argument("--out-trunk", required=True)
@@ -204,28 +250,28 @@ def main():
     ap.add_argument("--scale", type=float, default=1.0, help="the adapter's strength on top of its own scale")
     ap.add_argument("--records")
     a = ap.parse_args()
+    if not a.lora and not a.edit:
+        raise SystemExit("nothing to merge: give --lora and/or --edit")
     try:
         from refinedml.models.settings import RefinedMLSettings
 
         _s = RefinedMLSettings()
-        a.lora = str(_s.resolve(a.lora))
-        a.weights = str(_s.resolve(a.weights))
-        a.src_trunk = str(_s.resolve(a.src_trunk))
-        a.out_trunk = str(_s.resolve(a.out_trunk))
-        if a.records:
-            a.records = str(_s.resolve(a.records))
+        for name in ("lora", "edit", "weights", "src_trunk", "out_trunk", "records"):
+            if getattr(a, name):
+                setattr(a, name, str(_s.resolve(getattr(a, name))))
     except Exception:
         pass
-    cfg = json.load(open(os.path.join(a.lora, "adapter_config.json"), encoding="utf-8"))
-    if cfg.get("modules_to_save"):
-        raise SystemExit("an adapter with modules to save whole: not taken here (only LoRA)")
-    rank_pattern, alpha_pattern, rs = cfg.get("rank_pattern") or {}, cfg.get("alpha_pattern") or {}, bool(cfg.get("use_rslora"))
-    ad = MG.read_safetensors(os.path.join(a.lora, "adapter_model.safetensors"))
-    lora = {}
-    for k in ad:
-        if k.endswith(".lora_A.weight"):
-            module = k[len("base_model.model."): -len(".lora_A.weight")]
-            lora[module] = (ad[k], ad[k[:-len("lora_A.weight")] + "lora_B.weight"])
+    lora, rank_of, scale_of = {}, {}, {}
+    if a.lora:
+        cfg = json.load(open(os.path.join(a.lora, "adapter_config.json"), encoding="utf-8"))
+        if cfg.get("modules_to_save"):
+            raise SystemExit("an adapter with modules to save whole: not taken here (only LoRA)")
+        rank_pattern, alpha_pattern, rs = cfg.get("rank_pattern") or {}, cfg.get("alpha_pattern") or {}, bool(cfg.get("use_rslora"))
+        ad = MG.read_safetensors(os.path.join(a.lora, "adapter_model.safetensors"))
+        for k in ad:
+            if k.endswith(".lora_A.weight"):
+                module = k[len("base_model.model."): -len(".lora_A.weight")]
+                lora[module] = (ad[k], ad[k[:-len(".lora_A.weight")] + ".lora_B.weight"])
     with open(os.path.join(a.weights, "model.safetensors.index.json"), encoding="utf-8") as fh:
         index = json.load(fh)["weight_map"]
     handles = {}
@@ -238,27 +284,40 @@ def main():
             handles[shard] = safe_open(shard, framework="pt", device="cpu")
         return handles[shard].get_tensor(ck).to(torch.float32).numpy()
 
+    changes = {}                                        # module -> its change in the checkpoint's layout
+    for module, (A, B) in lora.items():
+        r = int(rank_pattern.get(module, cfg["r"]))
+        scale = float(alpha_pattern.get(module, cfg["lora_alpha"])) / (r ** 0.5 if rs else r) * a.scale
+        w = hf(module)
+        if A.shape[0] != r or B.shape[1] != r:
+            raise SystemExit("%s: the LoRA is %d x %d and %d x %d, its rank %d" % (module, *A.shape, *B.shape, r))
+        if (A.shape[1], B.shape[0]) != (w.shape[1], w.shape[0]):
+            raise SystemExit("%s: the LoRA is over %d features into %d, the checkpoint's matrix %d into %d" % (module, A.shape[1], B.shape[0], w.shape[1], w.shape[0]))
+        changes[module] = (scale * (B.astype(np.float64) @ A.astype(np.float64))).astype(np.float32)   # [output features, input features]
+        rank_of[module], scale_of[module] = r, scale
+    edited = {}
+    if a.edit:
+        # an edit lands on the matrix as the adapter leaves it, as a hook at run time would
+        with open(a.edit, encoding="utf-8") as fh:
+            edited = static_deltas(json.load(fh), lambda m: hf(m) + changes.get(m, 0.0))
+        for module, delta in edited.items():
+            changes[module] = (changes.get(module, 0.0) + delta).astype(np.float32)
+
     version, data_start, tensors = read_gguf_header(a.src_trunk)
     _expand_fused_views(tensors)
-    log("%s: GGUF v%d, %d tensors; the adapter: %d modules, r %s, alpha %s%s%s%s" % (
-        os.path.basename(a.src_trunk), version, len(tensors), len(lora), cfg["r"], cfg["lora_alpha"], ", rsLoRA" if rs else "",
-        ", ranks by module" if rank_pattern else "", ", alphas by module" if alpha_pattern else ""))
+    log("%s: GGUF v%d, %d tensors; the adapter: %d modules%s%s%s%s; static edits in %d modules" % (
+        os.path.basename(a.src_trunk), version, len(tensors), len(lora),
+        (", r %s, alpha %s" % (cfg["r"], cfg["lora_alpha"])) if lora else "", (", rsLoRA" if lora and rs else ""),
+        (", ranks by module" if lora and rank_pattern else ""), (", alphas by module" if lora and alpha_pattern else ""), len(edited)))
     plan, report = [], []
     with open(a.src_trunk, "rb") as src:
-        for module in sorted(lora, key=lambda m: (gguf_of(m)[1] if gguf_of(m)[1] is not None else -1, m)):
-            A, B = lora[module]
+        for module in sorted(changes, key=lambda m: (gguf_of(m)[1] if gguf_of(m)[1] is not None else -1, m)):
             ggs, block = gguf_of(module)
             for gg in ggs:
                 if gg not in tensors:
                     raise SystemExit("the trunk holds no tensor %s (for %s)" % (gg, module))
-            r = int(rank_pattern.get(module, cfg["r"]))
-            scale = float(alpha_pattern.get(module, cfg["lora_alpha"])) / (r ** 0.5 if rs else r) * a.scale
-            if A.shape[0] != r or B.shape[1] != r:
-                raise SystemExit("%s: the LoRA is %d x %d and %d x %d, its rank %d" % (module, *A.shape, *B.shape, r))
             w = hf(module)
-            if (A.shape[1], B.shape[0]) != (w.shape[1], w.shape[0]):
-                raise SystemExit("%s: the LoRA is over %d features into %d, the checkpoint's matrix %d into %d" % (module, A.shape[1], B.shape[0], w.shape[1], w.shape[0]))
-            delta0 = (scale * (B.astype(np.float64) @ A.astype(np.float64))).astype(np.float32)        # [output features, input features]
+            delta0 = changes[module]
             for gg in ggs:
                 ttype, dims, offset = tensors[gg]
                 name = MG.NAMES.get(ttype)
@@ -275,7 +334,7 @@ def main():
                 plan.append([module, gg, name, dims, offset, g + delta[rows][:, cols]])
                 report.append({"module": module, "tensor": gg, "format": name, "dims": list(dims), "turned": bool(turned),
                                "rows_in_order": bool((rows == np.arange(len(rows))).all()), "cols_in_order": bool((cols == np.arange(len(cols))).all()),
-                               "against_the_checkpoint": err, "rank": r, "scale": scale,
+                               "against_the_checkpoint": err, "rank": rank_of.get(module), "scale": scale_of.get(module), "edited": module in edited,
                                "weight_rms": float(np.sqrt((g.astype(np.float64) ** 2).mean())), "delta_rms": float(np.sqrt((delta[rows][:, cols].astype(np.float64) ** 2).mean()))})
     seen = set()
     for x in report:
@@ -283,14 +342,14 @@ def main():
         if kind in seen and x is not report[0] and x is not report[-1]:
             continue
         seen.add(kind)
-        log("  %-62s %-26s %-5s %5d x %-5d %srows %s, columns %s: against the checkpoint %.4f; the change %.2f %% of the weight" % (
+        log("  %-62s %-26s %-5s %5d x %-5d %srows %s, columns %s: against the checkpoint %.4f; the change %.2f %% of the weight%s" % (
             x["module"].removeprefix("model.language_model.").removeprefix("model."), x["tensor"], x["format"], x["dims"][1], x["dims"][0], "turned, " if x["turned"] else "",
             "in order" if x["rows_in_order"] else "re-ordered", "in order" if x["cols_in_order"] else "re-ordered", x["against_the_checkpoint"],
-            100 * x["delta_rms"] / max(1e-30, x["weight_rms"])))
+            100 * x["delta_rms"] / max(1e-30, x["weight_rms"]), " (static edit)" if x["edited"] and x["rank"] is None else " (adapter + static edit)" if x["edited"] else ""))
     share = [x["delta_rms"] / max(1e-30, x["weight_rms"]) for x in report]
     log("the reading of %d tensors: the largest error against the checkpoint %.4f; %d turned, %d with rows re-ordered, %d with columns re-ordered; ranks %s; the change over all: %.1f %% of the weight rms on average, at most %.1f %%" % (
         len(report), max(x["against_the_checkpoint"] for x in report), sum(x["turned"] for x in report), sum(not x["rows_in_order"] for x in report),
-        sum(not x["cols_in_order"] for x in report), sorted(set(x["rank"] for x in report)), 100 * float(np.mean(share)), 100 * max(share)))
+        sum(not x["cols_in_order"] for x in report), sorted({x["rank"] for x in report if x["rank"] is not None}), 100 * float(np.mean(share)), 100 * max(share)))
     if a.check_only:
         return
     t0 = time.time()
@@ -314,7 +373,7 @@ def main():
         len(report), a.out_trunk, time.time() - t0, max(x["reencode_error_rms"] / max(1e-30, x["weight_rms"]) for x in report)))
     if a.records:
         os.makedirs(os.path.dirname(os.path.abspath(a.records)), exist_ok=True)
-        json.dump({"src": a.src_trunk, "out": a.out_trunk, "lora": a.lora, "scale": a.scale, "rslora": rs, "tensors": report},
+        json.dump({"src": a.src_trunk, "out": a.out_trunk, "lora": a.lora, "scale": a.scale, "rslora": rs if lora else None, "edit": a.edit, "tensors": report},
                   open(a.records, "w", encoding="utf-8"), indent=1)
         log("record: %s" % a.records)
 

@@ -191,6 +191,7 @@ def prepare(
     convert_py: Annotated[Path | None, typer.Option("--convert-py", help="Basalt v0.7.3 tools/convert/convert.py path.")] = None,
     weights: Annotated[Path | None, typer.Option("--weights", help="Base HF Qwen4 weights dir.")] = None,
     src_trunk: Annotated[Path | None, typer.Option("--src-trunk", help="Base 2-shard GGUF (`*-00001-of-00002.gguf`).")] = None,
+    static_edit: Annotated[Path | None, typer.Option("--static-edit", help="JSON of static weight edits (head scaling, router row scaling) baked into the pack after the LoRA; see merge_peft_gguf.py --edit.")] = None,
     suffix: Annotated[str, typer.Option("--suffix", help="Config suffix (e.g. '' or '-spark').")] = "",
     alias: Annotated[str | None, typer.Option("--alias", help="OpenAI model alias (default STUDENT_MODEL).")] = None,
     ctx: Annotated[int, typer.Option("--ctx", min=1024)] = 32768,
@@ -231,6 +232,7 @@ def prepare(
 
     if eff_mode == BasaltPrepMode.gguf:
         lora_dir = s.resolve(lora) if lora is not None else None
+        edit_path = s.resolve(static_edit) if static_edit is not None else None
         weights_dir = s.resolve(weights or s.base_model_dir)
         raw_trunk = src_trunk or (Path(s.basalt_src_gguf) if s.basalt_src_gguf else (Path(s.strata_base_gguf) if s.strata_base_gguf else None))
         raw_base = base_pack or (Path(s.basalt_base_pack) if s.basalt_base_pack else None)
@@ -266,6 +268,7 @@ def prepare(
 
         typer.echo(f"[prepare-basalt] mode=gguf tag={tag} kv={kv}")
         typer.echo(f"  lora        : {lora_dir or '(none — stock GGUF)'}")
+        typer.echo(f"  static_edit : {edit_path or '(none)'}")
         typer.echo(f"  src_trunk   : {trunk_src or 'MISSING'} ({'OK' if trunk_src and trunk_src.is_file() else 'MISSING'})")
         typer.echo(f"  shard2_ple  : {shard2_src or 'none'}")
         typer.echo(f"  base_pack   : {base_pack_path or '(standalone --no-vision)'}")
@@ -276,8 +279,10 @@ def prepare(
 
         if dry_run:
             missing = []
-            if lora_dir is not None and not weights_dir.is_dir():
+            if (lora_dir is not None or edit_path is not None) and not weights_dir.is_dir():
                 missing.append(f"weights={weights_dir}")
+            if edit_path is not None and not edit_path.is_file():
+                missing.append(f"static_edit={edit_path}")
             if trunk_src is None or not trunk_src.is_file():
                 missing.append(f"src_trunk={trunk_src}")
             if conv_path is None or not conv_path.is_file():
@@ -296,12 +301,16 @@ def prepare(
         if lora_dir is not None and not (lora_dir / "adapter_model.safetensors").is_file():
             typer.echo(f"[prepare-basalt] Missing adapter_model.safetensors in {lora_dir}", err=True)
             raise typer.Exit(code=1)
+        if edit_path is not None and not edit_path.is_file():
+            typer.echo(f"[prepare-basalt] Missing static edit file {edit_path}", err=True)
+            raise typer.Exit(code=1)
 
         adapter_sha = _sha256_file(lora_dir / "adapter_model.safetensors") if lora_dir is not None else "stock"
         stamp_path = out_pack.with_suffix(".stamp.json")
         want_stamp = {
             "tag": tag,
             "adapter_sha256": adapter_sha,
+            "static_edit_sha256": _sha256_file(edit_path) if edit_path is not None else "",
             "src_trunk_size": trunk_src.stat().st_size,
             "src_trunk_name": trunk_src.name,
             "base_pack_name": base_pack_path.name if base_pack_path else "",
@@ -321,25 +330,26 @@ def prepare(
                 engines_dir.mkdir(parents=True, exist_ok=True)
                 gguf_for_convert = trunk_src
                 created_tmp = False
-                if lora_dir is not None:
+                if lora_dir is not None or edit_path is not None:
                     merge_script = Path(__file__).resolve().parents[1] / "strata" / "merge_peft_gguf.py"
-                    typer.echo(f"[prepare-basalt] Step 1/2: Merging PEFT + Router LoRA -> {tmp_shard1.name}")
-                    rc = subprocess.run(
-                        [
-                            sys.executable,
-                            str(merge_script),
-                            "--lora",
-                            str(lora_dir),
-                            "--weights",
-                            str(weights_dir),
-                            "--src-trunk",
-                            str(trunk_src),
-                            "--out-trunk",
-                            str(tmp_shard1),
-                            "--records",
-                            str(lora_dir.parent / f"merge-basalt-{tag}.json"),
-                        ]
-                    ).returncode
+                    typer.echo(
+                        f"[prepare-basalt] Step 1/2: Merging {'PEFT + Router LoRA' if lora_dir is not None else 'stock GGUF'}"
+                        f"{'+ static edit' if edit_path is not None else ''} -> {tmp_shard1.name}"
+                    )
+                    merge_cmd = [sys.executable, str(merge_script)]
+                    merge_cmd += ["--lora", str(lora_dir)] if lora_dir is not None else []
+                    merge_cmd += ["--edit", str(edit_path)] if edit_path is not None else []
+                    merge_cmd += [
+                        "--weights",
+                        str(weights_dir),
+                        "--src-trunk",
+                        str(trunk_src),
+                        "--out-trunk",
+                        str(tmp_shard1),
+                        "--records",
+                        str((lora_dir.parent if lora_dir is not None else engines_dir) / f"merge-basalt-{tag}.json"),
+                    ]
+                    rc = subprocess.run(merge_cmd).returncode
                     if rc != 0:
                         raise typer.Exit(code=rc)
                     if shard2_src is not None:
