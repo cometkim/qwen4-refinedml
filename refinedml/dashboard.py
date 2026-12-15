@@ -1866,6 +1866,27 @@ def overlay_live_telemetry_on_schedule(
         1,
     )
     slot_map = {s.task_id: s for s in slots}
+    # A failed step keeps its planned extent in the Gantt (the measured actual_min of an aborted task says nothing
+    # about the work it was planned for): drawn from its real start when the scheduler recorded one.
+    for s in slots:
+        if s.status != "failed":
+            continue
+        plan_dur = (
+            round(s.planned_end_min - s.planned_start_min, 2)
+            if s.planned_end_min is not None and s.planned_start_min is not None
+            else max(0.5, s.est_min)
+        )
+        start_min = s.start_min
+        if run_started_utc and s.started_at:
+            try:
+                t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
+                t_s = datetime.strptime(s.started_at, "%Y-%m-%dT%H:%M:%SZ")
+                start_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
+            except ValueError:
+                pass
+        s.start_min = start_min
+        s.est_min = plan_dur
+        s.end_min = round(start_min + plan_dur, 2)
     live_now_min: float | None = None
     any_overlaid = False
 
