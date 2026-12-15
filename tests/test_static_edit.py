@@ -121,3 +121,28 @@ def test_the_hf_model_takes_the_same_edit_as_the_trunk() -> None:
     # An edit past the matrix is refused.
     with pytest.raises(SystemExit, match="outside"):
         apply_static_edit(model, {"router_rows": {"factor": 0.0, "rows": [[33, 9]]}})
+
+
+def test_the_r2c_round_is_trained_probed_and_served_under_one_edit() -> None:
+    """The round that starts from an edited stock names the same edit in its recipe, both student servers and the 64K probe."""
+    import json
+
+    from refinedml.config import load_typed_toml
+    from refinedml.models.config import TrainRecipeConfig
+    from refinedml.scheduler import load_multi_topology
+
+    repo = Path(__file__).resolve().parent.parent
+    recipe = load_typed_toml(repo / "configs" / "train-r2c-kl-sft.toml", TrainRecipeConfig)
+    assert recipe.run.name == "r2c" and recipe.train.static_edit == "configs/static-edits/stock-lin16-x03.json"
+    edit = json.loads((repo / recipe.train.static_edit).read_text(encoding="utf-8"))
+    heads = edit["deltanet_heads"]
+    assert heads["factor"] == 0.3 and heads["head_dim"] == 128
+    assert sorted(tuple(h) for h in heads["heads"]) == sorted(
+        [(33, 9), (17, 5), (37, 30), (16, 3), (6, 4), (5, 12), (33, 7), (37, 16),
+         (37, 4), (2, 25), (37, 14), (6, 31), (14, 15), (37, 3), (37, 24), (2, 7)]
+    )  # the sixteen heads of the 2026-12-14 stock probe, exactly
+    topo = repo / "configs" / "topology-spark-5090-r2c-basalt.toml"
+    text = topo.read_text(encoding="utf-8")
+    assert text.count("static-edits/stock-lin16-x03.json") == 3  # ensure_student, ensure_student_96k, diag-loop-64k
+    cfg = load_multi_topology(topo)
+    assert {t.id for t in cfg.tasks} >= {"train-s1", "diag-loop-64k", "gate-agentic"}

@@ -1,0 +1,314 @@
+# Hardware-Agnostic Declarative Basalt-Only DAG Topology for `r2c` (the r2 round started from a stock whose 16 loop heads are scaled to 0.3x)
+#
+# Design principles:
+#   1. Nodes inherit speeds, capabilities & optimal Basalt flags from hardware-class `node_type` presets
+#      (`uma-128g`, `blackwell-32g`, `blackwell-16g`, `blackwell-96g`, `hopper-80g`, or custom `[node_types.*]`).
+#   2. Each `[[nodes]]` entry is a LOGICAL GPU worker — one host with 2 GPUs simply defines 2 workers with
+#      distinct `gpu_index` (ports, PIDs, logs & API URLs auto-isolate per worker; shared `.basalt` build is lock-safe).
+#   3. Tasks declare ONLY hardware-independent `work_units` (reference minutes on a 1.0x node) + `workload` + `requires`.
+#      Only tasks needing a specific capability (`train`, `long-ctx`) or final aggregation set constraints;
+#      HEFT dynamically computes placement & ETA for any mix of nodes:
+#        - Spark-only:       `refinedml-schedule plan --topology configs/topology-spark-5090-r2c-basalt.toml --drop-node rtx5090`
+#        - Add rented H100:  `refinedml-schedule plan --topology configs/topology-spark-5090-r2c-basalt.toml --add-node id=h100,type=hopper-80g,ssh_env=H100_SSH_HOST,workdir=~/qwen4-refinedml,sync_lora_env=SPARK_SSH_HOST`
+#        - Dual-GPU 1 host:  `refinedml-schedule plan --topology configs/topology-spark-5090-r2c-basalt.toml --add-node id=local-gpu0,type=blackwell-24g,gpu_index=0,transport=local,sync_lora_env=SPARK_SSH_HOST`
+
+[topology]
+name = "r2c-basalt-agnostic"
+mode = "multi-node-dag"
+description = "Hardware-agnostic declarative Basalt-only r2c DAG on an edited stock (static edit in every pack; node_type presets + work_units + dynamic HEFT placement)"
+max_hours = 12.0
+rebalance_drift_pct = 0.15
+rebalance_min_delta_min = 2.0
+
+[vars]
+train_config = "configs/train-r2c-kl-sft.toml"
+teacher_workers = "4"
+sync_shard_args = ""
+ensure_student = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --static-edit configs/static-edits/stock-lin16-x03.json --suffix -{node_id} --ctx 32768 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {max_running} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
+ensure_student_96k = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --static-edit configs/static-edits/stock-lin16-x03.json --suffix -{node_id}-96k --ctx 98304 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running 2 --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
+
+# ---------------- Logical GPU Workers (inherit from built-in hardware presets) ----------------
+
+[[nodes]]
+id = "spark"
+node_type = "uma-128g"
+label = "DGX Spark GB10 (128 GB UMA · Basalt ARM64)"
+transport = "auto"
+match_gpu = "GB10"
+ssh_host_env = "SPARK_SSH_HOST"
+remote_workdir = "~/Workspace/src/github.com/cometkim/qwen4-refinedml"
+gpu_index = 0
+enabled = true
+optional = false
+# Only what this host really has: no teacher pack and no MetricX checkout, and none of the external benchmark
+# checkouts (`runs/ext`), which the `uma-128g` preset would otherwise advertise.
+capabilities = [
+    "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long", "agentic", "long-ctx", "basalt-long", "cpu",
+]
+
+[[nodes]]
+id = "rtx5090"
+node_type = "blackwell-32g"
+label = "NVIDIA RTX 5090 (32 GB GDDR7 · Basalt x64)"
+transport = "auto"
+match_gpu = "RTX 5090"
+ssh_host_env = "RTX5090_SSH_HOST"
+gpu_index = 1
+enabled = true
+optional = true
+# `ext-bench`: the external benchmark checkouts (`runs/ext/pfgen-bench`, `runs/ext/qwen4-ja-clean`) live only here.
+capabilities = ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu", "ext-bench"]
+[nodes.vars]
+sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
+sync_shard_args = "--sync-to-env SPARK_SSH_HOST"
+
+# Optional 2nd GPU on the same workstation (flip `enabled = true` to run both local GPUs in parallel):
+# [[nodes]]
+# id = "local-gpu0"
+# node_type = "blackwell-24g"
+# label = "Local Secondary GPU (24 GB · GPU 0)"
+# transport = "local"
+# match_gpu = "Laptop"
+# gpu_index = 0
+# enabled = false
+# optional = true
+# [nodes.vars]
+# sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
+
+# ---------------- Capability-Constrained Stages (no machine-name hardcoding) ----------------
+
+[[tasks]]
+id = "ensure-r2-shard"
+name = "Ensure Verified On-Policy 03_r2_agentic Shard"
+role = "data"
+workload = "io_cpu"
+work_units = 0.5
+requires = ["eval-short"]
+movable = true
+priority = 105
+cmd = "uv run python -m refinedml.data.build_r2_agentic --ensure --out data/tool_calling_batch/03_r2_agentic.jsonl --cache runs/r2_draft/03_r2_agentic_cache.jsonl {sync_shard_args}"
+
+[[tasks]]
+id = "data-verify"
+name = "Verify & Assemble Clean r2 Dataset"
+role = "data"
+workload = "io_cpu"
+work_units = 1.0
+depends_on = ["ensure-r2-shard"]
+requires = ["train"]
+movable = false
+priority = 100
+cmd = "uv run refinedml-data verify && uv run python -m refinedml.data.build_r2_agentic --audit-only && uv run refinedml-data assemble --mode full --exclude-groups toolexit,fastexit,tooldirect,writexit,listexit,cotexit --exclude-ids r1-anc-sub-yield- --cap-groups toolbatch-write=30,toolbatch-rpg=30,toolbatch-chain=15,toolbatch-script=15 --out runs/assembled/train-{run_name}.jsonl"
+
+[[tasks]]
+id = "train-s1"
+name = "Stage 1 r2c KL-SFT on an edited stock (DeltaNet readout + Router LoRA)"
+role = "train"
+workload = "train"
+work_units = 145.0
+depends_on = ["data-verify"]
+requires = ["train"]
+movable = false
+priority = 100
+cmd = "uv run refinedml-train --config {train_config} --run-name {run_name}"
+
+[[tasks]]
+id = "diag-loop-64k"
+name = "Multilingual 64K-70K Loop & Router Lock-in Diag"
+role = "gate"
+workload = "memory_heavy"
+work_units = 6.0
+depends_on = ["train-s1"]
+requires = ["train"]
+movable = false
+priority = 96
+# Purely informational HF probe (the only non-Basalt long-context step): a failure here must never abort the
+# evaluation DAG -- it is re-run standalone. `--chunk 2048` slices the ~68K-token prefill (bf16 experts, the same
+# numerics as training and the 11K Phase-3 probes) so logits and QSA indexer scores scale with the slice, not the
+# context, and the run stays well inside the 90% memory cap.
+allow_fail = true
+cmd = "uv run --extra train python refinedml/eval/scripts/p4_loop_diag.py --weights weights/Qwen4-35B-A3B --adapter runs/train/{run_name}/final --static-edit configs/static-edits/stock-lin16-x03.json --ctx 64k --test-k16 --rollout --chunk 2048 --out runs/train/{run_name}/loop-diag-64k.json"
+
+[[tasks]]
+id = "gate-agentic-70k"
+name = "70K Multilingual Long-Horizon Gate (6 · 96K ctx)"
+role = "gate"
+workload = "memory_heavy"
+work_units = 5.0
+depends_on = ["gate-agentic", "diag-loop-64k"]
+requires = ["long-ctx"]
+priority = 92
+cmd = "{ensure_student_96k} && uv run --extra eval refinedml-eval --suites agentic-70k --tag {tag} --workers 2 --student-api {student_api}"
+
+# ---------------- Dynamic HEFT-Placed Evaluations (any worker pool) ----------------
+
+[[tasks]]
+id = "gate-agentic"
+name = "Pre-Deploy Multilingual Agentic Gate (33)"
+role = "gate"
+workload = "compute_heavy"
+work_units = 10.0
+depends_on = ["train-s1"]
+requires = ["agentic"]
+priority = 95
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites agentic --tag {tag} --workers 4 --student-api {student_api}"
+
+[[tasks]]
+id = "eval-core-s0"
+name = "Core Held-Out Suite (1,106)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 117.6
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 90
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites core --tag {tag} --seed 0 --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-extra-stress"
+name = "Extra 5 Suites (Euro6/Tool/RPG)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 28.0
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 85
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites euro6,toolbatch,translit,rpgbatch,cotstress --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-meme"
+name = "Index-Translate MEME (1,200)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 9.5
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 83
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites meme --tag {tag} --workers {short_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-pfgen-a"
+name = "Japanese pfgen Shard A (1..15)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 41.8
+depends_on = ["gate-agentic"]
+requires = ["ext-bench"]
+priority = 82
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites pfgen-a --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-pfgen-b"
+name = "Japanese pfgen Shard B (16..30)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 41.8
+depends_on = ["gate-agentic"]
+requires = ["ext-bench"]
+priority = 80
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-code-mmlu"
+name = "HumanEval (164) + MMLU (300) + GSM8K (40)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 23.1
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 75
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-jaclean-pp15"
+name = "Japanese ja-clean pp15 (300)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 17.1
+depends_on = ["gate-agentic"]
+requires = ["ext-bench"]
+priority = 73
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites jaclean-pp15 --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-jaclean-pp0"
+name = "Japanese ja-clean pp0 (300)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 12.5
+depends_on = ["gate-agentic"]
+requires = ["ext-bench"]
+priority = 72
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-insttrans-a"
+name = "Index-Translate InstTrans Shard A (300)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 18.2
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 72
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites insttrans-a --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-insttrans-b"
+name = "Index-Translate InstTrans Shard B (300)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 18.2
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 71
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites insttrans-b --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-sandglass"
+name = "Index-Translate Sandglass (3,600)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 26.6
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 70
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites sandglass --tag {tag} --workers {short_workers} --student-api {student_api}"
+
+# ---------------- Teacher Judging, CPU QE & Final Aggregation ----------------
+
+[[tasks]]
+id = "eval-qe"
+name = "MetricX-24 QE (CPU, 264 pairs)"
+role = "eval"
+workload = "io_cpu"
+work_units = 3.0
+depends_on = ["eval-core-s0"]
+requires = ["metricx"]
+preferred_node = "rtx5090"
+movable = false
+priority = 70
+cmd = "uv run refinedml-schedule sync-results --topology configs/topology-spark-5090-r2c-basalt.toml --tag {tag} --run-name {run_name} && uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate refinedml-eval --score metricx --tags {tag}"
+
+[[tasks]]
+id = "teacher-judge-eye"
+name = "Gemma-4 Judge + Eye 300 + MEME 1200 (Basalt)"
+role = "teacher"
+workload = "compute_heavy"
+work_units = 50.4
+depends_on = ["eval-core-s0", "eval-meme"]
+requires = ["teacher"]
+priority = 68
+cmd = "uv run refinedml-schedule sync-results --topology configs/topology-spark-5090-r2c-basalt.toml --tag {tag} --run-name {run_name} && uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid} && uv run python engines/basalt/serve_basalt.py ensure --pid-file {basalt_pid} --log-file {basalt_log} && uv run --extra eval refinedml-teacher judge --tags {tag} --workers {teacher_workers} && uv run --extra eval refinedml-teacher spans --tags {tag} --limit 300 --workers {teacher_workers} && uv run --extra eval refinedml-eval --score meme-judge --tags {tag} --workers {teacher_workers} && uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid}"
+
+[[tasks]]
+id = "score-summary"
+name = "CPU Unified Scorecard"
+role = "score"
+workload = "io_cpu"
+work_units = 1.5
+depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge-eye"]
+requires = ["cpu"]
+preferred_node = "rtx5090"
+movable = false
+priority = 60
+cmd = "uv run refinedml-schedule sync-results --topology configs/topology-spark-5090-r2c-basalt.toml --tag {tag} --run-name {run_name} && uv run refinedml-eval --score goals,euro6,toolbatch,translit,rpgbatch,cotstress,agentic,agentic-70k,pfgen,jaclean,ibench --tags stock,v21gl0,p4zfh0,r1b0,{tag}"

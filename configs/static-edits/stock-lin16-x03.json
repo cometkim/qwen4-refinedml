@@ -1,0 +1,11 @@
+{
+  "note": "The Phase-3 loop heads of unmodified stock (11K probe of 2026-12-14, EXPERIMENT_LOG section 3: the sixteen DeltaNet value heads with the largest pure loop drive, loop minus 1.5x the control probes' and their maximum), each head's block of readout columns scaled to 0.3x. Where the heads sit: L37 x6, L33 x2, L17, L16, L06 x2, L05, L02 x2, L14. Measured on stock: final-answer repetition 0.675 -> 0.060, CoT oscillation 0.916 -> 0.540, Tier-1 gate 23/33 -> 27/33.",
+  "deltanet_heads": {
+    "head_dim": 128,
+    "factor": 0.3,
+    "heads": [
+      [33, 9], [17, 5], [37, 30], [16, 3], [6, 4], [5, 12], [33, 7], [37, 16],
+      [37, 4], [2, 25], [37, 14], [6, 31], [14, 15], [37, 3], [37, 24], [2, 7]
+    ]
+  }
+}
