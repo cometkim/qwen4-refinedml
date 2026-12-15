@@ -20,11 +20,13 @@ import base64
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 from refinedml.config import resolve_path
 from refinedml.dashboard import resolve_node_transport, resolve_scp_bin, resolve_ssh_bin
+from refinedml.proctree import run_capture
 
 _MANIFEST_TEMPLATE = r'''
 import glob, json, os
@@ -116,16 +118,24 @@ def _filter_script(path: str, tag: str) -> str:
     return _FILTER_TEMPLATE.replace("__PATH__", json.dumps(path)).replace("__TAG__", json.dumps(tag))
 
 
-def _ssh_capture(ssh_bin: str, host: str, script: str, timeout_s: int = 300) -> str:
-    proc = subprocess.run(
-        [ssh_bin, "-o", "BatchMode=yes", host, _remote_cmd(script)],
-        capture_output=True,
-        timeout=timeout_s,
-    )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace")[-400:]
-        raise RuntimeError(f"ssh {host} failed (rc={proc.returncode}): {err}")
-    return proc.stdout.decode("utf-8", errors="replace")
+def _ssh_capture(ssh_bin: str, host: str, script: str, timeout_s: int = 300, attempts: int = 2) -> str:
+    cmd = [ssh_bin, "-o", "BatchMode=yes", host, _remote_cmd(script)]
+    for attempt in range(attempts):
+        try:
+            # Never the bare `subprocess.run`: its post-timeout drain waits forever on the orphaned
+            # ProxyCommand helper (the 08:51 stall of the r2a evaluation DAG, see HANDOFF).
+            proc = run_capture(cmd, timeout_s=timeout_s)
+        except subprocess.TimeoutExpired as exc:
+            # A connection that stalls after login is retried once over a fresh helper.
+            if attempt + 1 >= attempts:
+                raise RuntimeError(f"ssh {host} timed out after {timeout_s}s ({exc.stderr!r})") from exc
+            time.sleep(1.0)
+            continue
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace")[-400:]
+            raise RuntimeError(f"ssh {host} failed (rc={proc.returncode}): {err}")
+        return proc.stdout.decode("utf-8", errors="replace")
+    raise AssertionError("unreachable")
 
 
 def merge_tagged_jsonl(local_path: Path, tag: str, incoming_lines: list[str]) -> dict[str, int]:
@@ -264,7 +274,7 @@ def sync_results_from_remote(
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_name(dest.name + ".sync-part")
             remote_spec = f"{host}:{manifest['runs_dir']}/{rel}".replace("//", "/")
-            rc = subprocess.run([scp_bin, "-q", remote_spec, str(tmp)]).returncode
+            rc = run_capture([scp_bin, "-q", "-o", "BatchMode=yes", remote_spec, str(tmp)], timeout_s=600).returncode
             if rc != 0 or not tmp.is_file():
                 raise RuntimeError(f"sync-results: scp failed ({rc}) for {remote_spec}")
             os.replace(tmp, dest)
