@@ -453,10 +453,10 @@ def detect_live_eval_nodes(cfg: MultiNodeTopologyConfig) -> dict[str, tuple[str,
         "jaclean": ["eval-jaclean-pp15", "eval-jaclean-pp0"],
         "jaclean-pp15": ["eval-jaclean-pp15"],
         "jaclean-pp0": ["eval-jaclean-pp0"],
-        "ibench": ["eval-ibench"],
-        "insttrans": ["eval-ibench"],
-        "meme": ["eval-ibench"],
-        "sandglass": ["eval-ibench"],
+        "ibench": ["eval-ibench", "eval-meme", "eval-sandglass", "eval-insttrans-a", "eval-insttrans-b"],
+        "insttrans": ["eval-insttrans-a", "eval-insttrans-b", "eval-ibench"],
+        "meme": ["eval-meme", "eval-ibench"],
+        "sandglass": ["eval-sandglass", "eval-ibench"],
         "qe": ["eval-qe"],
         "metricx": ["eval-qe"],
     }
@@ -1402,9 +1402,11 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
         ag_el = round(max(0.5, (ag_sec / 4.0) / 60.0), 1) if ag_sec > 0 else None
         out["gate-agentic"] = _entry(ag_n, 24, f"{ag_n}/24", elapsed_min=ag_el)
 
+    # The core and extra-stress suites run `--workers {student_workers}` (12 on both nodes); per-row `seconds`
+    # sum to worker-seconds, so elapsed wall time is the sum over the worker count.
     core_n, core_sec = _count_jsonl_tag_stats(ev_dir / "runs.jsonl", tag)
     if core_n > 0:
-        core_el = round(max(0.05, (core_sec / 6.0) / 60.0), 2) if core_sec > 0 else None
+        core_el = round(max(0.05, (core_sec / 12.0) / 60.0), 2) if core_sec > 0 else None
         out["eval-core-s0"] = _entry(core_n, 1106, f"{core_n}/1106", elapsed_min=core_el)
 
     ex_e6, s_e6 = _count_jsonl_tag_stats(ev_dir / "runs_euro6.jsonl", tag)
@@ -1424,7 +1426,7 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
             + 0.09 * min(1.0, ex_cs / 6.0)
         )
         ex_sec = s_e6 + s_tb + s_tl + s_rp + s_cs
-        ex_el: float | None = round(max(0.05, (ex_sec / 6.0) / 60.0), 2) if ex_sec > 0 else None
+        ex_el: float | None = round(max(0.05, (ex_sec / 12.0) / 60.0), 2) if ex_sec > 0 else None
         p_tb, p_cs = ev_dir / "runs_toolbatch.jsonl", ev_dir / "runs_cotstress.jsonl"
         p_tl, p_rp = ev_dir / "runs_translit.jsonl", ev_dir / "runs_rpgbatch.jsonl"
         # Once translit/rpgbatch/cotstress start, add their elapsed wall-clock past toolbatch completion
@@ -1539,6 +1541,7 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
     nd_tag = tag if tag.endswith("-nd") else f"{tag}-nd"
     ib_counts = []
     ib_tot = 0
+    ib_n: dict[str, int] = {}
     for bname, target_n in (("insttrans", 600), ("meme", 1200), ("sandglass", 3600)):
         pf = ib_dir / bname / f"pred.{nd_tag}.jsonl"
         cnt = 0
@@ -1548,10 +1551,22 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
                     cnt = min(target_n, sum(1 for ln in fh if ln.strip()))
             except OSError:
                 cnt = 0
+        ib_n[bname] = cnt
         ib_tot += cnt
         ib_counts.append(f"{bname[:2]}:{cnt}")
     if ib_tot > 0:
         out["eval-ibench"] = _entry(ib_tot, 5400, " ".join(ib_counts))
+        # the r2 topology splits the bench into per-task steps (eval-meme, eval-sandglass, eval-insttrans-a/b)
+        if ib_n.get("meme", 0) > 0:
+            out["eval-meme"] = _entry(ib_n["meme"], 1200, f"meme:{ib_n['meme']}/1200")
+        if ib_n.get("sandglass", 0) > 0:
+            out["eval-sandglass"] = _entry(ib_n["sandglass"], 3600, f"sandglass:{ib_n['sandglass']}/3600")
+        if ib_n.get("insttrans", 0) > 0:
+            ia = min(ib_n["insttrans"], 300)
+            ib = max(0, min(300, ib_n["insttrans"] - 300))
+            out["eval-insttrans-a"] = _entry(ia, 300, f"insttrans-a:{ia}/300")
+            if ib > 0:
+                out["eval-insttrans-b"] = _entry(ib, 300, f"insttrans-b:{ib}/300")
 
     qe_n = _count_jsonl_tag(ev_dir / "qe.jsonl", tag)
     if qe_n > 0:
@@ -1665,6 +1680,7 @@ def overlay_live_telemetry_on_schedule(
     live_eval_nodes: dict[str, tuple[str, float]] | None = None,
     migrations: dict[str, dict[str, Any]] | None = None,
     run_name: str = "",
+    run_started_utc: str | None = None,
 ) -> tuple[list[dict[str, Any]], float, float, float | None, str]:
     """Overlay live node training progress onto planned/saved slots and cascade downstream ETA shifts.
 
@@ -1685,7 +1701,7 @@ def overlay_live_telemetry_on_schedule(
             s.planned_end_min = s.end_min
         if s.planned_node_id is None:
             s.planned_node_id = s.node_id
-        if s.status == "done" and s.progress_pct is None:
+        if s.status == "done":
             s.progress_pct = 100.0
         elif s.progress_pct is None:
             s.progress_pct = 0.0
@@ -1758,7 +1774,10 @@ def overlay_live_telemetry_on_schedule(
         eff_cursor = live_now_min if live_now_min is not None else 0.0
         node_free: dict[str, float] = defaultdict(float)
         for s in slots:
-            if s.status == "done":
+            # A done slot that eval_progress describes is re-timed in the loop below; only done slots without
+            # progress keep their saved window as the node's floor.
+            ev_s = eval_progress.get(s.task_id) or {}
+            if s.status == "done" and str(ev_s.get("status") or "") != "done":
                 node_free[s.node_id] = max(node_free[s.node_id], s.end_min)
         # Always place completed (`done`) tasks before currently `running` tasks so resumed segments never push earlier finished work backward!
         def _ev_order(x: ScheduledSlot) -> tuple[int, float, str]:
@@ -1805,6 +1824,20 @@ def overlay_live_telemetry_on_schedule(
                     live_dur = round(raw_proj, 2)
             else:
                 live_dur = plan_dur
+
+            # Real start from the scheduler's started_at (against the run's created_utc): a step that spent minutes
+            # in pack build or waited on an earlier task does not sit at its planned start.
+            started_min: float | None = None
+            if run_started_utc and s.started_at:
+                try:
+                    t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
+                    t_s = datetime.strptime(s.started_at, "%Y-%m-%dT%H:%M:%SZ")
+                    started_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
+                except ValueError:
+                    started_min = None
+            if st_ev == "done" and s.actual_min is not None and float(s.actual_min) > live_dur:
+                # the task's whole time (pack build, eval), not the eval alone
+                live_dur = round(float(s.actual_min), 2)
 
             # Detect or load mid-task node migration (e.g., started on spark, resumed on rtx5090)
             mig = eff_migs.get(s.task_id)
@@ -1893,7 +1926,12 @@ def overlay_live_telemetry_on_schedule(
                 any_overlaid = True
                 continue
 
-            new_start = round(max(dep_end, node_free[s.node_id]), 2)
+            if started_min is not None:
+                new_start = started_min
+            elif st_ev == "done":
+                new_start = s.start_min
+            else:
+                new_start = round(max(dep_end, node_free[s.node_id]), 2)
             s.start_min = new_start
             s.est_min = live_dur
             s.end_min = round(new_start + live_dur, 2)
@@ -1919,6 +1957,20 @@ def overlay_live_telemetry_on_schedule(
             for s in slots:
                 if s.status == "running" and not s.segments:
                     el = s.actual_min if s.actual_min is not None else round(s.est_min * ((s.progress_pct or 0.0) / 100.0), 1)
+                    if run_started_utc and s.started_at:
+                        # A running step without progress artifacts (e.g. an eval on the peer node) still knows when
+                        # it started: use that wall time instead of pinning a zero-elapsed bar to NOW.
+                        try:
+                            t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
+                            t_s = datetime.strptime(s.started_at, "%Y-%m-%dT%H:%M:%SZ")
+                            wall_el = round(max(0.0, (datetime.utcnow() - t_s).total_seconds() / 60.0), 1)
+                            if el <= 0.0 or wall_el > el:
+                                s.start_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
+                                el = wall_el
+                                s.est_min = round(max(el, 0.5), 1)
+                                s.end_min = round(s.start_min + s.est_min, 2)
+                        except ValueError:
+                            pass
                     aligned_start = round(max(s.start_min, live_now_min - el), 2)
                     if aligned_start > s.start_min + 0.2:
                         s.start_min = aligned_start
@@ -2345,6 +2397,7 @@ def collect_dashboard_snapshot(
             live_eval_nodes=live_nodes,
             migrations=saved_migs,
             run_name=eff_run_key,
+            run_started_utc=state.created_utc,
         )
         schedule_view = {
             "saved": has_saved,
