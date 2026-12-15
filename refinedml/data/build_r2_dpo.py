@@ -1081,7 +1081,8 @@ def audit_pairs(pairs: list[dict[str, Any]], prompts: list[dict[str, Any]] | Non
         rj_think = str(rj.get("think") or rj.get("raw_gen") or "")
         if not _same_mode_think_ok(effort, ch_think, rj_think):
             problems.append(f"{pid}: same-mode think guard failed")
-        if not ch_think.strip():
+        # An explicit non-thinking pair (`off`) may carry no reasoning on either side.
+        if effort in ("medium", "high", "xhigh") and not ch_think.strip():
             problems.append(f"{pid}: chosen think is empty")
         # `-onpolicy`, `-rulesplit`, `-<pool>neg` / `-<pool>pos`, optionally with a `2..n` ordinal for extra contrasts.
         base_id = re.sub(r"-(?:onpolicy|rulesplit|[a-z0-9]+(?:neg|pos))\d*$", "", pid)
@@ -1116,6 +1117,13 @@ def audit_pairs(pairs: list[dict[str, Any]], prompts: list[dict[str, Any]] | Non
     return problems
 
 
+def audit_prompt_index() -> dict[str, dict[str, Any]]:
+    """Every prompt a pair file may draw on: the ``r2b`` families and, for a merged Stage-2 file, the ``r1`` pool."""
+    from refinedml.data.build_r1_dpo import build_disjoint_prompts
+
+    return {str(p.get("id")): p for p in [*build_r2b_prompts(), *build_disjoint_prompts()]}
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--audit-only", action="store_true")
@@ -1135,7 +1143,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.audit_pairs is not None:
         pairs_path = resolve_path(args.audit_pairs)
         pairs = [json.loads(ln) for ln in pairs_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        pair_problems = audit_pairs(pairs, ps)
+        pair_problems = audit_pairs(pairs, list(audit_prompt_index().values()))
         pair_summary = {
             "count": len(pairs),
             "by_group": dict(collections.Counter(str(p.get("group")) for p in pairs)),

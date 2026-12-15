@@ -1448,6 +1448,31 @@ def _pair_source(pair: dict[str, Any]) -> str:
     return str((pair.get("meta") or {}).get("source") or "onpolicy")
 
 
+_PAIR_KEYS = ("id", "group", "effort", "prompt_turns", "chosen", "rejected")
+
+
+def append_pair_files(accepted: list[dict[str, Any]], paths: list[Path]) -> list[dict[str, Any]]:
+    """Appends the pairs of other pool files to ``accepted``; a pair whose id is already present is skipped."""
+    out = list(accepted)
+    seen: set[str] = {str(x["id"]) for x in out}
+    for path in paths:
+        added = 0
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            missing = [k for k in _PAIR_KEYS if k not in row]
+            if missing:
+                raise ValueError(f"{path}: a pair lacks {missing}")
+            if str(row["id"]) in seen:
+                continue
+            seen.add(str(row["id"]))
+            out.append(row)
+            added += 1
+        print(f"[dpo] Appended {added} pair(s) from {path}", flush=True)
+    return out
+
+
 def balance_pairs_per_group(
     accepted: list[dict[str, Any]], cap: int
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
@@ -1668,6 +1693,14 @@ def main() -> None:
         "--calibrate-n", type=int, default=30, help="Print Dual-Judge agreement/veto report on first N candidate pairs"
     )
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument(
+        "--append-pairs",
+        type=Path,
+        action="append",
+        default=[],
+        help="Pair files of other pools (their dpo_pairs.jsonl) to append after this pool's own pairs, so one "
+        "Stage-2 run can train on several families at once; a pair whose id is already present is skipped.",
+    )
     ap.add_argument("--out-dir", type=Path, default=DPO_DIR)
     a = ap.parse_args()
     a.out_dir = resolve_path(a.out_dir)
@@ -2146,6 +2179,8 @@ def main() -> None:
                 f"(dropped {sum(dropped.values())}): {dict(collections.Counter(x['group'] for x in accepted))}",
                 flush=True,
             )
+        if a.append_pairs:
+            accepted = append_pair_files(accepted, [resolve_path(p) for p in a.append_pairs])
         pairs_path.write_text(
             "\n".join(json.dumps(x, ensure_ascii=False) for x in accepted) + "\n", encoding="utf-8", newline="\n"
         )

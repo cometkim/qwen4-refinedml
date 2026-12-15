@@ -158,6 +158,12 @@ uv run python -m refinedml.data.build_r1_dpo --prompt-set r2b --judge --variance
   --negative-pool runs/r2b_dpo_stock/rollouts.jsonl --pairs-per-prompt 4 --max-pairs-per-group 10 --out-dir runs/r2b_dpo --workers 4
 uv run python -m refinedml.data.build_r2_dpo --audit-pairs runs/r2b_dpo/dpo_pairs.jsonl
 
+#     One Stage 2 over several pools: the builder that runs last takes the other pools' pair files through
+#     --append-pairs (a pair whose id is already present is skipped), and the merged file is audited the same way.
+uv run python -m refinedml.data.build_r1_dpo --prompt-set r1 --judge --variance-filter \
+  --append-pairs runs/r2b_dpo/dpo_pairs.jsonl --out-dir runs/r2b_anchor --workers 4
+uv run python -m refinedml.data.build_r2_dpo --audit-pairs runs/r2b_anchor/dpo_pairs.jsonl
+
 # 1b) Legacy r1 Multilingual Dual-Judge Pool (Rule Gate + Gemma-4 minimal edits + Stock Qwen4 veto)
 uv run python -m refinedml.data.build_r1_dpo --prompt-set r1 --build-prompts --out-dir runs/r1_dpo
 uv run python -m refinedml.data.build_r1_dpo --prompt-set r1 --sample-rollouts --out-dir runs/r1_dpo --workers 4
