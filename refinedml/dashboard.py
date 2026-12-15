@@ -1585,13 +1585,32 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
         jg_n = _count_jsonl_tag(ev_dir / "judge.jsonl", tag)
     sp_n = _count_jsonl_tag(ev_dir / "spans.jsonl", tag)
     if jg_n + sp_n > 0:
+        # The task continues after judge + eye with the MEME-1200 judge (`--score meme-judge`): its cache
+        # (runs/ibench/meme/judge.<tag>-nd/judge_cache.jsonl) counts the items, eval_summary.json ends that stage.
+        te_nd = tag if tag.endswith("-nd") else f"{tag}-nd"
+        mm_dir = ev_dir.parent / "ibench" / "meme" / f"judge.{te_nd}"
+        mm_n = 0
+        mm_cache = mm_dir / "judge_cache.jsonl"
+        if mm_cache.is_file():
+            try:
+                with mm_cache.open("r", encoding="utf-8", errors="replace") as fh:
+                    mm_n = min(1200, sum(1 for ln in fh if ln.strip()))
+            except OSError:
+                mm_n = 0
+        mm_done = (mm_dir / "eval_summary.json").is_file()
         te_el: float | None = None
         sp_p = ev_dir / "spans.jsonl"
-        if jg_n >= 146 and sp_n >= 300 and jg_p.is_file() and sp_p.is_file():
+        if mm_done and jg_n >= 146 and sp_n >= 300 and jg_p.is_file() and sp_p.is_file():
             span_m = (sp_p.stat().st_mtime - jg_p.stat().st_mtime) / 60.0
             if 1.0 <= span_m <= 120.0:
                 te_el = round(span_m + 1.5, 1)
-        out["teacher-judge-eye"] = _entry(jg_n + sp_n, 446, f"judge:{jg_n}/146 eye:{sp_n}/300", elapsed_min=te_el)
+        te_done = jg_n + sp_n + (1200 if mm_done else mm_n)
+        out["teacher-judge-eye"] = _entry(
+            te_done,
+            1646,
+            f"judge:{jg_n}/146 eye:{sp_n}/300 meme:{1200 if mm_done else mm_n}/1200",
+            elapsed_min=te_el,
+        )
 
     score_marker = ev_dir / f"scorecard-{tag}.done"
     upstream_done = all(
