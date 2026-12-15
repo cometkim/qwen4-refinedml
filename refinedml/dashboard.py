@@ -1869,6 +1869,7 @@ def overlay_live_telemetry_on_schedule(
     slot_map = {s.task_id: s for s in slots}
     # A failed step keeps its planned extent in the Gantt (the measured actual_min of an aborted task says nothing
     # about the work it was planned for): drawn from its real start when the scheduler recorded one.
+    failed_end = 0.0  # when an aborted run's failed step really stopped (its NOW)
     for s in slots:
         if s.status != "failed":
             continue
@@ -1891,6 +1892,7 @@ def overlay_live_telemetry_on_schedule(
         # the part it really ran (actual_min) is the progress fill; the rest stays red as failed
         if s.actual_min is not None and plan_dur > 0:
             s.progress_pct = round(min(100.0, 100.0 * float(s.actual_min) / plan_dur), 1)
+            failed_end = max(failed_end, round(start_min + float(s.actual_min), 2))
     live_now_min: float | None = None
     any_overlaid = False
 
@@ -2151,7 +2153,7 @@ def overlay_live_telemetry_on_schedule(
             s.live_delta_min = round(live_dur - plan_dur, 1)
             any_overlaid = True
         if eff_cursor > 0:
-            live_now_min = round(eff_cursor, 2)
+            live_now_min = round(max(eff_cursor, failed_end), 2)
             # Align every currently running single-segment task so its elapsed work ends at global NOW
             # (prevents idle-lane gaps from placing a running task far in the past and stretching its bar to NOW).
             for s in slots:
@@ -2216,6 +2218,8 @@ def overlay_live_telemetry_on_schedule(
     )
     if live_now_min is None and any(s.status == "done" for s in slots):
         live_now_min = round(max((s.end_min for s in slots if s.status == "done"), default=0.0), 1)
+    if failed_end > (live_now_min or 0.0):
+        live_now_min = round(failed_end, 2)
     return [s.model_dump() for s in slots], plan_ms, live_ms, live_now_min, eff_status
 
 
