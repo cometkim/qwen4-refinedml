@@ -1943,6 +1943,10 @@ def overlay_live_telemetry_on_schedule(
             ev = eval_progress.get(s.task_id)
             if not ev:
                 continue
+            if s.status == "failed":
+                # a step the scheduler marked failed (an aborted run) keeps its saved window; leftover artifacts
+                # must not revive it as running
+                continue
             st_ev = str(ev.get("status") or "pending")
             pct_ev = float(ev.get("progress_pct") or 0.0)
             if st_ev not in ("done", "running"):
@@ -2001,9 +2005,10 @@ def overlay_live_telemetry_on_schedule(
                     live_dur = round(raw_proj, 2)
             else:
                 live_dur = plan_dur
-            if st_ev == "done" and s.actual_min is not None and float(s.actual_min) > live_dur:
-                # the task's whole time (pack build, eval), not the eval alone
-                live_dur = round(float(s.actual_min), 2)
+            if st_ev == "done" and s.actual_min is not None:
+                # the scheduler's measured task time (pack build + eval) is the truth when it is known; the
+                # detector's elapsed (or the plan) is only a fallback
+                live_dur = round(max(0.5, float(s.actual_min)), 2)
 
             # Detect or load mid-task node migration (e.g., started on spark, resumed on rtx5090)
             mig = eff_migs.get(s.task_id)
@@ -4225,7 +4230,7 @@ async function refresh() {
       const pe = s.planned_end_min ?? s.end_min;
       const planDur = pe - ps;
       const liveDur = s.end_min - s.start_min;
-      const notStarted = s.status === 'pending' || s.status === 'skipped';
+      const notStarted = s.status === 'pending' || s.status === 'skipped' || s.status === 'failed';
       const dm = s.live_delta_min ?? (liveDur - planDur);
       const dStyle = notStarted ? 'color:var(--muted);' : (dm > 0.5 ? 'color:var(--bad);font-weight:600;' : (dm < -0.5 ? 'color:var(--ok);font-weight:600;' : 'color:var(--muted);'));
       const dStr = notStarted ? '&#8212;' : (Math.abs(dm) >= 0.5 ? `${dm >= 0 ? '+' : ''}${dm.toFixed(1)}m` : 'on-pace');
