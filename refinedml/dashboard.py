@@ -2043,18 +2043,11 @@ def overlay_live_telemetry_on_schedule(
                     live_dur = round(w * raw_proj + (1.0 - w) * plan_dur, 2)
                 else:
                     live_dur = round(raw_proj, 2)
-            elif started_el is not None and pct_ev >= 2.0:
-                # Guard resumed remote tasks whose pre-existing cached rows make `pct_ev` high right after restart:
-                # dividing tiny `started_el` by cached `pct_ev` produces a bogus 1-minute ETA and fake saved-early strip.
-                if float(started_el) < 2.0 and pct_ev > 15.0:
-                    live_dur = plan_dur
-                else:
-                    raw_proj = max(float(started_el) + 0.5, float(started_el) / (pct_ev / 100.0))
-                    if pct_ev < 10.0 and float(started_el) < 3.0:
-                        w = max(0.0, min(1.0, pct_ev / 10.0))
-                        live_dur = round(w * raw_proj + (1.0 - w) * plan_dur, 2)
-                    else:
-                        live_dur = round(raw_proj, 2)
+            elif started_el is not None:
+                # Without a real elapsed/rate measurement (e.g. first 15s of a resumed remote task whose
+                # `pct_ev` includes pre-existing cached rows), hold the planned duration instead of dividing
+                # `started_el` by cached `pct_ev` (which hallucinates a huge fake "saved early" strip).
+                live_dur = round(max(plan_dur, float(started_el)), 2)
             else:
                 live_dur = plan_dur
             if st_ev == "done" and s.actual_min is not None:
