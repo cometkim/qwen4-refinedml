@@ -1636,6 +1636,7 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
 
 
 _REMOTE_EVAL_CACHE: dict[str, Any] = {"at": 0.0, "key": "", "data": {}}
+_REMOTE_PROGRESS_BASE: dict[tuple[str, str], tuple[int, float]] = {}
 
 
 def detect_remote_eval_progress(
@@ -1725,7 +1726,7 @@ def detect_remote_eval_progress(
 
     out_prog: dict[str, dict[str, Any]] = {}
     if counts.get("agentic", 0) > 0:
-        out_prog["gate-agentic"] = _ent(counts["agentic"], 24, f"{counts['agentic']}/24")
+        out_prog["gate-agentic"] = _ent(counts["agentic"], 33, f"{counts['agentic']}/33")
     if counts.get("agentic70k", 0) > 0:
         out_prog["gate-agentic-70k"] = _ent(counts["agentic70k"], 6, f"{counts['agentic70k']}/6")
     if counts.get("core", 0) > 0:
@@ -1763,6 +1764,25 @@ def detect_remote_eval_progress(
             out_prog["eval-insttrans-a"] = _ent(ia, 300, f"insttrans-a:{ia}/300")
             if ib > 0:
                 out_prog["eval-insttrans-b"] = _ent(ib, 300, f"insttrans-b:{ib}/300")
+    # Measure true live throughput from observed delta `(done - base_done) / dt_min` so resumed remote tasks with
+    # pre-existing cached rows never project a bogus 1-minute duration or fake "saved early" strip.
+    for tid, ent in out_prog.items():
+        done_n = int(ent.get("done") or 0)
+        tot_n = int(ent.get("total") or 0)
+        if ent.get("status") != "running" or done_n <= 0 or tot_n <= 0:
+            continue
+        bkey = (tag, tid)
+        prev = _REMOTE_PROGRESS_BASE.get(bkey)
+        if prev is None or done_n < prev[0]:
+            _REMOTE_PROGRESS_BASE[bkey] = (done_n, now)
+            continue
+        base_done, base_ts = prev
+        dt_min = (now - base_ts) / 60.0
+        delta = done_n - base_done
+        if delta > 0 and dt_min >= 0.25:
+            rate = delta / dt_min
+            ent["projected_min"] = round(max(0.5, tot_n / rate), 1)
+            ent["elapsed_min"] = round(max(0.1, done_n / rate), 1)
     _REMOTE_EVAL_CACHE["at"] = now
     _REMOTE_EVAL_CACHE["key"] = key
     _REMOTE_EVAL_CACHE["data"] = out_prog
@@ -2024,14 +2044,17 @@ def overlay_live_telemetry_on_schedule(
                 else:
                     live_dur = round(raw_proj, 2)
             elif started_el is not None and pct_ev >= 2.0:
-                # no elapsed from the detector (a step whose progress is counted from a cache): the wall time since
-                # it started projects its finish from the progress so far (ahead of plan -> saved early, behind -> overrun)
-                raw_proj = max(float(started_el) + 0.5, float(started_el) / (pct_ev / 100.0))
-                if pct_ev < 10.0 and float(started_el) < 3.0:
-                    w = max(0.0, min(1.0, pct_ev / 10.0))
-                    live_dur = round(w * raw_proj + (1.0 - w) * plan_dur, 2)
+                # Guard resumed remote tasks whose pre-existing cached rows make `pct_ev` high right after restart:
+                # dividing tiny `started_el` by cached `pct_ev` produces a bogus 1-minute ETA and fake saved-early strip.
+                if float(started_el) < 2.0 and pct_ev > 15.0:
+                    live_dur = plan_dur
                 else:
-                    live_dur = round(raw_proj, 2)
+                    raw_proj = max(float(started_el) + 0.5, float(started_el) / (pct_ev / 100.0))
+                    if pct_ev < 10.0 and float(started_el) < 3.0:
+                        w = max(0.0, min(1.0, pct_ev / 10.0))
+                        live_dur = round(w * raw_proj + (1.0 - w) * plan_dur, 2)
+                    else:
+                        live_dur = round(raw_proj, 2)
             else:
                 live_dur = plan_dur
             if st_ev == "done" and s.actual_min is not None:
