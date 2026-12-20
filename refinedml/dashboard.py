@@ -1781,8 +1781,8 @@ def detect_remote_eval_progress(
         delta = done_n - base_done
         if delta > 0 and dt_min >= 0.25:
             rate = delta / dt_min
-            ent["projected_min"] = round(max(0.5, tot_n / rate), 1)
-            ent["elapsed_min"] = round(max(0.1, done_n / rate), 1)
+            ent["remaining_min"] = round(max(0.1, max(0, tot_n - done_n) / rate), 1)
+            ent["rate_per_min"] = round(rate, 2)
     _REMOTE_EVAL_CACHE["at"] = now
     _REMOTE_EVAL_CACHE["key"] = key
     _REMOTE_EVAL_CACHE["data"] = out_prog
@@ -2026,6 +2026,7 @@ def overlay_live_telemetry_on_schedule(
                     started_el = None
             ev_el = ev.get("elapsed_min")
             ev_proj = ev.get("projected_min")
+            ev_rem = ev.get("remaining_min")
             if st_ev == "done":
                 live_dur = round(max(0.5, float(ev_el)), 2) if ev_el is not None else plan_dur
             elif ev_proj is not None and float(ev_proj) > 0:
@@ -2036,6 +2037,10 @@ def overlay_live_telemetry_on_schedule(
                     live_dur = round(w * raw_proj + (1.0 - w) * plan_dur, 2)
                 else:
                     live_dur = round(raw_proj, 2)
+            elif ev_rem is not None:
+                # Remote live delta throughput: anchor start_min (never jitter left edge) and project end = elapsed + remaining.
+                base_el = float(started_el) if started_el is not None else 0.0
+                live_dur = round(max(0.5, base_el + float(ev_rem)), 2)
             elif ev_el is not None and pct_ev >= 2.0:
                 raw_proj = max(float(ev_el) + 0.5, float(ev_el) / (pct_ev / 100.0))
                 if pct_ev < 10.0 and float(ev_el) < 3.0:
@@ -2172,31 +2177,44 @@ def overlay_live_telemetry_on_schedule(
             any_overlaid = True
         if eff_cursor > 0:
             live_now_min = round(max(eff_cursor, failed_end), 2)
-            # Align every currently running single-segment task so its elapsed work ends at global NOW
-            # (prevents idle-lane gaps from placing a running task far in the past and stretching its bar to NOW).
+            # Align every currently running single-segment task cleanly to global NOW without jittering its left edge:
+            # - If a remote task provides `remaining_min` from observed delta rate, keep its anchored `start_min` fixed
+            #   and compute `elapsed = live_now_min - start_min`, `end_min = live_now_min + remaining_min`.
+            # - Otherwise only shift `start_min` when a task has no anchored `started_at` (legacy live-only overlay).
             for s in slots:
                 if s.status == "running" and not s.segments:
+                    ev_s = (eval_progress or {}).get(s.task_id) or {}
+                    rem_s = ev_s.get("remaining_min")
+                    if rem_s is not None:
+                        el = round(max(0.1, live_now_min - s.start_min), 2)
+                        s.actual_min = round(el, 1)
+                        s.est_min = round(max(0.5, el + float(rem_s)), 2)
+                        s.end_min = round(s.start_min + s.est_min, 2)
+                        s.progress_pct = round(max(1.0, min(99.5, 100.0 * el / s.est_min)), 1)
+                        plan_dur_s = (
+                            s.planned_end_min - s.planned_start_min
+                            if s.planned_end_min is not None and s.planned_start_min is not None
+                            else s.est_min
+                        )
+                        s.live_delta_min = round(s.est_min - max(0.5, plan_dur_s), 1)
+                        continue
                     el = s.actual_min if s.actual_min is not None else round(s.est_min * ((s.progress_pct or 0.0) / 100.0), 1)
                     if run_started_utc and s.started_at:
-                        # A running step without progress artifacts (e.g. an eval on the peer node) still knows when
-                        # it started: use that wall time instead of pinning a zero-elapsed bar to NOW.
                         try:
                             t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
                             t_s = datetime.strptime(s.started_at, "%Y-%m-%dT%H:%M:%SZ")
-                            wall_el = round(max(0.0, (datetime.utcnow() - t_s).total_seconds() / 60.0), 1)
-                            if el <= 0.0 or wall_el > el:
-                                s.start_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
-                                el = wall_el
-                                # keep the planned estimate as the bar's length; stretch it only once the elapsed
-                                # time has outrun it (that is an overrun, not a bar growing from nothing)
-                                s.est_min = round(max(s.est_min, el, 0.5), 1)
-                                s.end_min = round(s.start_min + s.est_min, 2)
-                                plan_dur_s = (
-                                    s.planned_end_min - s.planned_start_min
-                                    if s.planned_end_min is not None and s.planned_start_min is not None
-                                    else s.est_min
-                                )
-                                s.live_delta_min = round((s.end_min - s.start_min) - max(0.5, plan_dur_s), 1)
+                            s.start_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
+                            el = round(max(0.1, live_now_min - s.start_min), 2)
+                            s.actual_min = round(el, 1)
+                            s.est_min = round(max(s.est_min, el, 0.5), 1)
+                            s.end_min = round(s.start_min + s.est_min, 2)
+                            plan_dur_s = (
+                                s.planned_end_min - s.planned_start_min
+                                if s.planned_end_min is not None and s.planned_start_min is not None
+                                else s.est_min
+                            )
+                            s.live_delta_min = round((s.end_min - s.start_min) - max(0.5, plan_dur_s), 1)
+                            continue
                         except ValueError:
                             pass
                     aligned_start = round(max(s.start_min, live_now_min - el), 2)
