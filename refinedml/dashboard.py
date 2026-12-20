@@ -2211,8 +2211,15 @@ def overlay_live_telemetry_on_schedule(
                             s.start_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
                             el = round(max(0.1, live_now_min - s.start_min), 2)
                             s.actual_min = round(el, 1)
-                            s.est_min = round(max(s.est_min, el, 0.5), 1)
+                            raw_pct = float(s.progress_pct or 0.0)
+                            if raw_pct >= 5.0 and el >= 1.0:
+                                est_from_pct = el / (raw_pct / 100.0)
+                                s.est_min = round(max(s.est_min, est_from_pct, el + 0.5), 2)
+                            else:
+                                s.est_min = round(max(s.est_min, el + 0.5), 2)
                             s.end_min = round(s.start_min + s.est_min, 2)
+                            # Keep green elapsed bar aligned cleanly to global NOW cursor on every node.
+                            s.progress_pct = round(max(1.0, min(99.5, 100.0 * el / s.est_min)), 1)
                             plan_dur_s = (
                                 s.planned_end_min - s.planned_start_min
                                 if s.planned_end_min is not None and s.planned_start_min is not None
