@@ -1710,6 +1710,9 @@ def detect_remote_eval_progress(
                 continue
         if counts:
             break
+    # Transient SSH timeout grace fallback: keep the last good remote counts for up to 60s so bars never flash.
+    if not counts and _REMOTE_EVAL_CACHE.get("key") == key and now - float(_REMOTE_EVAL_CACHE.get("at") or 0.0) < 60.0:
+        return dict(_REMOTE_EVAL_CACHE.get("data") or {})
 
     def _ent(done: int, total: int, detail: str) -> dict[str, Any]:
         pct = round(100.0 * min(done, total) / max(1, total), 1)
@@ -1779,7 +1782,9 @@ def detect_remote_eval_progress(
         base_done, base_ts = prev
         dt_min = (now - base_ts) / 60.0
         delta = done_n - base_done
-        if delta > 0 and dt_min >= 0.25:
+        # Wait for >= 1.0 min AND a full batch wave of completions so 16-worker wave lulls never spike ETA to 80m+.
+        min_wave = min(12, max(2, tot_n // 40))
+        if delta >= min_wave and dt_min >= 1.0:
             rate = delta / dt_min
             ent["remaining_min"] = round(max(0.1, max(0, tot_n - done_n) / rate), 1)
             ent["rate_per_min"] = round(rate, 2)
