@@ -394,11 +394,27 @@ def apply_topology_overrides(
     drop_nodes: list[str] | None = None,
     add_nodes: list[str] | None = None,
     node_vars: list[str] | None = None,
+    topo_vars: list[str] | None = None,
     probe_live: bool = False,
 ) -> tuple[MultiNodeTopologyConfig, list[str]]:
-    """Return an updated topology reflecting runtime node removals, additions, per-node var overrides, or probes."""
+    """Return an updated topology reflecting runtime node removals, additions, var overrides, or probes."""
     nodes = [n.model_copy(deep=True) for n in cfg.nodes]
+    merged_vars = dict(cfg.vars)
     notes: list[str] = []
+
+    if topo_vars:
+        for expr in topo_vars:
+            expr = expr.strip()
+            if not expr:
+                continue
+            if "=" not in expr:
+                raise ValueError(f"Invalid --var {expr!r}; expected KEY=VALUE (e.g. eval_pack=models/foo.basalt)")
+            k, v = expr.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if not k:
+                raise ValueError(f"Invalid --var {expr!r}; empty key")
+            merged_vars[k] = v
+            notes.append(f"var `{k}={v}`")
 
     if add_nodes:
         by_id = {n.id: i for i, n in enumerate(nodes)}
@@ -442,7 +458,7 @@ def apply_topology_overrides(
                 n.enabled = False
                 notes.append(f"dropped node `{n.id}`")
 
-    updated_cfg = cfg.model_copy(update={"nodes": nodes})
+    updated_cfg = cfg.model_copy(update={"nodes": nodes, "vars": merged_vars})
 
     if probe_live:
         tels = probe_all_nodes(updated_cfg, timeout_s=4.0)
@@ -1236,6 +1252,10 @@ def plan(
         list[str] | None,
         typer.Option("--node-var", help="Override node var(s), e.g. `rtx5090:vram_reserve_mib=256` (repeatable)."),
     ] = None,
+    var: Annotated[
+        list[str] | None,
+        typer.Option("--var", help="Override topology [vars] entry, e.g. `eval_pack=models/foo.basalt` (repeatable)."),
+    ] = None,
     probe_live: Annotated[
         bool, typer.Option("--probe-live", help="Probe live hardware and auto-exclude offline/detached nodes.")
     ] = False,
@@ -1246,7 +1266,7 @@ def plan(
     """Preview multi-node schedule placement, ASCII Gantt timeline, and wall-clock ETA."""
     cfg = load_multi_topology(resolve_path(topology))
     cfg, notes = apply_topology_overrides(
-        cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, probe_live=probe_live
+        cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, topo_vars=var, probe_live=probe_live
     )
     for note in notes:
         typer.echo(f"[topology] {note}")
@@ -1319,6 +1339,7 @@ def audit(
     drop_node: Annotated[list[str] | None, typer.Option("--drop-node")] = None,
     add_node: Annotated[list[str] | None, typer.Option("--add-node")] = None,
     node_var: Annotated[list[str] | None, typer.Option("--node-var")] = None,
+    var: Annotated[list[str] | None, typer.Option("--var")] = None,
     probe: Annotated[
         bool, typer.Option("--probe", help="Also probe live GPU utilization, memory, and power draw per node.")
     ] = False,
@@ -1329,7 +1350,7 @@ def audit(
     """Audit whether each step's multi-node placement is optimal and quantify time savings."""
     cfg = load_multi_topology(resolve_path(topology))
     cfg, notes = apply_topology_overrides(
-        cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, probe_live=probe_live
+        cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, topo_vars=var, probe_live=probe_live
     )
     for note in notes:
         typer.echo(f"[topology] {note}")
@@ -1517,6 +1538,10 @@ def run(
         list[str] | None,
         typer.Option("--node-var", help="Override node var(s), e.g. `rtx5090:vram_reserve_mib=256` (repeatable)."),
     ] = None,
+    var: Annotated[
+        list[str] | None,
+        typer.Option("--var", help="Override topology [vars] entry, e.g. `eval_pack=models/foo.basalt` (repeatable)."),
+    ] = None,
     skip_tasks: Annotated[
         list[str] | None,
         typer.Option(
@@ -1533,7 +1558,9 @@ def run(
     """Execute a multi-node DAG pipeline concurrently with live drift detection, topology hot-reload, and auto-rebalancing."""
     topo_path = resolve_path(topology)
     cfg = load_multi_topology(topo_path)
-    cfg, notes = apply_topology_overrides(cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var)
+    cfg, notes = apply_topology_overrides(
+        cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, topo_vars=var
+    )
     for note in notes:
         typer.echo(f"[topology] {note}")
     last_topo_mtime = topo_path.stat().st_mtime if topo_path.is_file() else 0.0
@@ -1543,7 +1570,14 @@ def run(
     tasks = {t.id: t for t in cfg.tasks}
     hist = _load_history_medians()
     emp_scales = load_empirical_speed_scales(cfg)
-    variables = {"repo_root": str(REPO_ROOT), "python": sys.executable, "run_name": run_name, "tag": tag, **cfg.vars}
+    variables = {
+        "repo_root": str(REPO_ROOT),
+        "python": sys.executable,
+        "topology": str(topology).replace("\\", "/"),
+        "run_name": run_name,
+        "tag": tag,
+        **cfg.vars,
+    }
 
     sp = _state_path(run_name)
     skipped_ids: set[str] = set()
@@ -1776,9 +1810,9 @@ def run(
                                     typer.echo(f"  MOVED: {m}")
                         state.updated_utc = _utc_now()
                         sp.write_text(state.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
-                    # Lossless result collection: whenever a remote SSH eval/gate task succeeds, pull its
-                    # tag/run-scoped rows & files back before dependent local tasks can be dispatched.
-                    if not dry_run and rc == 0 and tid in tasks and tasks[tid].role in ("eval", "gate"):
+                    # Lossless result collection: whenever a remote SSH eval/gate task completes (including allow_fail
+                    # benchmark gates), pull its tag/run-scoped rows & files back before dependent local tasks dispatch.
+                    if not dry_run and (rc == 0 or tasks[tid].allow_fail) and tid in tasks and tasks[tid].role in ("eval", "gate"):
                         done_node = sl.node_id
                         if done_node in nodes and resolve_node_transport(nodes[done_node])[0] == "ssh":
                             try:

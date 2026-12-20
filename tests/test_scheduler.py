@@ -733,3 +733,55 @@ def test_critical_path_trace_ends_with_several_skipped_tasks_per_node() -> None:
     resumed = planned["slots"]
     assert all(next(s for s in resumed if s.task_id == tid).start_min == 0.0 for tid in fixed)
     assert planned["makespan"] < makespan
+
+
+def test_eval_pack_topology_and_var_overrides(tmp_path: Path) -> None:
+    topo = REPO / "configs" / "topology-spark-5090-eval-pack-basalt.toml"
+    cfg = load_multi_topology(topo)
+    assert cfg.topology.name == "eval-pack-basalt"
+    assert cfg.vars["eval_pack"] == "models/Muse-Glimmer-1.5-30B-NVFP4.basalt"
+    assert cfg.vars["student_model"] == "muse-glimmer-1.5"
+
+    updated, notes = apply_topology_overrides(
+        cfg,
+        topo_vars=["eval_pack=models/Alt.basalt", "student_model=alt-model"],
+    )
+    assert updated.vars["eval_pack"] == "models/Alt.basalt"
+    assert updated.vars["student_model"] == "alt-model"
+    assert any("eval_pack=models/Alt.basalt" in n for n in notes)
+
+    slots, ms = compute_schedule(updated, optimize=True)
+    assert len(slots) == len(updated.tasks)
+    assert ms > 0
+    by_id = {s.task_id: s for s in slots}
+    assert by_id["gate-agentic-70k"].node_id == "spark"
+    assert by_id["score-summary"].node_id == "rtx5090"
+
+    from engines.basalt.prepare_eval import write_basalt_config
+
+    out_cfg = tmp_path / "basalt-alt.json"
+    write_basalt_config(
+        out=out_cfg,
+        pack_path=tmp_path / "Alt.basalt",
+        alias="alt-model",
+        ctx=131072,
+        kv="nvfp4",
+        max_running=16,
+        gpu=1,
+        port=8096,
+        ple_io="none",
+        spec=16,
+        drafter="auto",
+        vram_reserve_mib=256,
+        ram_reserve_mib=16384,
+    )
+    import json
+
+    written = json.loads(out_cfg.read_text(encoding="utf-8"))
+    assert written["engine"]["ram-reserve-mib"] == 16384
+    assert written["engine"]["fit-max-tokens"] is True
+    m0 = written["models"][0]
+    assert "ple-io" not in m0
+    assert "drafter" not in m0
+    assert m0["spec"] == 16 and m0["kv"] == "nvfp4"
+

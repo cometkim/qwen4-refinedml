@@ -87,10 +87,11 @@ def write_basalt_config(
     host: str = "127.0.0.1",
     port: int = 8095,
     vision: str = "off",
-    ple_io: str = "direct",
+    ple_io: str | None = "direct",
     spec: int = 0,
-    drafter: str = "mtp",
+    drafter: str | None = "mtp",
     vram_reserve_mib: int = 512,
+    ram_reserve_mib: int | None = None,
     teacher_pack: Path | None = None,
     teacher_alias: str = "gemma-4-31b-it",
     teacher_ctx: int = 32768,
@@ -102,6 +103,8 @@ def write_basalt_config(
     out_path = s.resolve(out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     engine: dict[str, Any] = {"vram-reserve-mib": int(vram_reserve_mib)}
+    if ram_reserve_mib is not None:
+        engine["ram-reserve-mib"] = int(ram_reserve_mib)
     if fit_max_tokens:
         # Basalt never truncates: a request whose prompt + max_tokens overruns the window is refused with HTTP 400.
         # Shorten max_tokens to the room left instead, so a long-reasoning turn on a near-window prompt still runs.
@@ -114,11 +117,12 @@ def write_basalt_config(
         "max-context": int(ctx),
         "max-running": int(max_running),
         "vision": vision,
-        "ple-io": ple_io,
         "spec": int(spec),
     }
-    if spec > 0:
-        student_entry["drafter"] = drafter
+    if ple_io and ple_io.strip().lower() not in ("none", "auto", "off"):
+        student_entry["ple-io"] = ple_io.strip()
+    if spec > 0 and drafter and drafter.strip().lower() not in ("none", "auto"):
+        student_entry["drafter"] = drafter.strip()
 
     models: list[dict[str, Any]] = [student_entry]
     if teacher_pack is not None:
@@ -200,11 +204,13 @@ def prepare(
     max_running: Annotated[int, typer.Option("--max-running", min=1, max=64)] = 12,
     extra_max_running: Annotated[int, typer.Option("--extra-max-running", min=1, max=64)] = 2,
     vram_reserve_mib: Annotated[int, typer.Option("--vram-reserve-mib", min=0, help="GPU memory reserve MiB (0-512 discrete/eGPU; 4096+ UMA/shared GPU).")] = 512,
+    ram_reserve_mib: Annotated[int | None, typer.Option("--ram-reserve-mib", min=0, help="Optional host RAM reserve MiB for Basalt engine.")] = None,
     gpu: Annotated[int | None, typer.Option("--gpu", min=0)] = None,
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int | None, typer.Option("--port", min=1, max=65535)] = None,
-    spec: Annotated[int, typer.Option("--spec", min=0, help="Speculative draft window (0=off for max batch throughput; 8=DFlash 2).")] = 0,
-    drafter: Annotated[str, typer.Option("--drafter", help="Drafter type when --spec > 0 (dflash2 or mtp).")] = "dflash2",
+    ple_io: Annotated[str, typer.Option("--ple-io", help="PLE I/O mode (`direct`, or `none` to omit for non-PLE models).")] = "direct",
+    spec: Annotated[int, typer.Option("--spec", min=0, help="Speculative draft window (0=off for max batch throughput; 8=DFlash 2; 16=native).")] = 0,
+    drafter: Annotated[str, typer.Option("--drafter", help="Drafter type when --spec > 0 (`dflash2`, `mtp`, or `auto`/`none` to use pack default).")] = "dflash2",
     with_teacher: Annotated[bool, typer.Option("--with-teacher", help="Include Gemma-4 teacher in same Basalt router config.")] = False,
     keep_gguf: Annotated[bool, typer.Option("--keep-gguf", help="Keep intermediate merged shard-1 GGUF after .basalt conversion.")] = False,
     sync_lora_from_env: Annotated[str, typer.Option("--sync-lora-from-env")] = "",
@@ -225,7 +231,14 @@ def prepare(
     eff_port = port if port is not None else s.basalt_student_port
     eff_alias = alias or s.student_model
     engines_dir = s.resolve(Path("runs/engines"))
-    out_pack = s.resolve(pack) if pack is not None else (engines_dir / f"qwen4-{tag}.basalt")
+    if pack is not None:
+        out_pack = s.resolve(pack)
+        if not out_pack.is_file() and not pack.is_absolute():
+            basalt_cand = Path(s.basalt_dir).expanduser().resolve() / pack
+            if basalt_cand.is_file():
+                out_pack = basalt_cand
+    else:
+        out_pack = engines_dir / f"qwen4-{tag}.basalt"
     cfg_primary = engines_dir / f"basalt-{tag}{suffix}.json"
     extra_cfgs = [(c, engines_dir / f"basalt-{tag}{suffix}-{_ctx_label(c)}.json") for c in (extra_ctx or [])]
     teacher_pack = s.resolve(s.basalt_teacher_pack) if (with_teacher and s.basalt_teacher_pack) else None
@@ -424,10 +437,11 @@ def prepare(
         gpu=eff_gpu,
         host=host,
         port=eff_port,
-        ple_io="direct",
+        ple_io=ple_io,
         spec=spec,
         drafter=drafter,
         vram_reserve_mib=vram_reserve_mib,
+        ram_reserve_mib=ram_reserve_mib,
         teacher_pack=teacher_pack,
     )
     for c_val, c_path in extra_cfgs:
@@ -441,10 +455,11 @@ def prepare(
             gpu=eff_gpu,
             host=host,
             port=eff_port,
-            ple_io="direct",
+            ple_io=ple_io,
             spec=spec,
             drafter=drafter,
             vram_reserve_mib=vram_reserve_mib,
+            ram_reserve_mib=ram_reserve_mib,
             teacher_pack=teacher_pack,
         )
     typer.echo(f"[prepare-basalt] Ready for `{tag}`.")
