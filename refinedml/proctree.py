@@ -13,6 +13,9 @@ import time
 _DRAIN_S = 5.0
 
 
+_NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
 def kill_tree(proc: subprocess.Popen) -> None:
     """Terminate `proc` together with every descendant it spawned."""
     if os.name == "nt":
@@ -23,6 +26,7 @@ def kill_tree(proc: subprocess.Popen) -> None:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                creationflags=_NO_WIN,
                 timeout=15.0,
                 check=False,
             )
@@ -48,7 +52,13 @@ def run_capture(
     pipes are read by daemon threads, the whole child tree is terminated on expiry, and every wait is bounded.
     """
     if os.name == "nt":
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_NO_WIN,
+        )
     else:
         proc = subprocess.Popen(
             cmd,
