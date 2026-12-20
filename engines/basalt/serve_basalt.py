@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -81,6 +82,7 @@ def _stop(pid_file: Path) -> int:
         typer.echo("[basalt] Process already exited.")
     finally:
         pid_file.unlink(missing_ok=True)
+        pid_file.with_suffix(pid_file.suffix + ".cfgsha").unlink(missing_ok=True)
     return 0
 
 
@@ -119,6 +121,8 @@ def manage(
         typer.echo(f"[basalt] Missing config: {cfg_path}", err=True)
         raise typer.Exit(code=1)
 
+    cfg_sha = hashlib.sha256(cfg_path.read_bytes()).hexdigest()[:16]
+    sha_file = pid_file.with_suffix(pid_file.suffix + ".cfgsha")
     if action == EngineAction.ensure:
         ok, body = _health(health_url)
         if ok:
@@ -128,9 +132,12 @@ def manage(
             try:
                 pid = int(pid_file.read_text(encoding="utf-8").strip())
                 cmd_str = " ".join(psutil.Process(pid).cmdline())
-                if cfg_path.name.lower() in cmd_str.lower():
+                prev_sha = sha_file.read_text(encoding="utf-8").strip() if sha_file.is_file() else ""
+                if cfg_path.name.lower() in cmd_str.lower() and (not prev_sha or prev_sha == cfg_sha):
                     typer.echo(f"[basalt] Already warm on {health_url} with {cfg_path.name} (PID {pid}).")
                     return
+                if prev_sha and prev_sha != cfg_sha:
+                    typer.echo(f"[basalt] Config {cfg_path.name} changed ({prev_sha} -> {cfg_sha}); restarting.")
             except Exception:
                 pass
 
@@ -169,6 +176,7 @@ def manage(
             creationflags=flags,
         )
     pid_file.write_text(str(proc.pid), encoding="utf-8")
+    sha_file.write_text(cfg_sha, encoding="utf-8")
     typer.echo(f"[basalt] Launched PID {proc.pid} (log={log_file}), waiting for readiness on :{eff_port}...")
 
     t0 = time.time()

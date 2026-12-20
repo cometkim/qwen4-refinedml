@@ -2,6 +2,7 @@
 carries no letter is asked again as 'a single letter and nothing else'.  Reports the letter-only score, how many answers
 needed the second ask, and the score with the second answers counted."""
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -30,7 +31,8 @@ def one(item):
     row = {"gold": item["gold"], "first": first["answer"], "second": None}
     letter = qe.grade_letter(first["answer"])
     if letter is None and not first.get("error"):
-        second = qe.chat(base, model, [{"role": "user", "content": item["prompt"] + AGAIN}], "off", 8, {"temperature": 0.0})
+        retry_cap = 48 if os.environ.get("OFF_EFFORT_OVERRIDE", "").strip() else 8
+        second = qe.chat(base, model, [{"role": "user", "content": item["prompt"] + AGAIN}], "off", retry_cap, {"temperature": 0.0})
         row["second"] = second["answer"]
         letter = qe.grade_letter(second["answer"])
     row["letter"] = letter

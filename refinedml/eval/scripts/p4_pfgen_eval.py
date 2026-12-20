@@ -48,12 +48,14 @@ def _strata_chat(
     seed=None,
     api_base=None,
 ):
+    eff = os.environ.get("OFF_EFFORT_OVERRIDE", "").strip() if effort in ("off", "none") else ""
+    eff = eff or effort
     body = {
         "model": STUDENT_MODEL,
         "messages": messages,
         "temperature": temperature,
         "top_p": top_p,
-        "reasoning_effort": effort,
+        "reasoning_effort": eff,
     }
     if max_tokens is not None:
         body["max_tokens"] = max_tokens

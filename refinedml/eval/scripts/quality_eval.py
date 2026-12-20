@@ -19,13 +19,15 @@ def chat(
     sampling: dict[str, Any] | None = None,
     budget: int | None = None,
 ) -> dict[str, Any]:
+    off_override = os.environ.get("OFF_EFFORT_OVERRIDE", "").strip() if effort in ("off", "none") else ""
+    eff_val = off_override or ("none" if effort in ("off", "none") else effort)
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
-        "reasoning_effort": "none" if effort in ("off", "none") else effort,
+        "reasoning_effort": eff_val,
     }
-    if effort in ("off", "none"):
+    if effort in ("off", "none") and not off_override:
         body["chat_template_kwargs"] = {"enable_thinking": False}
     if sampling:
         body.update(sampling)

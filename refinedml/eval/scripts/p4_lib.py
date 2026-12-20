@@ -90,8 +90,10 @@ EXTRA = {}
 
 def student(messages, effort="high", seed=0, temperature=0.6, max_tokens=16384, tools=None, url=None):
     """one reply of the student: {"think", "answer", "tool_calls": [{"name", "arguments", "id"}], "finish", "reasoning_tokens"}"""
+    eff = os.environ.get("OFF_EFFORT_OVERRIDE", "").strip() if effort in ("off", "none") else ""
+    eff = eff or effort
     body = {"model": STUDENT_MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": temperature, "top_p": 0.95, "seed": seed,
-            "reasoning_effort": effort}
+            "reasoning_effort": eff}
     if os.environ.get("PRESENCE"):                    # a presence penalty on the request (the loop experiments: PRESENCE=1.5)
         body["presence_penalty"] = float(os.environ["PRESENCE"])
     body.update(EXTRA)                                 # sampling fields a caller sets once for every request (ib_predict.py's --recipe)
