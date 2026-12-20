@@ -157,6 +157,7 @@ def detect_local_gpus(cache_ttl_s: float = 30.0) -> list[tuple[int, str]]:
                 [smi, "--query-gpu=index,name", "--format=csv,noheader"],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
                 timeout=4.0,
             )
             for ln in out.strip().splitlines():
@@ -583,6 +584,7 @@ def probe_node(node: NodeProfile, timeout_s: float = 5.0, local_node_override: s
                 ],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
                 timeout=timeout_s,
             )
         except Exception as exc:

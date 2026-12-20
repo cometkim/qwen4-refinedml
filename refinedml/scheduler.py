@@ -1200,6 +1200,7 @@ def _run_on_node(
     if mode == "offline":
         typer.echo(f"[schedule] Node '{node.id}' is offline/unavailable ({detail}).", err=True)
         return 2
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     if mode == "ssh":
         host = detail
         exports = " ".join(f"{k}={json.dumps(v)}" for k, v in env_extra.items())
@@ -1208,11 +1209,11 @@ def _run_on_node(
             f"{('export ' + exports + '; ') if exports else ''}"
             f"cd {node.remote_workdir or '.'} && {cmd_str}"
         )
-        proc = subprocess.run([resolve_ssh_bin(), host, remote_cmd])
+        proc = subprocess.run([resolve_ssh_bin(), host, remote_cmd], creationflags=no_win)
         return proc.returncode
     env = dict(os.environ)
     env.update(env_extra)
-    proc = subprocess.run(cmd_str, shell=True, cwd=str(REPO_ROOT), env=env)
+    proc = subprocess.run(cmd_str, shell=True, cwd=str(REPO_ROOT), env=env, creationflags=no_win)
     return proc.returncode
 
 
@@ -2153,6 +2154,7 @@ def wait_gpu_idle(gpu_index: int = 0, threshold_mib: int = 2000, timeout_s: int 
                 [smi, "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
                 timeout=5,
             )
             used = None
