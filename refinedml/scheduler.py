@@ -223,7 +223,11 @@ def render_task_cmd(task: DagTaskConfig, node: NodeProfile, variables: dict[str,
 # ---------------------------------------------------------------------------
 
 
-def _load_history_medians(path: Path | None = None) -> dict[tuple[str, str], float]:
+def _load_history_medians(
+    path: Path | None = None,
+    *,
+    topology_name: str | None = None,
+) -> dict[tuple[str, str], float]:
     hp = path or _history_path()
     if not hp.is_file():
         return {}
@@ -233,6 +237,8 @@ def _load_history_medians(path: Path | None = None) -> dict[tuple[str, str], flo
             continue
         try:
             rec = HistoryRecord.model_validate_json(ln)
+            if topology_name and rec.topology != topology_name:
+                continue
             if rec.exit_code == 0 and rec.actual_min > 0:
                 buckets[(rec.task_id, rec.node_id)].append(rec.actual_min)
         except Exception:
@@ -246,8 +252,8 @@ def load_empirical_speed_scales(
 ) -> dict[str, float]:
     """Infer live empirical duration multipliers per `(node_id:workload)` & `node_id` from `history.jsonl`.
 
-    Static `compute_speed` / `memory_path_speed` act only as cold-start priors; once tasks complete,
-    real measured `actual_min / prior_est` continuously recalibrates each node (including dual-GPU host contention).
+    Scoped to `cfg.topology.name` so models/workloads with different physics (e.g. 30B dense vs 3B-active MoE)
+    do not overwrite each other's cold-start priors.
     """
     hp = path or _history_path()
     if not hp.is_file():
@@ -261,6 +267,8 @@ def load_empirical_speed_scales(
             continue
         try:
             rec = HistoryRecord.model_validate_json(ln)
+            if rec.topology != cfg.topology.name:
+                continue
             if rec.exit_code != 0 or rec.actual_min <= 0.1:
                 continue
             node = nodes.get(rec.node_id)
@@ -1271,7 +1279,7 @@ def plan(
     )
     for note in notes:
         typer.echo(f"[topology] {note}")
-    hist = _load_history_medians() if use_history else {}
+    hist = _load_history_medians(topology_name=cfg.topology.name) if use_history else {}
     emp_scales = load_empirical_speed_scales(cfg) if use_history else {}
     slots, makespan = compute_schedule(cfg, optimize=optimize, speed_scale=emp_scales, history_medians=hist)
     mode_lbl = "HEFT Optimized Plan" if optimize else "Configured Preferred-Node Plan"
@@ -1355,7 +1363,7 @@ def audit(
     )
     for note in notes:
         typer.echo(f"[topology] {note}")
-    hist = _load_history_medians() if use_history else {}
+    hist = _load_history_medians(topology_name=cfg.topology.name) if use_history else {}
     emp_scales = load_empirical_speed_scales(cfg) if use_history else {}
     rep = audit_placement(cfg, speed_scale=emp_scales, history_medians=hist)
     delta_lbl = f"SAVES {rep['saved_min']:.1f} min" if rep["saved_min"] > 0.1 else "ALREADY OPTIMAL (0.0 min delta)"
@@ -1433,7 +1441,7 @@ def rebalance(
 ) -> None:
     """Re-align remaining tasks dynamically on duration drift OR topology changes (node added/removed/offline)."""
     base_cfg = load_multi_topology(resolve_path(topology))
-    hist = _load_history_medians()
+    hist = _load_history_medians(topology_name=base_cfg.topology.name)
     sp = _state_path(run_name)
     if sp.is_file():
         state = ScheduleRunState.model_validate_json(sp.read_text(encoding="utf-8"))
@@ -1569,7 +1577,7 @@ def run(
         cfg.topology.max_hours = max_hours
     nodes = {n.id: n for n in cfg.nodes}
     tasks = {t.id: t for t in cfg.tasks}
-    hist = _load_history_medians()
+    hist = _load_history_medians(topology_name=cfg.topology.name)
     emp_scales = load_empirical_speed_scales(cfg)
     variables = {
         "repo_root": str(REPO_ROOT),

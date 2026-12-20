@@ -46,14 +46,17 @@ remote_workdir = "~/Workspace/src/github.com/cometkim/qwen4-refinedml"
 gpu_index = 0
 enabled = true
 optional = false
+# 30B Dense NVFP4 reads 16.3 GiB/step on 273 GB/s UMA (~200 t/s @ c=16 vs ~800+ t/s on RTX 5090 1,792 GB/s).
+compute_speed = 0.65
+memory_path_speed = 0.55
 capabilities = [
     "eval-short", "eval-medium", "eval-long", "agentic", "long-ctx", "basalt-long", "cpu",
 ]
 [nodes.vars]
 vram_reserve_mib = "4096"
 max_running = "16"
-student_workers = "8"
-short_workers = "6"
+student_workers = "16"
+short_workers = "16"
 
 [[nodes]]
 id = "rtx5090"
@@ -65,12 +68,15 @@ ssh_host_env = "RTX5090_SSH_HOST"
 gpu_index = 1
 enabled = true
 optional = true
+# 30B Dense NVFP4 lives 100% in 32 GB GDDR7 (zero PCIe expert streaming, ~800-900 t/s @ c=16 with spec=16).
+compute_speed = 4.60
+memory_path_speed = 4.20
 capabilities = ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "cpu", "ext-bench"]
 [nodes.vars]
 vram_reserve_mib = "256"
 max_running = "16"
-student_workers = "12"
-short_workers = "6"
+student_workers = "16"
+short_workers = "16"
 
 # ---------------- Two-Tier Multilingual Agentic Gates (informational allow_fail for teacher characterization) ----------------
 
