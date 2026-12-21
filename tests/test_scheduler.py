@@ -1003,6 +1003,34 @@ def test_io_cpu_and_cached_data_fastpasses_never_pollute_train_or_gpu_scales(tmp
     assert train_est_clean == pytest.approx(train_est_base, abs=0.01)
 
 
+def test_running_task_without_eval_progress_reports_nonzero_wall_progress() -> None:
+    """Running tasks with no JSONL row counter (e.g. diag-loop-64k) must not stay stuck at 0% in the table."""
+    from datetime import datetime, timedelta
+
+    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r3-basalt.toml")
+    base_slots, base_ms = compute_schedule(cfg, optimize=True)
+    now = datetime.utcnow()
+    run_start = (now - timedelta(minutes=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    diag_start = (now - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for s in base_slots:
+        if s.task_id in ("ensure-r2-shard", "ensure-r3-shard", "data-verify", "train-s1"):
+            s.status = "done"
+            s.progress_pct = 100.0
+        elif s.task_id == "diag-loop-64k":
+            s.status = "running"
+            s.progress_pct = 0.0
+            s.actual_min = None
+            s.started_at = diag_start
+    over_slots, _, _, now_min, _ = overlay_live_telemetry_on_schedule(
+        cfg, base_slots, base_ms, [], eval_progress={}, run_started_utc=run_start
+    )
+    diag = next(x for x in over_slots if x["task_id"] == "diag-loop-64k")
+    assert now_min is not None and now_min > 195.0
+    assert diag["actual_min"] is not None and diag["actual_min"] >= 14.0
+    assert 10.0 <= diag["progress_pct"] <= 99.0
+
+
+
 
 
 
