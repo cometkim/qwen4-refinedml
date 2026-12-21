@@ -566,11 +566,14 @@ def compute_schedule(
     history_medians: dict[tuple[str, str], float] | None = None,
     fixed_slots: dict[str, ScheduledSlot] | None = None,
     now_min: float = 0.0,
+    preserve_pending_nodes: bool = False,
 ) -> tuple[list[ScheduledSlot], float]:
     """Compute a multi-node schedule using HEFT (optimize=True) or preferred-node placement (optimize=False).
 
-    `fixed_slots` preserves already `done`/`running`/`failed`/`skipped` slots so live rebalancing only
-    re-places `pending` tasks from current node availability (`>= now_min`).
+    `fixed_slots` preserves already `done`/`running`/`failed`/`skipped` slots (and their locked launch `planned_*`
+    baseline) so live rebalancing only re-places `pending` tasks from current node availability (`>= now_min`).
+    Not-yet-started `pending` tasks roll their `planned_start_min` / `planned_end_min` / `planned_node_id` forward
+    to the latest empirically-calibrated forecast; the baseline locks the moment a task actually starts.
     """
     nodes = {n.id: n for n in cfg.nodes}
     tasks = {t.id: t for t in cfg.tasks}
@@ -669,37 +672,24 @@ def compute_schedule(
             assert best_choice is not None
             eft, start, chosen_node, lane_idx, dur = best_choice
             sim_lanes[chosen_node][lane_idx] = eft
-            prev_slot = fixed_slots.get(tid) if fixed_slots else None
-            p_start = (
-                prev_slot.planned_start_min
-                if prev_slot and prev_slot.planned_start_min is not None
-                else (prev_slot.start_min if prev_slot else round(start, 2))
-            )
-            p_end = (
-                prev_slot.planned_end_min
-                if prev_slot and prev_slot.planned_end_min is not None
-                else (prev_slot.end_min if prev_slot else round(eft, 2))
-            )
-            p_node = (
-                prev_slot.planned_node_id
-                if prev_slot and prev_slot.planned_node_id is not None
-                else (prev_slot.node_id if prev_slot else chosen_node)
-            )
-            delta_dur = round(round(dur, 2) - round(p_end - p_start, 2), 1)
+            # Pending (not-yet-started) tasks continuously recalibrate their planned window/node to live measured
+            # speeds and upstream finish times. Once dispatched (`running`/`done`), their launch plan stays locked.
+            r_start = round(start, 2)
+            r_end = round(eft, 2)
             sim_res[tid] = ScheduledSlot(
                 task_id=t.id,
                 name=t.name,
                 role=t.role,
                 workload=t.workload,
                 node_id=chosen_node,
-                start_min=round(start, 2),
-                end_min=round(eft, 2),
+                start_min=r_start,
+                end_min=r_end,
                 est_min=round(dur, 2),
-                planned_start_min=round(p_start, 2),
-                planned_end_min=round(p_end, 2),
-                planned_node_id=p_node,
+                planned_start_min=r_start,
+                planned_end_min=r_end,
+                planned_node_id=chosen_node,
                 progress_pct=0.0,
-                live_delta_min=delta_dur,
+                live_delta_min=0.0,
                 status="pending",
             )
         ms_val = round(max((s.end_min for s in sim_res.values()), default=0.0), 2)
@@ -707,11 +697,14 @@ def compute_schedule(
         skew_val = round((max(node_ends) - min(node_ends)) if len(node_ends) > 1 else 0.0, 2)
         return ms_val, skew_val, sim_res
 
-    best_ms, best_skew, result = _simulate(None)
+    pinned_pending: dict[str, str] | None = None
+    if preserve_pending_nodes and fixed_slots:
+        pinned_pending = {tid: fixed_slots[tid].node_id for tid in pending_ids if tid in fixed_slots}
+    best_ms, best_skew, result = _simulate(pinned_pending)
 
     # Polish greedy HEFT with fast 1-move & 2-swap local search so heterogeneous tasks never get stuck in a local min
     has_auto_tasks = any(tasks[tid].movable and not tasks[tid].preferred_node for tid in pending_ids)
-    if (optimize or has_auto_tasks) and len(pending_ids) >= 2:
+    if not preserve_pending_nodes and (optimize or has_auto_tasks) and len(pending_ids) >= 2:
         movable_pending = [
             tid
             for tid in pending_ids
@@ -918,6 +911,30 @@ def _ancestor_ids(cfg: MultiNodeTopologyConfig, target_id: str) -> set[str]:
     return seen
 
 
+def _update_ewma_speed_scales(
+    scales: dict[str, float],
+    wl_scales: dict[str, float],
+    node_id: str,
+    workload: str,
+    orig_est: float,
+    actual_min: float,
+) -> float:
+    """Update per-node & per-(node,workload) EWMA drift multipliers with single-task outlier clamping."""
+    raw_ratio = actual_min / max(0.1, orig_est)
+    drift_pct = round(100.0 * (raw_ratio - 1.0), 1)
+    # Clamp single-task outlier ratios so one mis-sized benchmark cannot explode node_workload_scale and ping-pong tasks.
+    clamped_ratio = min(2.25, max(0.40, raw_ratio))
+    wl_key = f"{node_id}:{workload}"
+    prev_wl = wl_scales.get(wl_key, scales.get(node_id, 1.0))
+    prev_node = scales.get(node_id, 1.0)
+    if orig_est >= 1.0:
+        new_wl = 0.50 * prev_wl + 0.50 * (prev_wl * clamped_ratio)
+        new_node = 0.65 * prev_node + 0.35 * (prev_node * clamped_ratio)
+        wl_scales[wl_key] = round(min(4.0, max(0.25, new_wl)), 3)
+        scales[node_id] = round(min(4.0, max(0.25, new_node)), 3)
+    return drift_pct
+
+
 def rebalance_schedule(
     cfg: MultiNodeTopologyConfig,
     state: ScheduleRunState,
@@ -932,6 +949,11 @@ def rebalance_schedule(
     """Recalibrate node speed from observed duration and/or re-optimize pending tasks across updated topology."""
     old_map = {s.task_id: s.model_copy(deep=True) for s in state.slots}
     old_ms = state.makespan_min
+    init_ms = (
+        state.initial_makespan_min
+        if state.initial_makespan_min is not None
+        else (state.rebalance_events[0].old_makespan_min if state.rebalance_events else old_ms)
+    )
     scales = dict(state.node_speed_scale)
     wl_scales = dict(state.node_workload_scale)
     for n in cfg.nodes:
@@ -957,7 +979,7 @@ def rebalance_schedule(
             trig.planned_start_min = trig.start_min
         if trig.planned_node_id is None:
             trig.planned_node_id = trig.node_id
-        trig.live_delta_min = round(trig.end_min - trig.planned_end_min, 1)
+        trig.live_delta_min = round((trig.end_min - trig.start_min) - (trig.planned_end_min - trig.planned_start_min), 1)
         trig.exit_code = 0 if trig.exit_code is None else trig.exit_code
         trig.finished_at = trig.finished_at or _utc_now()
         eff_now = trig.end_min if now_min is None else now_min
@@ -991,18 +1013,11 @@ def rebalance_schedule(
                     elif sl.start_min < eff_now < sl.end_min:
                         sl.status = "running"
 
-        drift_ratio = actual_min / orig_est
-        drift_pct = round(100.0 * (drift_ratio - 1.0), 1)
+        drift_pct = _update_ewma_speed_scales(scales, wl_scales, trig.node_id, trig.workload, orig_est, actual_min)
         wl_key = f"{trig.node_id}:{trig.workload}"
-        prev_wl = combined_scales.get(wl_key, scales.get(trig.node_id, 1.0))
-        prev_node = scales.get(trig.node_id, 1.0)
-        if orig_est >= 1.0:
-            new_wl = 0.50 * prev_wl + 0.50 * (prev_wl * drift_ratio)
-            new_node = 0.65 * prev_node + 0.35 * (prev_node * drift_ratio)
-            wl_scales[wl_key] = round(min(4.0, max(0.25, new_wl)), 3)
-            scales[trig.node_id] = round(min(4.0, max(0.25, new_node)), 3)
+        if wl_key in wl_scales:
             combined_scales[wl_key] = wl_scales[wl_key]
-            combined_scales[trig.node_id] = scales[trig.node_id]
+        combined_scales[trig.node_id] = scales[trig.node_id]
         ev_trigger = trigger_task
         ev_est = round(orig_est, 2)
         ev_act = round(actual_min, 2)
@@ -1054,6 +1069,7 @@ def rebalance_schedule(
             "slots": new_slots,
             "rebalance_events": [*state.rebalance_events, ev],
             "makespan_min": new_ms,
+            "initial_makespan_min": init_ms,
         }
     )
     return updated, ev
@@ -1295,6 +1311,7 @@ def plan(
             node_workload_scale={k: v for k, v in emp_scales.items() if ":" in k},
             slots=slots,
             makespan_min=makespan,
+            initial_makespan_min=makespan,
             status="planned",
         )
         sp = _state_path(run_name)
@@ -1456,6 +1473,7 @@ def rebalance(
             node_speed_scale={n.id: 1.0 for n in base_cfg.nodes if n.enabled},
             slots=slots,
             makespan_min=ms,
+            initial_makespan_min=ms,
             status="running",
         )
 
@@ -1590,8 +1608,24 @@ def run(
 
     sp = _state_path(run_name)
     skipped_ids: set[str] = set()
+    t_wall0 = time.time()
+    deadline = t_wall0 + cfg.topology.max_hours * 3600.0
     if resume and sp.is_file():
         state = ScheduleRunState.model_validate_json(sp.read_text(encoding="utf-8"))
+        if state.initial_makespan_min is None:
+            state.initial_makespan_min = (
+                state.rebalance_events[0].old_makespan_min if state.rebalance_events else state.makespan_min
+            )
+        # Anchor timeline clock to original run creation so resumed slots continue seamlessly after done tasks.
+        try:
+            created_dt = datetime.strptime(state.created_utc, "%Y-%m-%dT%H:%M:%SZ")
+            now_dt = datetime.strptime(_utc_now(), "%Y-%m-%dT%H:%M:%SZ")
+            elapsed_since_created = max(0.0, (now_dt - created_dt).total_seconds())
+            t_wall0 = time.time() - elapsed_since_created
+        except ValueError:
+            max_done_end = max((s.end_min for s in state.slots if s.status == "done"), default=0.0)
+            t_wall0 = time.time() - max_done_end * 60.0
+        resume_now_min = round(max(0.0, (time.time() - t_wall0) / 60.0), 2)
         if skip_tasks:
             try:
                 skipped_ids = apply_skip_tasks(state, skip_tasks)
@@ -1599,14 +1633,20 @@ def run(
                 typer.echo(f"[schedule] {exc}", err=True)
                 raise typer.Exit(code=2) from exc
         combined = {**emp_scales, **state.node_speed_scale, **state.node_workload_scale}
-        # Re-optimize pending tasks on resume; skipped slots are pinned at t=0 and stay fixed.
+        # Re-optimize pending/failed tasks on resume; done & skipped slots stay fixed.
         if optimize:
             fixed = {s.task_id: s for s in state.slots if s.status in ("done", "skipped")}
             slots, ms = compute_schedule(
-                cfg, optimize=True, speed_scale=combined, history_medians=hist, fixed_slots=fixed
+                cfg,
+                optimize=True,
+                speed_scale=combined,
+                history_medians=hist,
+                fixed_slots=fixed,
+                now_min=resume_now_min,
             )
             state.slots = slots
             state.makespan_min = ms
+        state.status = "running"
     else:
         slots, ms = compute_schedule(cfg, optimize=optimize, speed_scale=emp_scales, history_medians=hist)
         state = ScheduleRunState(
@@ -1619,6 +1659,7 @@ def run(
             node_workload_scale={k: v for k, v in emp_scales.items() if ":" in k},
             slots=slots,
             makespan_min=ms,
+            initial_makespan_min=ms,
             status="running",
         )
         if skip_tasks:
@@ -1636,6 +1677,7 @@ def run(
                 )
                 state.slots = slots
                 state.makespan_min = ms
+                state.initial_makespan_min = ms
 
     if skip_tasks:
         if skipped_ids:
@@ -1653,8 +1695,6 @@ def run(
     sp.parent.mkdir(parents=True, exist_ok=True)
     sp.write_text(state.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
 
-    t_wall0 = time.time()
-    deadline = t_wall0 + cfg.topology.max_hours * 3600.0
     lock = threading.Lock()
     active_by_node: dict[str, int] = defaultdict(int)
     futures: dict[Future[tuple[str, int, float]], str] = {}
@@ -1732,8 +1772,16 @@ def run(
                             continue
                         if active_by_node[sl.node_id] >= nodes[sl.node_id].max_concurrent:
                             continue
+                        now_start = round(max(0.0, (time.time() - t_wall0) / 60.0), 2)
                         sl.status = "running"
                         sl.started_at = _utc_now()
+                        sl.start_min = now_start
+                        sl.end_min = round(now_start + sl.est_min, 2)
+                        # Lock this task's calibrated launch plan at dispatch time so live overrun/saved-early
+                        # always compares actual runtime against the real node & calibrated estimate it launched with.
+                        sl.planned_start_min = sl.start_min
+                        sl.planned_end_min = sl.end_min
+                        sl.planned_node_id = sl.node_id
                         active_by_node[sl.node_id] += 1
                         if meter_thread is not None:
                             meter_thread.current_task_id = sl.task_id
@@ -1789,11 +1837,18 @@ def run(
                             )
                         else:
                             sl.status = "done"
+                            sl.end_min = round(sl.start_min + actual_min, 2)
+                            sl.progress_pct = 100.0
+                            if sl.planned_start_min is not None and sl.planned_end_min is not None:
+                                sl.live_delta_min = round(
+                                    (sl.end_min - sl.start_min) - (sl.planned_end_min - sl.planned_start_min), 1
+                                )
                             typer.echo(
                                 f"[{time.strftime('%H:%M:%S')}] DONE `{tid}` on `{sl.node_id}` "
                                 f"({actual_min:.1f}m vs est {est_min:.1f}m, drift {drift_pct:+.1f}%)"
                             )
                             now_elapsed = (time.time() - t_wall0) / 60.0
+                            hist = _load_history_medians(topology_name=cfg.topology.name)
                             need_rebal = (
                                 auto_rebalance
                                 and not dry_run
@@ -1817,6 +1872,30 @@ def run(
                                 )
                                 for m in ev.migrations:
                                     typer.echo(f"  MOVED: {m}")
+                            elif not dry_run and any(x.status == "pending" for x in state.slots):
+                                # Even when drift is below migration threshold, continuously recalibrate empirical
+                                # node/workload speed scales and roll pending tasks' planned windows forward in-place.
+                                _update_ewma_speed_scales(
+                                    state.node_speed_scale,
+                                    state.node_workload_scale,
+                                    sl.node_id,
+                                    sl.workload,
+                                    est_min,
+                                    actual_min,
+                                )
+                                combined = {**state.node_speed_scale, **state.node_workload_scale}
+                                fixed_map = {s.task_id: s for s in state.slots}
+                                new_slots, new_ms = compute_schedule(
+                                    cfg,
+                                    optimize=False,
+                                    speed_scale=combined,
+                                    history_medians=hist,
+                                    fixed_slots=fixed_map,
+                                    now_min=now_elapsed,
+                                    preserve_pending_nodes=True,
+                                )
+                                state.slots = new_slots
+                                state.makespan_min = new_ms
                         state.updated_utc = _utc_now()
                         sp.write_text(state.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
                     # Lossless result collection: whenever a remote SSH eval/gate task completes (including allow_fail

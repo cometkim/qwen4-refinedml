@@ -26,17 +26,19 @@ def _nd_tag(tag: str) -> str:
 
 
 def merge_shards(bench_dir: Path, nd: str, key: str) -> Path:
-    """Merge any race-free shard files (`pred.<nd>.s*of*.jsonl`) into `pred.<nd>.jsonl` (deduplicated by `key`)."""
+    """Merge shard files (`pred.<nd>.s*of*.jsonl`) and deduplicate resumed `pred.<nd>.jsonl` cleanly by `key`."""
     merged_pred = bench_dir / f"pred.{nd}.jsonl"
     shard_preds = sorted(bench_dir.glob(f"pred.{nd}.s*of*.jsonl"))
-    if shard_preds:
+    sources_pred = ([merged_pred] if merged_pred.is_file() else []) + shard_preds
+    if sources_pred:
         by_key: dict[str, dict] = {}
-        sources = ([merged_pred] if merged_pred.is_file() else []) + shard_preds
-        for sp in sources:
+        raw_total = 0
+        for sp in sources_pred:
             for ln in sp.read_text(encoding="utf-8").splitlines():
                 ln = ln.strip()
                 if not ln:
                     continue
+                raw_total += 1
                 try:
                     row = json.loads(ln)
                 except Exception:  # noqa: BLE001
@@ -49,7 +51,8 @@ def merge_shards(bench_dir: Path, nd: str, key: str) -> Path:
             if merged_pred.is_file()
             else 0
         )
-        if len(by_key) > existing_n:
+        # Rewrite when shards add rows OR when an unsharded resumed file contains duplicate keys.
+        if by_key and (len(by_key) > existing_n or (not shard_preds and existing_n != len(by_key))):
             merged_pred.write_text(
                 "\n".join(json.dumps(r, ensure_ascii=False) for r in by_key.values()) + "\n",
                 encoding="utf-8",

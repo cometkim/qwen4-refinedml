@@ -785,3 +785,92 @@ def test_eval_pack_topology_and_var_overrides(tmp_path: Path) -> None:
     assert "drafter" not in m0
     assert m0["spec"] == 16 and m0["kv"] == "nvfp4"
 
+
+def test_rolling_pending_plan_locks_started_tasks_and_clamps_outliers() -> None:
+    """Pending tasks continuously roll planned_* forward from live speeds; started/done tasks stay locked."""
+    topo = REPO / "configs" / "topology-spark-5090-eval-pack-basalt.toml"
+    cfg = load_multi_topology(topo)
+    slots, init_ms = compute_schedule(cfg, optimize=True)
+    state = ScheduleRunState(
+        run_name="rolling-test",
+        topology_name=cfg.topology.name,
+        tag="roll0",
+        created_utc="2026-12-21T00:00:00Z",
+        updated_utc="2026-12-21T00:00:00Z",
+        node_speed_scale={n.id: 1.0 for n in cfg.nodes},
+        slots=slots,
+        makespan_min=init_ms,
+        initial_makespan_min=init_ms,
+        status="running",
+    )
+    orig_map = {s.task_id: s for s in slots}
+    sand_orig = orig_map["eval-sandglass"]
+    # Simulate a huge 4x outlier on eval-sandglass (like 32m vs 6.3m)
+    st1, _ev1 = rebalance_schedule(
+        cfg,
+        state,
+        trigger_task="eval-sandglass",
+        actual_min=round(sand_orig.est_min * 4.0, 1),
+        auto_advance_past=False,
+    )
+    assert st1.initial_makespan_min == pytest.approx(init_ms, abs=0.05)
+    # Outlier clamp keeps node_workload_scale bounded (4.0x raw clamped to 2.25x -> 0.5 + 0.5*2.25 = 1.625, not 2.5!)
+    assert st1.node_workload_scale[f"{sand_orig.node_id}:{sand_orig.workload}"] <= 1.70
+    by_id = {s.task_id: s for s in st1.slots}
+    # Completed task keeps its locked launch planned_* baseline
+    done_sand = by_id["eval-sandglass"]
+    assert done_sand.status == "done"
+    assert done_sand.planned_start_min == pytest.approx(sand_orig.planned_start_min, abs=0.05)
+    assert done_sand.planned_end_min == pytest.approx(sand_orig.planned_end_min, abs=0.05)
+    assert done_sand.live_delta_min is not None and done_sand.live_delta_min > sand_orig.est_min * 2.5
+    # Pending tasks roll their planned window, duration, and node forward to match their live calibrated forecast!
+    pending_slots = [s for s in st1.slots if s.status == "pending"]
+    assert pending_slots
+    for ps in pending_slots:
+        assert ps.planned_start_min == pytest.approx(ps.start_min, abs=0.01)
+        assert ps.planned_end_min == pytest.approx(ps.end_min, abs=0.01)
+        assert ps.planned_node_id == ps.node_id
+        assert ps.live_delta_min == pytest.approx(0.0, abs=0.01)
+    # Dashboard overlay preserves initial_makespan_min for run-level drift while keeping pending tasks calibrated
+    over_slots, plan_ms, live_ms, _, _ = overlay_live_telemetry_on_schedule(
+        cfg,
+        st1.slots,
+        st1.makespan_min,
+        [],
+        speed_scale={**st1.node_speed_scale, **st1.node_workload_scale},
+        initial_makespan_min=st1.initial_makespan_min,
+    )
+    assert plan_ms == pytest.approx(init_ms, abs=0.2)
+    assert live_ms > plan_ms + 5.0
+    for os_ in over_slots:
+        if os_["status"] == "pending":
+            assert os_["planned_start_min"] == pytest.approx(os_["start_min"], abs=0.01)
+            assert os_["planned_end_min"] == pytest.approx(os_["end_min"], abs=0.01)
+            assert os_["planned_node_id"] == os_["node_id"]
+
+
+def test_ibench_merge_shards_deduplicates_resumed_single_file(tmp_path: Path) -> None:
+    """Resumed unsharded pred.<nd>.jsonl files with duplicate keys must be deduplicated cleanly."""
+    import importlib.util
+    import json
+
+    script = REPO / "refinedml" / "eval" / "scripts" / "p4_ibench_score.py"
+    spec = importlib.util.spec_from_file_location("p4_ibench_score_mod", script)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    pred = tmp_path / "pred.demo-nd.jsonl"
+    rows = [
+        {"sentence_id": "s1", "prediction": "old-1"},
+        {"sentence_id": "s2", "prediction": "v2"},
+        {"sentence_id": "s1", "prediction": "new-1"},
+    ]
+    pred.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out = mod.merge_shards(tmp_path, "demo-nd", "sentence_id")
+    deduped = [json.loads(ln) for ln in out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(deduped) == 2
+    by_sid = {r["sentence_id"]: r["prediction"] for r in deduped}
+    assert by_sid == {"s1": "new-1", "s2": "v2"}
+
+

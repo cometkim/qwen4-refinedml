@@ -1864,12 +1864,13 @@ def overlay_live_telemetry_on_schedule(
     run_started_utc: str | None = None,
     speed_scale: dict[str, float] | None = None,
     history_medians: dict[tuple[str, str], float] | None = None,
+    initial_makespan_min: float | None = None,
 ) -> tuple[list[dict[str, Any]], float, float, float | None, str]:
     """Overlay live node training progress onto planned/saved slots and cascade downstream ETA shifts.
 
-    Preserves every slot's original `planned_start_min` / `planned_end_min` / `planned_node_id` so the
-    Gantt renders a true Planned-vs-Live progress overlap, and splits migrated mid-run tasks into
-    explicit per-node `ExecutionSegment`s (`from_node -> to_node`) so historical node timelines stay exact.
+    Preserves started/completed slots' locked launch `planned_start_min` / `planned_end_min` / `planned_node_id`,
+    rolls not-yet-started `pending` slots' planned windows forward using live measured speeds & upstream finish
+    times, and splits migrated mid-run tasks into explicit per-node `ExecutionSegment`s (`from_node -> to_node`).
     """
     from refinedml.models.scheduler import ExecutionSegment, ScheduledSlot
     from refinedml.scheduler import _ancestor_ids, compute_schedule
@@ -1890,7 +1891,9 @@ def overlay_live_telemetry_on_schedule(
             s.progress_pct = 0.0
 
     plan_ms = round(
-        max((s.planned_end_min if s.planned_end_min is not None else s.end_min for s in slots), default=base_makespan),
+        float(initial_makespan_min)
+        if initial_makespan_min is not None
+        else max((s.planned_end_min if s.planned_end_min is not None else s.end_min for s in slots), default=base_makespan),
         1,
     )
     slot_map = {s.task_id: s for s in slots}
@@ -2234,8 +2237,20 @@ def overlay_live_telemetry_on_schedule(
                         s.start_min = aligned_start
                         s.end_min = round(aligned_start + s.est_min, 2)
 
-    if any_overlaid:
+    has_active_and_pending = any(s.status != "pending" for s in slots) and any(s.status == "pending" for s in slots)
+    if any_overlaid or has_active_and_pending:
         eff_now = live_now_min if live_now_min is not None else 0.0
+        if eff_now <= 0.0 and run_started_utc and any(s.status in ("running", "done", "failed") for s in slots):
+            try:
+                t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
+                eff_now = round(max(0.0, (datetime.utcnow() - t_run).total_seconds() / 60.0), 2)
+                live_now_min = eff_now
+            except ValueError:
+                pass
+        if eff_now <= 0.0 and any(s.status in ("done", "failed") for s in slots):
+            eff_now = round(max((s.end_min for s in slots if s.status in ("done", "failed")), default=0.0), 2)
+            if live_now_min is None:
+                live_now_min = eff_now
         re_slots, live_ms = compute_schedule(
             cfg,
             optimize=True,
@@ -2249,7 +2264,9 @@ def overlay_live_telemetry_on_schedule(
             eff_status = "running"
         elif any(s.status == "paused" for s in re_slots):
             eff_status = "paused"
-        elif all(s.status == "done" for s in re_slots):
+        elif any(s.status == "failed" for s in re_slots):
+            eff_status = "failed"
+        elif all(s.status in ("done", "skipped") for s in re_slots):
             eff_status = "completed"
         else:
             eff_status = "running"
@@ -2742,6 +2759,11 @@ def collect_dashboard_snapshot(
             "rebalance_events": [],
         }
     else:
+        initial_plan_ms = (
+            state.initial_makespan_min
+            if state.initial_makespan_min is not None
+            else (state.rebalance_events[0].old_makespan_min if state.rebalance_events else None)
+        )
         over_slots, plan_ms, live_ms, live_now, eff_status = overlay_live_telemetry_on_schedule(
             eff_cfg,
             state.slots,
@@ -2753,7 +2775,8 @@ def collect_dashboard_snapshot(
             run_name=eff_run_key,
             run_started_utc=state.created_utc,
             speed_scale={**state.node_speed_scale, **state.node_workload_scale},
-            history_medians=_load_history_medians(),
+            history_medians=_load_history_medians(topology_name=eff_cfg.topology.name),
+            initial_makespan_min=initial_plan_ms,
         )
         schedule_view = {
             "saved": has_saved,
@@ -3615,6 +3638,7 @@ _WEB_HTML = """<!DOCTYPE html>
   .gantt-plan { position: absolute; top: 2px; bottom: 2px; border-radius: 4px; font-size: 0.66rem; color: var(--muted);
                 border: 1.5px dashed var(--muted); background: rgba(148,163,184,0.14); z-index: 1;
                 display: flex; align-items: center; overflow: hidden; white-space: nowrap; box-sizing: border-box; }
+  .gantt-plan.replan { border-color: var(--accent); color: var(--accent); background: var(--surface); z-index: 2; opacity: 0.92; }
   .gantt-plan .plbl { padding: 0 5px; overflow: hidden; text-overflow: ellipsis; }
   .gantt-slot { position: absolute; top: 3px; bottom: 3px; border-radius: 5px; font-size: 0.75rem; font-weight: 500;
                 color: #fff; overflow: hidden; white-space: nowrap; z-index: 2; box-sizing: border-box;
@@ -3756,7 +3780,8 @@ _WEB_HTML = """<!DOCTYPE html>
       </div>
     </div>
     <div class="legend">
-      <span><i class="lg-sw" style="border:1.5px dashed var(--muted);background:rgba(148,163,184,0.18);"></i>Planned baseline (top row)</span>
+      <span><i class="lg-sw" style="border:1.5px dashed var(--muted);background:rgba(148,163,184,0.18);"></i>Locked launch plan</span>
+      <span><i class="lg-sw" style="border:1.5px dashed var(--accent);background:var(--surface);"></i>Calibrated plan (pending)</span>
       <span><i class="lg-sw" style="background:var(--ok);"></i>Completed / elapsed</span>
       <span><i class="lg-sw" style="background:var(--warn);"></i>Running remaining</span>
       <span><i class="lg-sw" style="background:var(--crit);"></i>Critical-path pending</span>
@@ -4057,7 +4082,7 @@ async function refresh() {
     const liveMs = d.schedule.makespan_min;
     const driftMs = d.schedule.drift_min ?? (liveMs - planMs);
     document.getElementById('ms-val').textContent = `${(liveMs / 60).toFixed(2)} h`;
-    const driftTxt = Math.abs(driftMs) >= 0.5 ? ` | Drift ${driftMs >= 0 ? '+' : ''}${driftMs.toFixed(1)}m vs plan ${(planMs/60).toFixed(2)}h` : ' | On plan';
+    const driftTxt = Math.abs(driftMs) >= 0.5 ? ` | Drift ${driftMs >= 0 ? '+' : ''}${driftMs.toFixed(1)}m vs initial plan ${(planMs/60).toFixed(2)}h` : ' | On initial plan';
     document.getElementById('ms-sub').textContent =
       `Run: ${d.schedule.run_name} (${d.schedule.status}) | ${liveMs.toFixed(1)}m${driftTxt} | Rebalances: ${d.schedule.rebalance_events.length}`;
 
@@ -4231,7 +4256,10 @@ async function refresh() {
         const pDur = Math.max(0.5, pe - ps);
         const left = (ps / span) * 100;
         const wPct = Math.min(((pe - ps) / span) * 100, Math.max(0, 100 - left));
-        return `<div class="gantt-plan" style="left:${left.toFixed(3)}%;width:max(6px, calc(${wPct.toFixed(3)}% - 2px));" title="Planned ${esc(s.task_id)}: ${ps.toFixed(1)}->${pe.toFixed(1)}m (${pDur.toFixed(1)}m)"><span class="plbl">${esc(s.task_id)}</span></div>`;
+        const isPending = s.status === 'pending';
+        const pCls = isPending ? 'gantt-plan replan' : 'gantt-plan';
+        const pKind = isPending ? 'Calibrated plan' : 'Locked plan';
+        return `<div class="${pCls}" style="left:${left.toFixed(3)}%;width:max(6px, calc(${wPct.toFixed(3)}% - 2px));" title="${pKind} ${esc(s.task_id)}: ${ps.toFixed(1)}->${pe.toFixed(1)}m (${pDur.toFixed(1)}m)"><span class="plbl">${esc(s.task_id)}</span></div>`;
       }).join('');
       const bars = laneItems.map(({slot: s, seg, segIdx, segCount}) => {
         const left = (seg.start_min / span) * 100;
@@ -4325,7 +4353,7 @@ async function refresh() {
         <td>${esc(s.status)}</td>
         <td class="mono">${pct.toFixed(pct >= 10 ? 0 : 1)}%</td>
         <td class="mono">${s.start_min.toFixed(1)} -> ${s.end_min.toFixed(1)} (${liveDur.toFixed(0)}m${esc(segNote)})</td>
-        <td class="mono sub">${ps.toFixed(1)} -> ${pe.toFixed(1)} (${planDur.toFixed(0)}m)</td>
+        <td class="mono sub">${ps.toFixed(1)} -> ${pe.toFixed(1)} (${planDur.toFixed(0)}m${s.status === 'pending' ? ' cal' : ''})</td>
         <td class="mono" style="${dStyle}">${dStr}</td>
         <td>${esc(s.workload)}</td>
       </tr>`;
