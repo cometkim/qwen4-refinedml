@@ -1425,11 +1425,13 @@ def _ensure_r3_shard(args: argparse.Namespace) -> None:
             "--alias", args.model,
             "--suffix", "-r3draft",
             "--ctx", "32768",
-            "--kv", "int8",
+            "--kv", args.muse_kv,
             "--ple-io", "none",
             "--vram-reserve-mib", str(args.vram_reserve_mib),
+            "--ram-reserve-mib", "16384",
             "--max-running", str(max(4, args.workers)),
-            "--spec", "0",
+            "--spec", str(args.muse_spec),
+            "--drafter", args.muse_drafter,
             "--gpu", str(args.gpu),
             "--port", str(args.muse_port),
             "--serve",
@@ -1475,6 +1477,9 @@ def main() -> None:
     ap.add_argument("--api", default=os.environ.get("MUSE_API", "http://127.0.0.1:8096/v1"))
     ap.add_argument("--muse-pack", default="models/Muse-Glimmer-1.5-30B-NVFP4.basalt")
     ap.add_argument("--muse-port", type=int, default=8096)
+    ap.add_argument("--muse-kv", default="nvfp4")
+    ap.add_argument("--muse-spec", type=int, default=16)
+    ap.add_argument("--muse-drafter", default="auto")
     ap.add_argument("--gpu", type=int, default=1)
     ap.add_argument("--vram-reserve-mib", type=int, default=512)
     ap.add_argument("--model", default="muse-glimmer-1.5-30b")
