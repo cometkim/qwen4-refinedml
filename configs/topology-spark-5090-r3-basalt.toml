@@ -105,7 +105,7 @@ id = "train-s1"
 name = "Stage 1 r3a Hybrid KL-SFT (lr=2.5e-5 · kl=0.10 · mask_empty_think)"
 role = "train"
 workload = "train"
-work_units = 152.0
+work_units = 180.0
 depends_on = ["data-verify"]
 requires = ["train"]
 movable = false
