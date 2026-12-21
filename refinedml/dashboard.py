@@ -2017,22 +2017,42 @@ def overlay_live_telemetry_on_schedule(
             tslot.status = "paused"
         else:
             tslot.status = "running"
+        started_el: float | None = None
+        if run_started_utc and tslot.started_at:
+            try:
+                t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
+                t_s = datetime.strptime(tslot.started_at, "%Y-%m-%dT%H:%M:%SZ")
+                tslot.start_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
+                if tslot.status == "running":
+                    started_el = round(max(0.0, (datetime.utcnow() - t_s).total_seconds() / 60.0), 1)
+            except ValueError:
+                started_el = None
         if t.active_train_step is not None and t.active_train_total and tslot.status != "done":
             pct = round(100.0 * t.active_train_step / max(1, t.active_train_total), 1)
             tslot.progress_pct = max(0.0, min(100.0, pct))
         elapsed = t.active_train_elapsed_min or 0.0
+        eff_el = max(elapsed, started_el) if started_el is not None else elapsed
         eta = t.active_train_eta_min
-        if elapsed > 0:
-            tslot.actual_min = round(elapsed, 1)
-            cur_now = round(tslot.start_min + elapsed, 2)
+        if eff_el > 0:
+            tslot.actual_min = round(eff_el, 1)
+            cur_now = round(tslot.start_min + eff_el, 2)
             live_now_min = cur_now if live_now_min is None else max(live_now_min, cur_now)
             if tslot.status == "done":
-                tslot.est_min = round(elapsed, 1)
-                tslot.end_min = round(tslot.start_min + elapsed, 2)
+                tslot.est_min = round(eff_el, 1)
+                tslot.end_min = round(tslot.start_min + eff_el, 2)
             elif eta is not None:
-                proj_dur = round(max(elapsed + 0.5, elapsed + eta), 1)
+                age_m = float(t.active_train_age_min or 0.0) if started_el is not None else 0.0
+                rem_eta = max(0.5, float(eta) - max(0.0, age_m))
+                proj_dur = round(max(eff_el + 0.5, eff_el + rem_eta), 1)
                 tslot.est_min = proj_dur
                 tslot.end_min = round(tslot.start_min + proj_dur, 2)
+                # Keep Gantt time-axis progress_pct aligned to global NOW cursor (token-weighted ETA != step fraction!).
+                if tslot.status == "running":
+                    tslot.progress_pct = round(max(0.5, min(99.5, 100.0 * eff_el / max(0.5, proj_dur))), 1)
+            elif tslot.status == "running":
+                tslot.est_min = round(max(tslot.est_min, eff_el + 0.5), 1)
+                tslot.end_min = round(tslot.start_min + tslot.est_min, 2)
+                tslot.progress_pct = round(max(0.5, min(99.5, 100.0 * eff_el / max(0.5, tslot.est_min))), 1)
         if tslot.planned_end_min is not None and tslot.planned_start_min is not None:
             plan_dur = tslot.planned_end_min - tslot.planned_start_min
             tslot.live_delta_min = round((tslot.end_min - tslot.start_min) - plan_dur, 1)
@@ -4401,13 +4421,17 @@ async function refresh() {
         const left = (seg.start_min / span) * 100;
         const rawW = Math.min(((seg.end_min - seg.start_min) / span) * 100, Math.max(0, 100 - left));
         const cls = seg.status === 'pending' && s.on_critical_path ? 'crit' : seg.status;
+        const segDur = Math.max(0.5, seg.end_min - seg.start_min);
         const pct = seg.progress_pct ?? (seg.status === 'done' ? 100 : 0);
-        const progDiv = (seg.status === 'running' || seg.status === 'paused' || seg.status === 'failed') && pct > 0 ? `<div class="prog" style="width:${pct.toFixed(1)}%;"></div>` : '';
+        // On a time-axis Gantt chart, a running bar's green elapsed fill must end exactly at the red NOW cursor.
+        const barPct = (seg.status === 'running' && nowMin != null && segIdx === segCount - 1)
+          ? Math.max(0, Math.min(100, ((nowMin - seg.start_min) / segDur) * 100))
+          : pct;
+        const progDiv = (seg.status === 'running' || seg.status === 'paused' || seg.status === 'failed') && barPct > 0 ? `<div class="prog" style="width:${barPct.toFixed(1)}%;"></div>` : '';
         const ps = s.planned_start_min ?? s.start_min;
         const pe = s.planned_end_min ?? s.end_min;
         const planDur = Math.max(0.5, pe - ps);
         const liveDur = Math.max(0.5, s.end_min - s.start_min);
-        const segDur = Math.max(0.5, seg.end_min - seg.start_min);
         const ownPlanEnd = s.start_min + planDur;
         const sameN = segCount === 1 && (s.planned_node_id || s.node_id) === nid;
         // Render own-step overrun hatch strictly INSIDE the bar underneath `.lbl` so it can never hide labels or overlap neighbors!
