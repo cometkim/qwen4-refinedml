@@ -1778,6 +1778,29 @@ def draft_all_on_policy(
     return [results[s.rid] for s in specs]
 
 
+def _sync_shard_to_peer(out_path: Path, sync_env: str, remote_workdir: str) -> None:
+    import subprocess
+
+    from refinedml.dashboard import _read_dotenv_var, resolve_scp_bin
+
+    host = os.environ.get(sync_env, "").strip() or (_read_dotenv_var(sync_env) or "").strip()
+    if not host:
+        raise RuntimeError(
+            f"[build_r2_agentic] --sync-to-env={sync_env!r} resolved empty "
+            "(not set in process env or .env); refusing to silently skip peer sync."
+        )
+    scp_bin = resolve_scp_bin()
+    rel = out_path.as_posix().lstrip("./")
+    if out_path.is_absolute():
+        try:
+            rel = out_path.relative_to(Path.cwd()).as_posix()
+        except ValueError:
+            rel = out_path.name
+    remote = f"{host}:{remote_workdir.rstrip('/')}/{rel}"
+    subprocess.run([scp_bin, "-q", str(out_path), remote], check=True)
+    print(f"[build_r2_agentic] Synced shard -> {remote}", flush=True)
+
+
 def _ensure_shard(args: argparse.Namespace) -> None:
     """Idempotent DAG step: fast-pass (<1s) if shard exists and passes audit_rows; else auto-serve stock Basalt and draft."""
     import subprocess
@@ -1789,6 +1812,8 @@ def _ensure_shard(args: argparse.Namespace) -> None:
         problems = audit_rows(existing, Path("data/eval_suites"), Path("data/validation"))
         if len(existing) == len(specs) and not problems:
             print(f"[build_r2_agentic] ENSURE OK: {args.out} already has {len(existing)} audited on-policy rows (0 errors).")
+            if args.sync_to_env:
+                _sync_shard_to_peer(args.out, args.sync_to_env, args.remote_workdir)
             return
         print(
             f"[build_r2_agentic] ENSURE REBUILD: {args.out} has {len(existing)}/{len(specs)} rows, "
@@ -1819,6 +1844,8 @@ def _ensure_shard(args: argparse.Namespace) -> None:
                     for r in rows:
                         fh.write(json.dumps(r, ensure_ascii=False) + "\n")
                 print(f"[build_r2_agentic] ENSURE MATERIALIZED {len(rows)} verified rows from cache -> {args.out}")
+                if args.sync_to_env:
+                    _sync_shard_to_peer(args.out, args.sync_to_env, args.remote_workdir)
                 return
 
     cfg_path = resolve_path(args.stock_config)
@@ -1854,16 +1881,7 @@ def _ensure_shard(args: argparse.Namespace) -> None:
                 fh.write(json.dumps(r, ensure_ascii=False) + "\n")
         print(f"[build_r2_agentic] ENSURE DRAFTED & VERIFIED {len(rows)} rows -> {args.out}")
         if args.sync_to_env:
-            host = os.environ.get(args.sync_to_env, "").strip()
-            if host:
-                scp_bin = (
-                    os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "OpenSSH", "scp.exe")
-                    if os.name == "nt"
-                    else "scp"
-                )
-                remote = f"{host}:{args.remote_workdir.rstrip('/')}/{args.out.as_posix()}"
-                subprocess.run([scp_bin, "-q", str(args.out), remote], check=True)
-                print(f"[build_r2_agentic] Synced rebuilt shard -> {remote}")
+            _sync_shard_to_peer(args.out, args.sync_to_env, args.remote_workdir)
     finally:
         subprocess.run([sys.executable, str(serve_py), "stop", "--pid-file", str(pid_file)], check=False)
 
