@@ -4232,12 +4232,37 @@ async function refresh() {
       </div>`;
     }).join('');
 
+    const activeIds = d.nodes_cfg.filter(n => n.enabled !== false).map(n => n.id);
+    const segNodeIds = d.schedule.slots.flatMap(s => (s.segments && s.segments.length ? s.segments.map(g => g.node_id) : [s.node_id]));
+    const extraIds = [...new Set(segNodeIds.filter(id => !activeIds.includes(id)))].sort();
+    const allNodeIds = [...activeIds, ...extraIds];
+    // Pre-pack single-lane PLAN windows BEFORE sizing `span` so shifted PLAN bars never overflow 100% and collapse to 6px pills.
+    const packedPlansByNode = {};
+    let maxPackedPlanEnd = 1;
+    allNodeIds.forEach(nid => {
+      const nodeCfg = d.nodes_cfg.find(n => n.id === nid);
+      const singleLane = !nodeCfg || (nodeCfg.max_concurrent ?? 1) <= 1;
+      const pNsSorted = d.schedule.slots
+        .filter(s => (s.planned_node_id || s.node_id) === nid)
+        .sort((a, b) => ((a.planned_start_min ?? a.start_min) - (b.planned_start_min ?? b.start_min)) || (a.start_min - b.start_min));
+      let planCursor = 0;
+      packedPlansByNode[nid] = pNsSorted.map(s => {
+        const rawPs = s.planned_start_min ?? s.start_min;
+        const rawPe = s.planned_end_min ?? s.end_min;
+        const pDur = Math.max(0.5, rawPe - rawPs);
+        const ps = singleLane ? Math.max(rawPs, planCursor) : rawPs;
+        const pe = ps + pDur;
+        if (singleLane) planCursor = pe;
+        if (pe > maxPackedPlanEnd) maxPackedPlanEnd = pe;
+        return {slot: s, ps, pe, pDur};
+      });
+    });
     const maxSlotEnd = d.schedule.slots.reduce((m, s) => {
       const pe = s.planned_end_min ?? s.end_min;
       const se = (s.segments && s.segments.length) ? Math.max(...s.segments.map(g => g.end_min)) : s.end_min;
       return Math.max(m, pe, se);
     }, 1);
-    const span = Math.max(1, liveMs, planMs, maxSlotEnd) * 1.03;
+    const span = Math.max(1, liveMs, planMs, maxSlotEnd, maxPackedPlanEnd) * 1.03;
     const zoomMode = window._ganttZoom || localStorage.getItem('refinedml_gantt_zoom') || '1x';
     window._ganttZoom = zoomMode;
     document.querySelectorAll('.gantt-zoom button[data-zoom]').forEach(btn => {
@@ -4265,13 +4290,9 @@ async function refresh() {
     const planEndLine = liveMs > planMs + 1.0
       ? `<div class="gantt-plan-end" style="left:${Math.min(99.2, (planMs / span) * 100).toFixed(2)}%;" title="Planned makespan: ${planMs.toFixed(1)}m (live ${liveMs.toFixed(1)}m)"></div>`
       : '';
-    const activeIds = d.nodes_cfg.filter(n => n.enabled !== false).map(n => n.id);
-    const segNodeIds = d.schedule.slots.flatMap(s => (s.segments && s.segments.length ? s.segments.map(g => g.node_id) : [s.node_id]));
-    const extraIds = [...new Set(segNodeIds.filter(id => !activeIds.includes(id)))].sort();
     const ganttScroll = document.getElementById('gantt-scroll');
     const prevScroll = ganttScroll ? ganttScroll.scrollLeft : 0;
-    const rowsHtml = [...activeIds, ...extraIds].map(nid => {
-      const pNs = d.schedule.slots.filter(s => (s.planned_node_id || s.node_id) === nid);
+    const rowsHtml = allNodeIds.map(nid => {
       // Expand each slot into its per-node execution segments so migrated tasks show truthfully across lanes!
       const laneItems = d.schedule.slots.flatMap(s => {
         const segs = (s.segments && s.segments.length)
@@ -4280,17 +4301,7 @@ async function refresh() {
         return segs.filter(x => x.seg.node_id === nid);
       });
       const busy = laneItems.reduce((a, x) => a + (x.seg.end_min - x.seg.start_min), 0);
-      const nodeCfg = d.nodes_cfg.find(n => n.id === nid);
-      const singleLane = !nodeCfg || (nodeCfg.max_concurrent ?? 1) <= 1;
-      const pNsSorted = [...pNs].sort((a, b) => ((a.planned_start_min ?? a.start_min) - (b.planned_start_min ?? b.start_min)) || (a.start_min - b.start_min));
-      let planCursor = 0;
-      const planGhosts = pNsSorted.map(s => {
-        const rawPs = s.planned_start_min ?? s.start_min;
-        const rawPe = s.planned_end_min ?? s.end_min;
-        const pDur = Math.max(0.5, rawPe - rawPs);
-        const ps = singleLane ? Math.max(rawPs, planCursor) : rawPs;
-        const pe = ps + pDur;
-        if (singleLane) planCursor = pe;
+      const planGhosts = (packedPlansByNode[nid] || []).map(({slot: s, ps, pe, pDur}) => {
         const left = (ps / span) * 100;
         const wPct = Math.min(((pe - ps) / span) * 100, Math.max(0, 100 - left));
         const isPending = s.status === 'pending';
