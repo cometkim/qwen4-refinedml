@@ -891,3 +891,44 @@ def test_ibench_merge_shards_deduplicates_resumed_single_file(tmp_path: Path) ->
     assert by_sid == {"s1": "new-1", "s2": "v2"}
 
 
+def test_dashboard_overlay_handles_legacy_or_cross_topology_task_ids() -> None:
+    """Viewing a saved run containing task IDs absent from the active topology must never raise KeyError."""
+    from refinedml.models.scheduler import ScheduledSlot
+    from refinedml.scheduler import _ancestor_ids
+
+    cfg = load_multi_topology(TOPO_DUAL)
+    assert _ancestor_ids(cfg, "nonexistent-legacy-task") == set()
+
+    legacy_slots = [
+        ScheduledSlot(
+            task_id="teacher-judge-eye",
+            name="Legacy Combined Teacher Judge",
+            role="eval",
+            node_id="rtx5090",
+            planned_node_id="rtx5090",
+            workload="compute_heavy",
+            start_min=0.0,
+            end_min=15.0,
+            est_min=15.0,
+            planned_start_min=0.0,
+            planned_end_min=15.0,
+            status="done",
+            progress_pct=100.0,
+            actual_min=15.0,
+        )
+    ]
+    over_slots, plan_ms, live_ms, _, eff_status = overlay_live_telemetry_on_schedule(
+        cfg,
+        legacy_slots,
+        15.0,
+        [],
+        eval_progress={"teacher-judge-eye": {"status": "done", "progress_pct": 100.0, "elapsed_min": 15.0}},
+    )
+    assert len(over_slots) == 1
+    assert over_slots[0]["task_id"] == "teacher-judge-eye"
+    assert eff_status == "completed"
+    assert live_ms == pytest.approx(15.0, abs=0.2)
+    assert plan_ms == pytest.approx(15.0, abs=0.2)
+
+
+

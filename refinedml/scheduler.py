@@ -923,14 +923,19 @@ def _descendant_ids(cfg: MultiNodeTopologyConfig, target_id: str) -> set[str]:
 
 def _ancestor_ids(cfg: MultiNodeTopologyConfig, target_id: str) -> set[str]:
     tasks = {t.id: t for t in cfg.tasks}
+    target = tasks.get(target_id)
+    if target is None:
+        return set()
     seen: set[str] = set()
-    stack = list(tasks[target_id].depends_on)
+    stack = list(target.depends_on)
     while stack:
         cur = stack.pop()
         if cur in seen:
             continue
         seen.add(cur)
-        stack.extend(tasks[cur].depends_on)
+        ct = tasks.get(cur)
+        if ct is not None:
+            stack.extend(ct.depends_on)
     return seen
 
 
