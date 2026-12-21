@@ -54,6 +54,8 @@ SUITE_INFO: dict[str, tuple[str, str, str]] = {
     "ibench": ("student-api", "5,400 tasks", "All 3 Index-Translate-bench suites (insttrans + meme + sandglass)"),
     "metricx": ("cpu-only", "264 pairs", "MetricX-24 hybrid-large QE on trans/instr/ldoc (CPU by default)"),
     "meme-judge": ("teacher-api", "1,200 tasks", "Gemma-4 Teacher judge scoring on MEME 1,200 predictions"),
+    "meme-judge-a": ("teacher-api", "600 tasks", "Gemma-4 Teacher judge shard 1/2 on MEME 1,200 predictions"),
+    "meme-judge-b": ("teacher-api", "600 tasks", "Gemma-4 Teacher judge shard 2/2 on MEME 1,200 predictions"),
     "goals": ("cpu-only", "table", "Unified v2 goals scorecard across tags"),
     "paired": ("cpu-only", "mcnemar", "Exact McNemar paired statistical comparison between two tags"),
 }
@@ -91,6 +93,8 @@ def run(
     seed: Annotated[int, typer.Option("--seed", help="Base sampling seed.")] = 0,
     student_api: Annotated[str | None, typer.Option("--student-api", help="Override STUDENT_API_BASE.")] = None,
     student_model: Annotated[str | None, typer.Option("--student-model", help="Override STUDENT_MODEL.")] = None,
+    teacher_api: Annotated[str | None, typer.Option("--teacher-api", help="Override TEACHER_API_BASE.")] = None,
+    teacher_model: Annotated[str | None, typer.Option("--teacher-model", help="Override TEACHER_MODEL.")] = None,
     out_dir: Annotated[Path | None, typer.Option("--out-dir", help="Override EVAL_OUTPUT_DIR.")] = None,
 ) -> None:
     """Run held-out suites against OpenAI-compatible STUDENT_API_BASE or compute CPU scorecards."""
@@ -111,6 +115,10 @@ def run(
             env_extra["STUDENT_URLS"] = ",".join(api_list)
     if student_model:
         env_extra["STUDENT_MODEL"] = student_model
+    if teacher_api:
+        env_extra["TEACHER_API_BASE"] = teacher_api
+    if teacher_model:
+        env_extra["TEACHER_MODEL"] = teacher_model
     resolved_out = resolve_path(out_dir) if out_dir else settings.resolve(settings.eval_output_dir)
     resolved_out.mkdir(parents=True, exist_ok=True)
     env_extra["EVAL_OUTPUT_DIR"] = str(resolved_out)
@@ -321,12 +329,13 @@ def run(
                 rc |= _run_script("p4_pfgen_eval.py", ["--score", tag_list], env_extra)
             elif s == "ibench":
                 rc |= _run_script("p4_ibench_score.py", ["--score", tag_list], env_extra)
-            elif s == "meme-judge":
-                rc |= _run_script(
-                    "p4_ibench_score.py",
-                    ["--judge-meme", tag_list, "--workers", str(workers)],
-                    env_extra,
-                )
+            elif s in ("meme-judge", "meme-judge-a", "meme-judge-b"):
+                mj_args = ["--judge-meme", tag_list, "--workers", str(workers)]
+                if s == "meme-judge-a":
+                    mj_args += ["--shard", "1/2"]
+                elif s == "meme-judge-b":
+                    mj_args += ["--shard", "2/2"]
+                rc |= _run_script("p4_ibench_score.py", mj_args, env_extra)
             elif s == "metricx":
                 t_args = [t.strip() for t in tag_list.split(",") if t.strip()]
                 rc |= _run_script("p4_qe.py", [*t_args, "--device", "cpu"], env_extra)

@@ -87,8 +87,97 @@ def merge_shards(bench_dir: Path, nd: str, key: str) -> Path:
     return merged_pred
 
 
+def _merge_meme_judge_shards(tag: str, limit: int = 1200) -> None:
+    """Merge sharded `judge_cache.s*of*.jsonl` into `judge_cache.jsonl` and materialize `eval_summary.json` offline."""
+    nd = _nd_tag(tag)
+    mm_dir = IBENCH_RUNS / "meme"
+    out_dir = mm_dir / f"judge.{nd}"
+    summary_p = out_dir / "eval_summary.json"
+    if summary_p.is_file():
+        return
+    shard_caches = sorted(out_dir.glob("judge_cache.s*of*.jsonl"))
+    if not shard_caches:
+        return
+    merged_cache = out_dir / "judge_cache.jsonl"
+    by_key: dict[str, dict] = {}
+    sources = ([merged_cache] if merged_cache.is_file() else []) + shard_caches
+    for cp in sources:
+        for ln in cp.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                row = json.loads(ln)
+            except Exception:  # noqa: BLE001
+                continue
+            k = str(row.get("key", ""))
+            if k:
+                by_key[k] = row
+    if not by_key:
+        return
+    out_dir.mkdir(parents=True, exist_ok=True)
+    merged_cache.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in by_key.values()) + "\n",
+        encoding="utf-8",
+    )
+    mm_pred = merge_shards(mm_dir, nd, "sentence_id")
+    mm_eval = IBENCH_REPO / "meme" / "evaluate.py"
+    if not mm_pred.is_file() or not mm_eval.is_file():
+        return
+    lines = [ln for ln in mm_pred.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    want_n = min(limit, len(lines))
+    if len(by_key) < want_n:
+        return
+    pred_for_eval = mm_pred
+    if len(lines) > limit:
+        lim_path = mm_dir / f"pred.{nd}.jsonl.lim.jsonl"
+        lim_path.write_text("\n".join(lines[:limit]) + "\n", encoding="utf-8")
+        pred_for_eval = lim_path
+    # Reuse the exact judge model & base_url recorded by the shard summaries so JudgeClient cache keys match 100%.
+    judge_model = TEACHER_MODEL
+    base_url = TEACHER_URL.rstrip("/")
+    for sp in sorted(out_dir.glob("_s*of*/eval_summary.json")):
+        meta = _read_json(sp)
+        if meta and isinstance(meta.get("judge"), dict):
+            jm = meta["judge"].get("model")
+            bu = meta["judge"].get("base_url")
+            if isinstance(jm, str) and jm:
+                judge_model = jm
+            if isinstance(bu, str) and bu and bu != "<redacted>":
+                base_url = bu.rstrip("/")
+            break
+    if not base_url.endswith("/v1"):
+        base_url += "/v1"
+    env = dict(os.environ)
+    if not env.get("JUDGE_API_KEY"):
+        env["JUDGE_API_KEY"] = env.get("TEACHER_API_KEY") or "local"
+    subprocess.run(
+        [
+            sys.executable,
+            str(mm_eval),
+            "--predictions",
+            str(pred_for_eval),
+            "--output-dir",
+            str(out_dir),
+            "--limit",
+            str(limit),
+            "--judge-model",
+            judge_model,
+            "--judge-base-url",
+            base_url,
+            "--judge-cache",
+            str(merged_cache),
+            "--num-processes",
+            "4",
+        ],
+        check=False,
+        env=env,
+    )
+
+
 def _ensure_rule_scores(tag: str) -> None:
     nd = _nd_tag(tag)
+    _merge_meme_judge_shards(tag)
     # 1) InstTrans (600 subset, rule-based IF via --skip-judge)
     it_dir = IBENCH_RUNS / "insttrans"
     it_pred = merge_shards(it_dir, nd, "case_id")
@@ -135,7 +224,7 @@ def _ensure_rule_scores(tag: str) -> None:
         )
 
 
-def _judge_meme(tag: str, workers: int = 4, limit: int = 1200) -> int:
+def _judge_meme(tag: str, workers: int = 4, limit: int = 1200, shard: str = "") -> int:
     nd = _nd_tag(tag)
     mm_dir = IBENCH_RUNS / "meme"
     mm_pred = merge_shards(mm_dir, nd, "sentence_id")
@@ -147,23 +236,39 @@ def _judge_meme(tag: str, workers: int = 4, limit: int = 1200) -> int:
         print(f"[ibench] meme evaluator missing (check IBENCH_DIR): {mm_eval}", file=sys.stderr)
         return 1
     # Match exact 1,200-row slice convention (`pred.<tag>-nd.jsonl.lim.jsonl`)
-    lines = [ln for ln in mm_pred.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    pred_for_eval = mm_pred
-    if len(lines) > limit:
-        lim_path = mm_dir / f"pred.{nd}.jsonl.lim.jsonl"
-        lim_path.write_text("\n".join(lines[:limit]) + "\n", encoding="utf-8")
-        pred_for_eval = lim_path
+    lines = [ln for ln in mm_pred.read_text(encoding="utf-8").splitlines() if ln.strip()][:limit]
     out_dir = mm_dir / f"judge.{nd}"
     base_url = TEACHER_URL.rstrip("/")
     if not base_url.endswith("/v1"):
         base_url += "/v1"
+    extra_args: list[str] = []
+    if shard:
+        try:
+            k_str, n_str = shard.split("/", 1)
+            k_idx, n_tot = int(k_str), int(n_str)
+            assert 1 <= k_idx <= n_tot
+        except Exception:
+            print(f"[ibench] invalid --shard {shard!r}; expected K/N (e.g. 1/2)", file=sys.stderr)
+            return 2
+        lo = (k_idx - 1) * len(lines) // n_tot
+        hi = k_idx * len(lines) // n_tot
+        shard_tag = f"s{k_idx}of{n_tot}"
+        pred_for_eval = mm_dir / f"pred.{nd}.lim.{shard_tag}.jsonl"
+        pred_for_eval.write_text("\n".join(lines[lo:hi]) + "\n", encoding="utf-8")
+        cache_path = out_dir / f"judge_cache.{shard_tag}.jsonl"
+        eff_out_dir = out_dir / f"_{shard_tag}"
+        extra_args = ["--judge-cache", str(cache_path)]
+    else:
+        pred_for_eval = mm_dir / f"pred.{nd}.jsonl.lim.jsonl"
+        pred_for_eval.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        eff_out_dir = out_dir
     cmd = [
         sys.executable,
         str(mm_eval),
         "--predictions",
         str(pred_for_eval),
         "--output-dir",
-        str(out_dir),
+        str(eff_out_dir),
         "--limit",
         str(limit),
         "--judge-model",
@@ -172,12 +277,17 @@ def _judge_meme(tag: str, workers: int = 4, limit: int = 1200) -> int:
         base_url,
         "--num-processes",
         str(workers),
+        *extra_args,
     ]
     env = dict(os.environ)
     if not env.get("JUDGE_API_KEY"):
         env["JUDGE_API_KEY"] = env.get("TEACHER_API_KEY") or "local"
-    print(f"[ibench] Running MEME-{limit} judge for {nd} via {base_url} ({TEACHER_MODEL})...")
-    return subprocess.run(cmd, check=False, env=env).returncode
+    lbl = f"MEME-{limit} ({shard})" if shard else f"MEME-{limit}"
+    print(f"[ibench] Running {lbl} judge for {nd} via {base_url} ({TEACHER_MODEL})...")
+    rc = subprocess.run(cmd, check=False, env=env).returncode
+    if rc == 0 and shard:
+        _merge_meme_judge_shards(tag, limit=limit)
+    return rc
 
 
 def _read_json(path: Path) -> dict | None:
@@ -214,11 +324,12 @@ def main() -> int:
     ap.add_argument("--judge-meme", default="", help="Comma-separated tags to judge MEME-1200 via TEACHER_API_BASE.")
     ap.add_argument("--workers", type=int, default=4, help="Concurrent teacher judge workers for MEME.")
     ap.add_argument("--meme-limit", type=int, default=1200, help="Number of MEME cases to judge (default: 1200).")
+    ap.add_argument("--shard", default="", help="Optional shard `K/N` (e.g. `1/2`, `2/2`) for distributed MEME judging.")
     a = ap.parse_args()
     rc = 0
     if a.judge_meme:
         for t in [x.strip() for x in a.judge_meme.split(",") if x.strip()]:
-            rc |= _judge_meme(t, workers=a.workers, limit=a.meme_limit)
+            rc |= _judge_meme(t, workers=a.workers, limit=a.meme_limit, shard=a.shard)
     if a.score:
         tags = [x.strip() for x in a.score.split(",") if x.strip()]
         rc |= _print_scorecard(tags)

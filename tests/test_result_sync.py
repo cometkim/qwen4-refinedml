@@ -6,7 +6,13 @@ import json
 import subprocess
 import sys
 
-from refinedml.result_sync import _filter_script, _manifest_script, merge_tagged_jsonl
+from refinedml.result_sync import (
+    _filter_judge_script,
+    _filter_script,
+    _manifest_script,
+    merge_judge_json,
+    merge_tagged_jsonl,
+)
 
 
 def _write(path, text: str) -> None:
@@ -105,3 +111,51 @@ def test_manifest_and_filter_scripts_are_tag_and_run_scoped(tmp_path) -> None:
     )
     rows = [json.loads(x) for x in filt.stdout.splitlines() if x.strip()]
     assert rows == [{"tag": "r2a0", "id": "ag-1"}]
+
+
+def test_teacher_judge_json_and_spans_lossless_merge(tmp_path) -> None:
+    # 1) judge.json merges per (id, tag) without touching other tags' rows
+    jpath = tmp_path / "judge.json"
+    _write(
+        jpath,
+        "\n".join(
+            [
+                json.dumps({"id": "p1", "kind": "instr", "scores": {"stock": {"follows": 4, "content": 4, "language": 4}}}),
+                json.dumps({"id": "p1", "kind": "instr", "scores": {"r3a0": {"follows": 5, "content": 5, "language": 5}}}),
+            ]
+        )
+        + "\n",
+    )
+    incoming = [
+        json.dumps({"id": "p1", "kind": "instr", "scores": {"r3a0": {"follows": 1, "content": 1, "language": 1}}}),
+        json.dumps({"id": "p2", "kind": "general", "scores": {"r3a0": {"follows": 4.5, "content": 4.5, "language": 5.0}}}),
+        json.dumps({"id": "p3", "kind": "general", "scores": {"other": {"follows": 3, "content": 3, "language": 3}}}),
+    ]
+    st = merge_judge_json(jpath, "r3a0", incoming)
+    assert st == {"added": 1, "duplicates": 1}
+    jrows = [json.loads(ln) for ln in jpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(jrows) == 3
+    assert jrows[2]["id"] == "p2" and jrows[2]["scores"]["r3a0"]["language"] == 5.0
+
+    # _filter_judge_script selects only rows containing the requested tag in scores
+    out = subprocess.run(
+        [sys.executable, "-c", _filter_judge_script(str(jpath), "r3a0")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    filtered = [json.loads(ln) for ln in out.stdout.splitlines() if ln.strip()]
+    assert {r["id"] for r in filtered} == {"p1", "p2"}
+
+    # 2) spans.jsonl deduplicates by (tag, id, turn) so multi-turn items keep every turn!
+    sp = tmp_path / "spans.jsonl"
+    _write(sp, json.dumps({"tag": "r3a0", "id": "m1", "turn": 0, "issues": []}) + "\n")
+    s_in = [
+        json.dumps({"tag": "r3a0", "id": "m1", "turn": 0, "issues": [{"kind": "dup"}]}),
+        json.dumps({"tag": "r3a0", "id": "m1", "turn": 1, "issues": []}),
+    ]
+    s_st = merge_tagged_jsonl(sp, "r3a0", s_in, key_fields=("id", "turn"))
+    assert s_st == {"added": 1, "duplicates": 1}
+    srows = [json.loads(ln) for ln in sp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [(r["id"], r["turn"]) for r in srows] == [("m1", 0), ("m1", 1)]

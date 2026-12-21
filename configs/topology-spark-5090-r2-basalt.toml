@@ -22,10 +22,15 @@ rebalance_min_delta_min = 2.0
 
 [vars]
 train_config = "configs/train-r2a-kl-sft.toml"
+teacher_pack = "models/Gemma-4-31B-it-NVFP4-F8.basalt"
+teacher_model = "gemma-4-31b-it"
+teacher_port = "8086"
+teacher_api = "http://127.0.0.1:8086/v1"
 teacher_workers = "4"
 sync_shard_args = ""
 ensure_student = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -{node_id} --ctx 32768 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {max_running} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
 ensure_student_96k = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -{node_id}-96k --ctx 98304 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running 2 --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
+ensure_teacher = "uv run python engines/basalt/prepare_eval.py --mode config-only --tag teacher --pack {teacher_pack} --alias {teacher_model} --suffix -{node_id} --ctx 32768 --kv fp8 --ple-io none --vision dynamic --reasoning-effort none --vram-reserve-mib {vram_reserve_mib} --max-running 4 --spec 0 --gpu {gpu_index} --port {teacher_port} --serve --pid-file {basalt_pid} --log-file {basalt_log}"
 
 # ---------------- Logical GPU Workers (inherit from built-in hardware presets) ----------------
 
@@ -40,11 +45,11 @@ remote_workdir = "~/Workspace/src/github.com/cometkim/qwen4-refinedml"
 gpu_index = 0
 enabled = true
 optional = false
-# Only what this host really has: no teacher pack and no MetricX checkout.
-# `ext-bench` (`runs/ext/pfgen-bench`, `runs/ext/qwen4-ja-clean`) is provisioned on both hosts so HEFT can balance
-# Japanese benchmarks onto Spark whenever RTX 5090 is busy with Teacher judging.
+# Only what this host really has: no MetricX checkout (`metricx` stays on the controller host).
+# Both `teacher` (Gemma-4-31B-NVFP4 pack) and `ext-bench` (`runs/ext`) live on both hosts so HEFT can distribute
+# split teacher judging (`teacher-judge`, `teacher-eye`, `teacher-meme-a/b`) and Japanese benchmarks across nodes.
 capabilities = [
-    "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long", "agentic", "long-ctx", "basalt-long", "cpu", "ext-bench",
+    "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long", "agentic", "long-ctx", "basalt-long", "teacher", "cpu", "ext-bench",
 ]
 
 [[nodes]]
@@ -291,15 +296,61 @@ priority = 70
 cmd = "uv run refinedml-schedule sync-results --topology configs/topology-spark-5090-r2-basalt.toml --tag {tag} --run-name {run_name} && uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate refinedml-eval --score metricx --tags {tag}"
 
 [[tasks]]
-id = "teacher-judge-eye"
-name = "Gemma-4 Judge + Eye 300 + MEME 1200 (Basalt)"
+id = "teacher-judge"
+name = "Gemma-4 Core Judge (146)"
 role = "teacher"
 workload = "compute_heavy"
-work_units = 50.4
-depends_on = ["eval-core-s0", "eval-meme"]
+work_units = 6.3
+depends_on = ["eval-core-s0"]
+requires = ["teacher"]
+priority = 69
+cmd = "{ensure_teacher} && uv run --extra eval refinedml-teacher judge --tags {tag} --workers {teacher_workers} --teacher-api {teacher_api} --teacher-model {teacher_model}"
+
+[[tasks]]
+id = "teacher-eye"
+name = "Gemma-4 Teacher's Eye (300)"
+role = "teacher"
+workload = "compute_heavy"
+work_units = 14.7
+depends_on = ["eval-core-s0"]
 requires = ["teacher"]
 priority = 68
-cmd = "uv run refinedml-schedule sync-results --topology configs/topology-spark-5090-r2-basalt.toml --tag {tag} --run-name {run_name} && uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid} && uv run python engines/basalt/serve_basalt.py ensure --pid-file {basalt_pid} --log-file {basalt_log} && uv run --extra eval refinedml-teacher judge --tags {tag} --workers {teacher_workers} && uv run --extra eval refinedml-teacher spans --tags {tag} --limit 300 --workers {teacher_workers} && uv run --extra eval refinedml-eval --score meme-judge --tags {tag} --workers {teacher_workers} && uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid}"
+cmd = "{ensure_teacher} && uv run --extra eval refinedml-teacher spans --tags {tag} --limit 300 --workers {teacher_workers} --teacher-api {teacher_api} --teacher-model {teacher_model}"
+
+[[tasks]]
+id = "teacher-meme-a"
+name = "Gemma-4 MEME Judge Shard A (600)"
+role = "teacher"
+workload = "compute_heavy"
+work_units = 37.8
+depends_on = ["eval-meme"]
+requires = ["teacher"]
+priority = 67
+cmd = "{ensure_teacher} && uv run --extra eval refinedml-eval --score meme-judge-a --tags {tag} --workers {teacher_workers} --teacher-api {teacher_api} --teacher-model {teacher_model}"
+
+[[tasks]]
+id = "teacher-meme-b"
+name = "Gemma-4 MEME Judge Shard B (600)"
+role = "teacher"
+workload = "compute_heavy"
+work_units = 37.8
+depends_on = ["eval-meme"]
+requires = ["teacher"]
+priority = 66
+cmd = "{ensure_teacher} && uv run --extra eval refinedml-eval --score meme-judge-b --tags {tag} --workers {teacher_workers} --teacher-api {teacher_api} --teacher-model {teacher_model}"
+
+[[tasks]]
+id = "stop-spark-basalt"
+name = "Stop Spark Basalt Server"
+role = "score"
+workload = "io_cpu"
+work_units = 0.2
+depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b"]
+requires = ["long-ctx"]
+movable = false
+allow_fail = true
+priority = 62
+cmd = "uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid}"
 
 [[tasks]]
 id = "score-summary"
@@ -307,9 +358,9 @@ name = "CPU Unified Scorecard"
 role = "score"
 workload = "io_cpu"
 work_units = 1.5
-depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge-eye"]
+depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b", "stop-spark-basalt"]
 requires = ["cpu"]
 preferred_node = "rtx5090"
 movable = false
 priority = 60
-cmd = "uv run refinedml-schedule sync-results --topology configs/topology-spark-5090-r2-basalt.toml --tag {tag} --run-name {run_name} && uv run refinedml-eval --score goals,euro6,toolbatch,translit,rpgbatch,cotstress,agentic,agentic-70k,pfgen,jaclean,ibench --tags stock,v21gl0,p4zfh0,r1b0,{tag}"
+cmd = "uv run refinedml-schedule sync-results --topology {topology} --tag {tag} --run-name {run_name} && uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid} && uv run refinedml-eval --score goals,euro6,toolbatch,translit,rpgbatch,cotstress,agentic,agentic-70k,pfgen,jaclean,ibench --tags stock,v21gl0,p4zfh0,r1b0,{tag}"

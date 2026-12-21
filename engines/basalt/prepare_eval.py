@@ -87,6 +87,7 @@ def write_basalt_config(
     host: str = "127.0.0.1",
     port: int = 8095,
     vision: str = "off",
+    reasoning_effort: str | None = None,
     ple_io: str | None = "direct",
     spec: int = 0,
     drafter: str | None = "mtp",
@@ -117,8 +118,11 @@ def write_basalt_config(
         "max-context": int(ctx),
         "max-running": int(max_running),
         "vision": vision,
-        "spec": int(spec),
     }
+    if int(spec) > 0 or not reasoning_effort:
+        student_entry["spec"] = int(spec)
+    if reasoning_effort and reasoning_effort.strip():
+        student_entry["reasoning-effort"] = reasoning_effort.strip()
     if ple_io and ple_io.strip().lower() not in ("none", "auto", "off"):
         student_entry["ple-io"] = ple_io.strip()
     if spec > 0 and drafter and drafter.strip().lower() not in ("none", "auto"):
@@ -209,6 +213,8 @@ def prepare(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int | None, typer.Option("--port", min=1, max=65535)] = None,
     ple_io: Annotated[str, typer.Option("--ple-io", help="PLE I/O mode (`direct`, or `none` to omit for non-PLE models).")] = "direct",
+    vision: Annotated[str, typer.Option("--vision", help="Basalt vision mode (`off` or `dynamic`).")] = "off",
+    reasoning_effort: Annotated[str | None, typer.Option("--reasoning-effort", help="Optional fixed model reasoning-effort (e.g. `none` for Gemma-4 judge).")] = None,
     spec: Annotated[int, typer.Option("--spec", min=0, help="Speculative draft window (0=off for max batch throughput; 8=DFlash 2; 16=native).")] = 0,
     drafter: Annotated[str, typer.Option("--drafter", help="Drafter type when --spec > 0 (`dflash2`, `mtp`, or `auto`/`none` to use pack default).")] = "dflash2",
     with_teacher: Annotated[bool, typer.Option("--with-teacher", help="Include Gemma-4 teacher in same Basalt router config.")] = False,
@@ -437,6 +443,8 @@ def prepare(
         gpu=eff_gpu,
         host=host,
         port=eff_port,
+        vision=vision,
+        reasoning_effort=reasoning_effort,
         ple_io=ple_io,
         spec=spec,
         drafter=drafter,

@@ -1725,6 +1725,13 @@ def run(
     def _exec_worker(tid: str, nid: str) -> tuple[str, int, float]:
         t = tasks[tid]
         node = nodes[nid]
+        if not dry_run and t.role == "teacher" and resolve_node_transport(node)[0] == "ssh":
+            try:
+                from refinedml.result_sync import push_tag_inputs_to_remote
+
+                push_tag_inputs_to_remote(cfg, node_id=nid, tag=tag, emit=lambda msg: typer.echo(msg))
+            except Exception as exc:
+                typer.echo(f"[sync-inputs] WARN pre-dispatch push for `{tid}` -> `{nid}` failed: {exc}", err=True)
         node_vars = node_runtime_vars(node, variables)
         cmd_str = render_task_cmd(t, node, variables)
         env_extra = {ek: _format_cmd(ev, node_vars) for ek, ev in t.env.items()}
@@ -1936,9 +1943,9 @@ def run(
                                 state.makespan_min = new_ms
                         state.updated_utc = _utc_now()
                         sp.write_text(state.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
-                    # Lossless result collection: whenever a remote SSH eval/gate task completes (including allow_fail
-                    # benchmark gates), pull its tag/run-scoped rows & files back before dependent local tasks dispatch.
-                    if not dry_run and (rc == 0 or tasks[tid].allow_fail) and tid in tasks and tasks[tid].role in ("eval", "gate"):
+                    # Lossless result collection: whenever a remote SSH eval/gate/teacher task completes (including
+                    # allow_fail benchmark gates), pull its tag/run-scoped rows & files back before dependent tasks dispatch.
+                    if not dry_run and (rc == 0 or tasks[tid].allow_fail) and tid in tasks and tasks[tid].role in ("eval", "gate", "teacher"):
                         done_node = sl.node_id
                         if done_node in nodes and resolve_node_transport(nodes[done_node])[0] == "ssh":
                             try:

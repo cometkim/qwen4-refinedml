@@ -24,12 +24,16 @@ def test_external_benchmarks_only_land_where_they_are_checked_out() -> None:
         assert sorted(n.id for n in eligible_nodes(env["tasks"][tid], nodes)) == ["rtx5090", "spark"], tid
 
 
-def test_judging_and_metricx_never_land_on_the_training_host() -> None:
+def test_distributed_teacher_and_metricx_placement() -> None:
     env = _tasks()
     nodes = env["nodes"]
-    assert "teacher" not in nodes["spark"].capabilities
+    # Gemma-4 teacher pack is provisioned on both hosts so split judging distributes across Spark & RTX 5090.
+    assert "teacher" in nodes["spark"].capabilities
+    assert "teacher" in nodes["rtx5090"].capabilities
+    for tid in ("teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b"):
+        assert sorted(n.id for n in eligible_nodes(env["tasks"][tid], nodes)) == ["rtx5090", "spark"], tid
+    # MetricX-24 QE stays on the controller host only.
     assert "metricx" not in nodes["spark"].capabilities
-    assert [n.id for n in eligible_nodes(env["tasks"]["teacher-judge-eye"], nodes)] == ["rtx5090"]
     assert [n.id for n in eligible_nodes(env["tasks"]["eval-qe"], nodes)] == ["rtx5090"]
 
 

@@ -1630,9 +1630,35 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
             f"judge:{jg_c}/146 eye:{sp_c}/300 meme:{1200 if mm_done else mm_n}/1200",
             elapsed_min=te_el,
         )
+        if jg_n > 0:
+            out["teacher-judge"] = _entry(jg_c, 146, f"judge:{jg_c}/146")
+        if sp_n > 0:
+            out["teacher-eye"] = _entry(sp_c, 300, f"eye:{sp_c}/300")
+    # Sharded MEME-1200 teacher judge progress (`teacher-meme-a` 1/2, `teacher-meme-b` 2/2)
+    te_nd_sh = tag if tag.endswith("-nd") else f"{tag}-nd"
+    mm_sh_dir = ev_dir.parent / "ibench" / "meme" / f"judge.{te_nd_sh}"
+    mm_all_done = (mm_sh_dir / "eval_summary.json").is_file()
+    for tid_sh, sh_lbl in (("teacher-meme-a", "s1of2"), ("teacher-meme-b", "s2of2")):
+        sh_done = mm_all_done or (mm_sh_dir / f"_{sh_lbl}" / "eval_summary.json").is_file()
+        sh_cache = mm_sh_dir / f"judge_cache.{sh_lbl}.jsonl"
+        sh_n = 0
+        if sh_done:
+            sh_n = 600
+        elif sh_cache.is_file():
+            try:
+                with sh_cache.open("r", encoding="utf-8", errors="replace") as fh:
+                    sh_n = min(599, sum(1 for ln in fh if ln.strip()))
+            except OSError:
+                sh_n = 0
+        if sh_n > 0:
+            out[tid_sh] = _entry(sh_n, 600, f"meme-{sh_lbl[-4:]}:{sh_n}/600")
 
     score_marker = ev_dir / f"scorecard-{tag}.done"
-    upstream_done = all(
+    teacher_ok = (out.get("teacher-judge-eye") or {}).get("status") == "done" or all(
+        (out.get(k) or {}).get("status") == "done"
+        for k in ("teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b")
+    )
+    upstream_done = teacher_ok and all(
         (out.get(k) or {}).get("status") == "done"
         for k in (
             "eval-core-s0",
@@ -1642,7 +1668,6 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
             "eval-jaclean-pp15",
             "eval-jaclean-pp0",
             "eval-code-mmlu",
-            "teacher-judge-eye",
         )
     )
     if upstream_done and score_marker.is_file():
@@ -1687,6 +1712,11 @@ def detect_remote_eval_progress(
             f"echo cotstress $(n runs/eval/runs_cotstress.jsonl '{needle}'); "
             f"echo qe $(n runs/eval/qe.jsonl '{needle}'); "
             f"echo spans $(n runs/eval/spans.jsonl '{needle}'); "
+            f"echo judge $(n runs/eval/judge.json '\"{tag}\":'); "
+            f"echo meme_ja $(wc -l < runs/ibench/meme/judge.{nd}/judge_cache.s1of2.jsonl 2>/dev/null || echo 0); "
+            f"echo meme_jb $(wc -l < runs/ibench/meme/judge.{nd}/judge_cache.s2of2.jsonl 2>/dev/null || echo 0); "
+            f"echo meme_ja_done $([ -f runs/ibench/meme/judge.{nd}/_s1of2/eval_summary.json ] && echo 1 || echo 0); "
+            f"echo meme_jb_done $([ -f runs/ibench/meme/judge.{nd}/_s2of2/eval_summary.json ] && echo 1 || echo 0); "
             f"echo ib_insttrans $(wc -l < runs/ibench/insttrans/pred.{nd}.jsonl 2>/dev/null || echo 0); "
             f"echo ib_meme $(wc -l < runs/ibench/meme/pred.{nd}.jsonl 2>/dev/null || echo 0); "
             f"echo ib_sandglass $(wc -l < runs/ibench/sandglass/pred.{nd}.jsonl 2>/dev/null || echo 0); "
@@ -1765,6 +1795,19 @@ def detect_remote_eval_progress(
         out_prog["eval-extra-stress"] = ent
     if counts.get("qe", 0) > 0:
         out_prog["eval-qe"] = _ent(counts["qe"], 264, f"{counts['qe']}/264")
+    if counts.get("judge", 0) > 0:
+        jg_r = min(146, counts["judge"])
+        out_prog["teacher-judge"] = _ent(jg_r, 146, f"judge:{jg_r}/146")
+    if counts.get("spans", 0) > 0:
+        sp_r = min(300, counts["spans"])
+        out_prog["teacher-eye"] = _ent(sp_r, 300, f"eye:{sp_r}/300")
+    for tid_sh, k_cnt, k_done, lbl_sh in (
+        ("teacher-meme-a", "meme_ja", "meme_ja_done", "1/2"),
+        ("teacher-meme-b", "meme_jb", "meme_jb_done", "2/2"),
+    ):
+        sh_n = 600 if counts.get(k_done, 0) > 0 else min(599, counts.get(k_cnt, 0))
+        if sh_n > 0:
+            out_prog[tid_sh] = _ent(sh_n, 600, f"meme-{lbl_sh}:{sh_n}/600")
     mm_ok = int(counts.get("rec_mmlu", 0) > 0) + int(counts.get("rec_humaneval", 0) > 0)
     if mm_ok > 0:
         out_prog["eval-code-mmlu"] = _ent(
