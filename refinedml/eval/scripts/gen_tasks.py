@@ -194,7 +194,14 @@ def lang_of(text):
         return None
     for k in ("hangul", "kana", "thai", "arabic", "devanagari", "bengali", "tamil", "cyrillic"):
         if c[k] >= 0.3 * letters:
-            return {"hangul": "ko", "kana": "ja", "thai": "th", "arabic": "ar", "devanagari": "hi", "bengali": "bn", "tamil": "ta", "cyrillic": "ru"}[k]
+            if k == "cyrillic":
+                low_c = text.casefold()
+                uk_n = sum(low_c.count(ch) for ch in "ґєїі")
+                ru_n = sum(low_c.count(ch) for ch in "ёъыэ")
+                if uk_n > 0 and uk_n >= ru_n:
+                    return "uk"
+                return "ru"
+            return {"hangul": "ko", "kana": "ja", "thai": "th", "arabic": "ar", "devanagari": "hi", "bengali": "bn", "tamil": "ta"}[k]
     if c["hanzi"] >= 0.3 * letters:
         return "ja" if c["kana"] >= 0.05 * max(1, c["hanzi"]) else "zh"
     low = " " + re.sub(r"[^\w\s]", " ", text.lower()) + " "

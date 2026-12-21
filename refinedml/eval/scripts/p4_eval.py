@@ -73,10 +73,30 @@ NL_RUN = re.compile(r"\n{12,}")
 
 
 def max_run(text, words=6):
-    """how often the most repeated run of `words` words comes in a text"""
+    """how often the most repeated run of `words` words comes in a text (plus CJK/spaceless char-window check strictly on spaceless segments)"""
     ws = (text or "").split()
-    seen = collections.Counter(" ".join(ws[i:i + words]) for i in range(max(0, len(ws) - words)))
-    return seen.most_common(1)[0][1] if seen else 0
+    word_rep = 0
+    if len(ws) >= words:
+        seen = collections.Counter(" ".join(ws[i:i + words]) for i in range(len(ws) - words + 1))
+        word_rep = seen.most_common(1)[0][1] if seen else 0
+    char_rep = 0
+    k = 16
+    segments = [re.sub(r"\s+", "", text or "")] if len(ws) < words else [w for w in ws if len(w) >= 80]
+    for seg in segments:
+        if len(seg) < 80:
+            continue
+        counts = collections.Counter()
+        last_pos = {}
+        for i in range(0, len(seg) - k + 1):
+            g = seg[i:i + k]
+            if len(set(g)) <= 3:
+                continue
+            if i - last_pos.get(g, -k) >= k:
+                counts[g] += 1
+                last_pos[g] = i
+        if counts:
+            char_rep = max(char_rep, counts.most_common(1)[0][1])
+    return max(word_rep, char_rep)
 
 
 def answer_loop_info(text, k=20, min_char_rep=8):
@@ -170,7 +190,18 @@ def score(task, d):
         elif k == "hmath":
             right = boxed_ok(text, task["ref"].get("answer") or "")
         else:
-            right = str(task["ref"]["answer"]).strip().lower() in text.strip().lower()
+            gold = str(task["ref"]["answer"]).strip().lower()
+            ans_txt = text.strip().lower()
+            if r"\boxed{" in text:
+                # Trust explicit \boxed{...} exclusively so wrong `\boxed{C}` cannot false-pass via tail mention of `B`
+                right = boxed_ok(text, task["ref"]["answer"])
+            else:
+                bnd = r"(?<!\w)" + re.escape(gold) + r"(?!\w)" if re.fullmatch(r"[\w]+", gold) and tgt not in ("ko", "ja", "zh", "th") else r"(?<![a-z0-9])" + re.escape(gold) + r"(?![a-z0-9])"
+                if len(gold) <= 2:
+                    tail = "\n".join(ans_txt.splitlines()[-3:])
+                    right = bool(re.search(bnd, tail))
+                else:
+                    right = bool(re.search(bnd, ans_txt))
         m.update(text_scores(text, tgt, None, user))
         m.update(right=bool(right), mix_think=non_english_in_think(think) > 3, **thought_scores(think, d["finish"], rtok, text))
     elif k == "batch":
@@ -288,11 +319,11 @@ def main():
     ap.add_argument("--by", default="", help="lang or case: a line a language or a kind of task, for one tag")
     a = ap.parse_args()
     tasks = {r["id"]: r for r in jsonl(os.path.join(P4, "tasks_eval.jsonl"))}
-    first = {}                                   # a run of a task under a tag counts once (a task that was in the file twice got two)
+    latest = {}                                  # keep latest ok run per (tag, id) so re-runs supersede stale entries
     for r in jsonl(a.runs):
         if r.get("ok"):
-            first.setdefault((r["tag"], r["id"]), r)
-    runs = list(first.values())
+            latest[(r["tag"], r["id"])] = r
+    runs = list(latest.values())
     tags = [t for t in a.tags.split(",") if t] or sorted({r["tag"] for r in runs})
     kinds = [k for k in a.kinds.split(",") if k]
     for tag in tags:

@@ -35,6 +35,37 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import train_lora as TL
 
 
+def mask_shared_learned_prefix(
+    c_ids: list[int],
+    c_lab: list[int],
+    r_ids: list[int],
+    r_lab: list[int],
+) -> tuple[list[int], list[int]]:
+    """Mask identical leading learned tokens shared by chosen and rejected (e.g., shared <think> on teacher-edit pairs).
+
+    Under `--avg-logp`, identical shared <think> tokens fail to cancel whenever `len(chosen) != len(rejected)`,
+    injecting a negative gradient on shared chosen <think> tokens when `len(chosen) > len(rejected)`. Masking the
+    common learned prefix for the DPO contrast term restores exact cancellation while keeping full chosen labels for
+    the optional SFT NLL anchor. Falls back to unmasked labels if masking would empty either side.
+    """
+    c_pos = [i for i, x in enumerate(c_lab) if x >= 0]
+    r_pos = [i for i, x in enumerate(r_lab) if x >= 0]
+    shared = 0
+    for cp, rp in zip(c_pos, r_pos, strict=False):
+        if c_ids[cp] == r_ids[rp] and c_lab[cp] == r_lab[rp]:
+            shared += 1
+        else:
+            break
+    if shared == 0 or shared >= len(c_pos) or shared >= len(r_pos):
+        return list(c_lab), list(r_lab)
+    c_out = list(c_lab)
+    r_out = list(r_lab)
+    for k in range(shared):
+        c_out[c_pos[k]] = -100
+        r_out[r_pos[k]] = -100
+    return c_out, r_out
+
+
 def encode_pair_side(
     tok: Any,
     prompt_turns: list[dict[str, Any]],
@@ -46,46 +77,38 @@ def encode_pair_side(
 ) -> tuple[list[int], list[int]] | None:
     """Encode (prompt_turns + one assistant side) into (input_ids, labels) with loss only on the final assistant side.
 
-    Supports both structured `{think, answer, tool_calls}` dicts (rendered via `TL.encode_conv` with `history="drop"`)
-    and raw unclosed generations `{raw_gen}` (for truncated `<think>` loops with no `</think>`).
+    Preserves prior assistant `<think>` in context (`preserve_thinking=True`) to match rollout sampling and eval
+    (TITO parity), while restricting loss strictly to the final candidate turn.
     """
     if "raw_gen" in side and side["raw_gen"] is not None:
         tool_defs = tools if isinstance(tools, list) else ([TL.WRITE] if tools else None)
-        msgs = []
-        for t in prompt_turns:
-            if t["role"] == "assistant":
-                m: dict[str, Any] = {
-                    "role": "assistant",
-                    "content": (t.get("answer") or t.get("content") or "").strip(),
-                }
-                if t.get("tool_calls"):
-                    m["tool_calls"] = [
-                        {
-                            "id": c.get("id", "call_0"),
-                            "type": "function",
-                            "function": {"name": c["name"], "arguments": dict(c["arguments"])},
-                        }
-                        for c in t["tool_calls"]
-                    ]
-                msgs.append(m)
-            elif t["role"] == "tool":
-                msgs.append(
-                    {"role": "tool", "tool_call_id": t.get("tool_call_id", "call_0"), "content": t.get("content", "")}
-                )
-            else:
-                msgs.append({"role": t["role"], "content": t.get("content", "")})
-        prompt_txt = tok.apply_chat_template(
-            msgs, tools=tool_defs, add_generation_prompt=True, tokenize=False, reasoning_effort=effort
-        )
+        preserve = effort != "off"
+        msgs, _ = TL._normalize_chat_messages(prompt_turns, effort=effort, preserve=preserve)
+        try:
+            prompt_txt = tok.apply_chat_template(
+                msgs,
+                tools=tool_defs,
+                add_generation_prompt=True,
+                tokenize=False,
+                reasoning_effort=effort,
+                preserve_thinking=preserve,
+            )
+        except TypeError:
+            prompt_txt = tok.apply_chat_template(
+                msgs, tools=tool_defs, add_generation_prompt=True, tokenize=False, reasoning_effort=effort
+            )
+        raw_txt = str(side["raw_gen"])
+        if effort != "off" and raw_txt and not raw_txt.startswith(TL.NL):
+            raw_txt = TL.NL + raw_txt
         p_ids = tok(prompt_txt, add_special_tokens=False)["input_ids"]
-        g_ids = tok(str(side["raw_gen"]), add_special_tokens=False)["input_ids"]
+        g_ids = tok(raw_txt, add_special_tokens=False)["input_ids"]
         if not g_ids or len(p_ids) + len(g_ids) > max_len:
             return None
         ids = p_ids + g_ids
         labels = [-100] * len(p_ids) + g_ids
         return ids, labels
 
-    # Structured assistant turn: use TL.encode_conv with history="drop" so only the final side is learned
+    # Structured assistant turn: preserve prior <think> in context, learn only the final candidate turn.
     ass_turn: dict[str, Any] = {
         "role": "assistant",
         "think": side.get("think") or "",
@@ -97,6 +120,7 @@ def encode_pair_side(
         "effort": effort,
         "tools": tools,
         "history": "drop",
+        "preserve_thinking": effort != "off",
         "turns": [*prompt_turns, ass_turn],
     }
     return TL.encode_conv(tok, conv_ex, max_len)
@@ -138,8 +162,13 @@ def sequence_logp(
     device: str,
     head_chunk: int = 512,
     avg_logp: bool = True,
+    dpo_labels: list[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute (score_logp, avg_logp) over learned positions of one sequence using chunked lm_head."""
+    """Compute (score_logp, full_avg_logp) over learned positions of one sequence using chunked lm_head.
+
+    When `dpo_labels` is provided (e.g., shared-<think>-prefix masked under `--avg-logp`), `score_logp` is computed
+    strictly over `dpo_labels != -100` while `full_avg_logp` still averages over all `labels != -100` for the SFT anchor.
+    """
     from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
 
     inp = torch.tensor([ids], dtype=torch.long, device=device)
@@ -149,25 +178,37 @@ def sequence_logp(
     hidden = inner.model(input_ids=inp).last_hidden_state
     states = hidden[:, :-1][take]
     want = lab[:, 1:][take]
-    n_tok = max(1, int(want.numel()))
+    n_tok = int(want.numel())
+    if n_tok == 0:
+        raise ValueError("sequence_logp: zero learned tokens")
 
     def piece(s: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         logits = inner.lm_head(s).float()
-        return -F.cross_entropy(logits, y, reduction="sum")
+        return -F.cross_entropy(logits, y, reduction="none")
 
     if not head_chunk or states.shape[0] <= head_chunk:
-        total_lp = piece(states, want)
+        tok_lp = piece(states, want)
     elif not torch.is_grad_enabled():
-        total_lp = sum(
-            piece(states[i : i + head_chunk], want[i : i + head_chunk]) for i in range(0, states.shape[0], head_chunk)
+        tok_lp = torch.cat(
+            [piece(states[i : i + head_chunk], want[i : i + head_chunk]) for i in range(0, states.shape[0], head_chunk)]
         )
     else:
-        total_lp = sum(
-            checkpoint(piece, states[i : i + head_chunk], want[i : i + head_chunk], use_reentrant=False)
-            for i in range(0, states.shape[0], head_chunk)
+        tok_lp = torch.cat(
+            [
+                checkpoint(piece, states[i : i + head_chunk], want[i : i + head_chunk], use_reentrant=False)
+                for i in range(0, states.shape[0], head_chunk)
+            ]
         )
-    avg_lp = total_lp / float(n_tok)
-    return (avg_lp if avg_logp else total_lp), avg_lp
+    full_avg_lp = tok_lp.sum() / float(n_tok)
+    if dpo_labels is not None:
+        dlab = torch.tensor([dpo_labels], dtype=torch.long, device=device)
+        d_keep = (dlab[:, 1:] != -100)[take]
+        if int(d_keep.sum().item()) == 0:
+            raise ValueError("sequence_logp: zero learned tokens after shared-prefix mask")
+        d_lp = tok_lp[d_keep]
+        d_score = d_lp.mean() if avg_logp else d_lp.sum()
+        return d_score, full_avg_lp
+    return (full_avg_lp if avg_logp else tok_lp.sum()), full_avg_lp
 
 
 def main() -> None:
@@ -267,7 +308,12 @@ def main() -> None:
         if ch is None or rj is None:
             dropped += 1
             continue
-        pairs_enc.append({"id": r["id"], "group": r.get("group", "dpo"), "c": ch, "r": rj})
+        c_dpo_lab, r_dpo_lab = (
+            mask_shared_learned_prefix(ch[0], ch[1], rj[0], rj[1]) if a.avg_logp else (ch[1], rj[1])
+        )
+        pairs_enc.append(
+            {"id": r["id"], "group": r.get("group", "dpo"), "c": ch, "r": rj, "c_dpo_lab": c_dpo_lab, "r_dpo_lab": r_dpo_lab}
+        )
 
     print(
         f"[dpo] Loaded {len(pairs_enc)} pairs ({dropped} dropped > max_len {a.max_len}); "
@@ -293,7 +339,7 @@ def main() -> None:
         # the same edit Stage 1 trained under, before the adapter goes on (the reference model is this edited model)
         from refinedml.train.static_edit import apply_static_edit, load_edit
 
-        print("[dpo] the static edit %s: %d matrices scaled" % (a.static_edit, apply_static_edit(model, load_edit(a.static_edit))), flush=True)
+        print(f"[dpo] the static edit {a.static_edit}: {apply_static_edit(model, load_edit(a.static_edit))} matrices scaled", flush=True)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.enable_input_require_grads()
 
@@ -305,7 +351,7 @@ def main() -> None:
         LoraConfig(
             r=rank,
             lora_alpha=alpha,
-            lora_dropout=0.05,
+            lora_dropout=0.0,
             bias="none",
             task_type="CAUSAL_LM",
             use_rslora=rslora,
@@ -339,9 +385,10 @@ def main() -> None:
         flush=True,
     )
     model.print_trainable_parameters()
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+
     from refinedml.train.adamw_bf16 import AdamWBF16, clip_and_step
     from refinedml.train.triton_kernels import enable_blackwell_fusions, warmup_fla_causal_conv1d
-    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
 
     q4m.Qwen4MoeTextExperts.live_rows = None
     if a.triton_grouped_mm is not None:
@@ -353,17 +400,36 @@ def main() -> None:
             print(f"[dpo] fla_causal_conv1d: warmed up in "
                   f"{warmup_fla_causal_conv1d(a.device, next(inner.parameters()).dtype):.1f}s", flush=True)
 
-    # Step 1: Precompute exact Stage-1 reference logps once (no grad, fast, zero extra VRAM!)
+    rtr_set = {id(p) for p in router_params}
+    if a.lora_dtype == "bf16":
+        with torch.no_grad():
+            for p in model.parameters():
+                if p.requires_grad and id(p) not in rtr_set and p.dtype != torch.bfloat16:
+                    p.data = p.data.to(torch.bfloat16)
+
+    # Step 1: Precompute exact Stage-1 reference logps once (in the exact same dtype & dropout=0 as policy!)
     t_ref = time.time()
     model.eval()
     ref_cache: list[tuple[float, float]] = []
     with torch.no_grad():
         for idx, p in enumerate(pairs_enc):
             rc_lp, _ = sequence_logp(
-                inner, p["c"][0], p["c"][1], device=a.device, head_chunk=a.head_chunk, avg_logp=a.avg_logp
+                inner,
+                p["c"][0],
+                p["c"][1],
+                device=a.device,
+                head_chunk=a.head_chunk,
+                avg_logp=a.avg_logp,
+                dpo_labels=p["c_dpo_lab"],
             )
             rr_lp, _ = sequence_logp(
-                inner, p["r"][0], p["r"][1], device=a.device, head_chunk=a.head_chunk, avg_logp=a.avg_logp
+                inner,
+                p["r"][0],
+                p["r"][1],
+                device=a.device,
+                head_chunk=a.head_chunk,
+                avg_logp=a.avg_logp,
+                dpo_labels=p["r_dpo_lab"],
             )
             ref_cache.append((float(rc_lp), float(rr_lp)))
             if (idx + 1) % 50 == 0 or idx + 1 == len(pairs_enc):
@@ -374,12 +440,6 @@ def main() -> None:
     torch.cuda.empty_cache()
 
     # Step 2: DPO optimization
-    rtr_set = {id(p) for p in router_params}
-    if a.lora_dtype == "bf16":
-        with torch.no_grad():
-            for p in model.parameters():
-                if p.requires_grad and id(p) not in rtr_set and p.dtype != torch.bfloat16:
-                    p.data = p.data.to(torch.bfloat16)
     base_named = [(n, p) for n, p in model.named_parameters() if p.requires_grad and id(p) not in rtr_set]
     rtr_named = [(f"router_lora.{i}", p) for i, p in enumerate(router_params)]
     base_params = [p for _, p in base_named]
@@ -436,12 +496,25 @@ def main() -> None:
             for idx in batch_idx:
                 p = pairs_enc[idx]
                 rc_val, rr_val = ref_cache[idx]
+                grad_snap = [None if prm.grad is None else prm.grad.detach().clone() for prm in params]
                 try:
                     pc_lp, pc_avg = sequence_logp(
-                        inner, p["c"][0], p["c"][1], device=a.device, head_chunk=a.head_chunk, avg_logp=a.avg_logp
+                        inner,
+                        p["c"][0],
+                        p["c"][1],
+                        device=a.device,
+                        head_chunk=a.head_chunk,
+                        avg_logp=a.avg_logp,
+                        dpo_labels=p["c_dpo_lab"],
                     )
                     pr_lp, _ = sequence_logp(
-                        inner, p["r"][0], p["r"][1], device=a.device, head_chunk=a.head_chunk, avg_logp=a.avg_logp
+                        inner,
+                        p["r"][0],
+                        p["r"][1],
+                        device=a.device,
+                        head_chunk=a.head_chunk,
+                        avg_logp=a.avg_logp,
+                        dpo_labels=p["r_dpo_lab"],
                     )
                     rc_t = torch.tensor(rc_val, device=pc_lp.device, dtype=pc_lp.dtype)
                     rr_t = torch.tensor(rr_val, device=pr_lp.device, dtype=pr_lp.dtype)
@@ -456,13 +529,22 @@ def main() -> None:
                     acc_stats["tok"] += len(p["c"][0]) + len(p["r"][0])
                     valid += 1
                 except torch.cuda.OutOfMemoryError:
-                    print(f"[dpo] OOM on pair {p['id']}, skipping", flush=True)
+                    print(f"[dpo] OOM on pair {p['id']}, rolling back partial grads & skipping", flush=True)
+                    for prm, g_old in zip(params, grad_snap, strict=True):
+                        prm.grad = g_old
                     gc.collect()
                     torch.cuda.empty_cache()
+                finally:
+                    del grad_snap
             if valid:
+                if valid < len(batch_idx):
+                    rescale = float(len(batch_idx)) / float(valid)
+                    for prm in params:
+                        if prm.grad is not None:
+                            prm.grad.mul_(rescale)
                 clip_and_step(opt, params, 1.0)
                 sched.step()
-                opt.zero_grad(set_to_none=True)
+            opt.zero_grad(set_to_none=True)
             step += 1
             if step % a.log_every == 0 or step == 1 or a.bench:
                 n = max(1, acc_stats["n"])

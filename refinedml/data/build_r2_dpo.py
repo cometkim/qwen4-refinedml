@@ -1084,8 +1084,8 @@ def audit_pairs(pairs: list[dict[str, Any]], prompts: list[dict[str, Any]] | Non
         # An explicit non-thinking pair (`off`) may carry no reasoning on either side.
         if effort in ("medium", "high", "xhigh") and not ch_think.strip():
             problems.append(f"{pid}: chosen think is empty")
-        # `-onpolicy`, `-rulesplit`, `-<pool>neg` / `-<pool>pos`, optionally with a `2..n` ordinal for extra contrasts.
-        base_id = re.sub(r"-(?:onpolicy|rulesplit|[a-z0-9]+(?:neg|pos))\d*$", "", pid)
+        # `-onpolicy`, `-rulesplit`, `-dualjudge`, `-writeedit`, `-<pool>neg` / `-<pool>pos`, optionally with `2..n` ordinal.
+        base_id = re.sub(r"-(?:onpolicy|rulesplit|dualjudge|writeedit|[a-z0-9]+(?:neg|pos))\d*$", "", pid)
         p = prompt_by_id.get(base_id)
         if p is not None:
             chosen_roll = {
@@ -1097,22 +1097,20 @@ def audit_pairs(pairs: list[dict[str, Any]], prompts: list[dict[str, Any]] | Non
             ok_ch, why_ch = rule_gate_check(p, chosen_roll)
             if not ok_ch:
                 problems.append(f"{pid}: chosen fails the rule gate: {why_ch}")
-            meta = pair.get("meta") or {}
-            rr = meta.get("rule_reasons_rejected")
-            if rr is None:
-                if "raw_gen" in rj:
-                    rj_roll = {"think": rj.get("raw_gen") or "", "answer": "", "tool_calls": [], "finish": "length"}
-                else:
-                    rj_roll = {
-                        "think": rj.get("think") or "",
-                        "answer": rj.get("answer") or "",
-                        "tool_calls": rj.get("tool_calls") or [],
-                        "finish": "tool_calls" if rj.get("tool_calls") else "stop",
-                    }
-                ok_rj, _why_rj = rule_gate_check(p, rj_roll)
+            # Always re-run rule_gate_check on rejected (never trust stale meta['rule_reasons_rejected'])!
+            if "raw_gen" in rj:
+                rj_roll = {"think": rj.get("raw_gen") or "", "answer": "", "tool_calls": [], "finish": "length"}
             else:
-                ok_rj, _why_rj = (not rr), list(rr)
-            if ok_rj:
+                rj_roll = {
+                    "think": rj.get("think") or "",
+                    "answer": rj.get("answer") or "",
+                    "tool_calls": rj.get("tool_calls") or [],
+                    "finish": "tool_calls" if rj.get("tool_calls") else "stop",
+                }
+            ok_rj, _why_rj = rule_gate_check(p, rj_roll)
+            # Only require rejected to fail deterministic rule_gate_check on non-dualjudge pairs (Gemma-4 edit pairs
+            # intentionally contrast a rule-passing fluency-improved chosen against a rule-passing rougher rejected).
+            if ok_rj and not re.search(r"-(?:dualjudge|writeedit)\d*$", pid):
                 problems.append(f"{pid}: rejected also passes the rule gate")
     return problems
 
