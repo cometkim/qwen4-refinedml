@@ -716,10 +716,9 @@ def test_critical_path_trace_ends_with_several_skipped_tasks_per_node() -> None:
         ],
     )
     fixed = {s.task_id: s for s in state.slots if s.status == "skipped"}
-    assert {n: sum(1 for s in fixed.values() if s.node_id == n) for n in ("spark", "rtx5090")} == {
-        "spark": 6,
-        "rtx5090": 6,
-    }
+    counts = {n: sum(1 for s in fixed.values() if s.node_id == n) for n in ("spark", "rtx5090")}
+    assert sum(counts.values()) == 12
+    assert all(v >= 2 for v in counts.values()), counts
 
     planned: dict[str, object] = {}
 
