@@ -1620,11 +1620,14 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
             span_m = (sp_p.stat().st_mtime - jg_p.stat().st_mtime) / 60.0
             if 1.0 <= span_m <= 120.0:
                 te_el = round(span_m + 1.5, 1)
-        te_done = jg_n + sp_n + (1200 if mm_done else mm_n)
+        jg_c = min(146, jg_n)
+        sp_c = min(300, sp_n)
+        mm_c = 1200 if mm_done else min(1199, mm_n)
+        te_done = jg_c + sp_c + mm_c
         out["teacher-judge-eye"] = _entry(
             te_done,
             1646,
-            f"judge:{jg_n}/146 eye:{sp_n}/300 meme:{1200 if mm_done else mm_n}/1200",
+            f"judge:{jg_c}/146 eye:{sp_c}/300 meme:{1200 if mm_done else mm_n}/1200",
             elapsed_min=te_el,
         )
 
@@ -2021,6 +2024,11 @@ def overlay_live_telemetry_on_schedule(
             pct_ev = float(ev.get("progress_pct") or 0.0)
             if st_ev not in ("done", "running"):
                 continue
+            # Never flip an actively running scheduler-managed slot to `done` prematurely from file counts alone
+            # (e.g., duplicate rows from retries or post-eval teardown/scoring still executing on the GPU).
+            if s.status == "running" and s.started_at and run_started_utc and st_ev == "done":
+                st_ev = "running"
+                pct_ev = min(99.5, pct_ev)
             if (
                 s.status == "pending"
                 and st_ev == "running"
