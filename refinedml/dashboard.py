@@ -2008,6 +2008,18 @@ def overlay_live_telemetry_on_schedule(
             pct_ev = float(ev.get("progress_pct") or 0.0)
             if st_ev not in ("done", "running"):
                 continue
+            if (
+                s.status == "pending"
+                and st_ev == "running"
+                and run_started_utc
+                and any(
+                    o.task_id != s.task_id and o.node_id == s.node_id and o.status == "running" and o.started_at
+                    for o in slots
+                )
+            ):
+                # Leftover partial artifacts from an earlier failed/retried attempt must not mark a pending slot
+                # as running while the live scheduler is actively running a different task on the same node.
+                continue
             for anc in _ancestor_ids(cfg, s.task_id):
                 if anc in slot_map and slot_map[anc].status == "pending":
                     slot_map[anc].status = "done"
