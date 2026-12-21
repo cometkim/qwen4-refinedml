@@ -847,8 +847,9 @@ def test_rolling_pending_plan_locks_started_tasks_and_clamps_outliers() -> None:
             assert os_["planned_end_min"] - os_["planned_start_min"] == pytest.approx(os_["est_min"], abs=0.05)
             assert os_["planned_node_id"] == os_["node_id"]
 
-    # Early-finish non-overlap invariant: if a running task projects finishing much earlier than its locked plan,
-    # downstream pending tasks' PLAN bars must NEVER overlap the running task's locked PLAN bar on the same node!
+    # Early-finish calibration invariant: if a running task projects finishing much earlier than its locked plan,
+    # it keeps its locked baseline (for step-pace delta), while downstream pending tasks pull their calibrated PLAN
+    # windows directly forward to match LIVE (`planned_start_min == start_min`) without overlapping each other!
     pf_b = next(s for s in st1.slots if s.task_id == "eval-pfgen-b").model_copy(deep=True)
     pf_b.status = "running"
     pf_b.start_min = 100.0
@@ -858,11 +859,20 @@ def test_rolling_pending_plan_locks_started_tasks_and_clamps_outliers() -> None:
     pf_b.planned_end_min = 120.0
     pf_b.planned_node_id = pf_b.node_id
     early_slots, _ = compute_schedule(cfg, optimize=True, fixed_slots={pf_b.task_id: pf_b}, now_min=102.0)
-    on_same = sorted(
-        (s for s in early_slots if (s.planned_node_id or s.node_id) == pf_b.node_id),
+    early_by_id = {s.task_id: s for s in early_slots}
+    assert early_by_id[pf_b.task_id].planned_end_min == pytest.approx(120.0, abs=0.05)
+    assert early_by_id[pf_b.task_id].live_delta_min == pytest.approx(-14.0, abs=0.1)
+    pending_early = [s for s in early_slots if s.status == "pending"]
+    assert pending_early
+    for ps in pending_early:
+        assert ps.planned_start_min == pytest.approx(ps.start_min, abs=0.02)
+        assert ps.planned_end_min == pytest.approx(ps.end_min, abs=0.02)
+    on_same_pending = sorted(
+        (s for s in pending_early if (s.planned_node_id or s.node_id) == pf_b.node_id),
         key=lambda x: (x.planned_start_min or 0.0, x.planned_end_min or 0.0),
     )
-    for prev_s, next_s in itertools.pairwise(on_same):
+    assert on_same_pending and (on_same_pending[0].planned_start_min or 0.0) <= 106.5
+    for prev_s, next_s in itertools.pairwise(on_same_pending):
         assert (next_s.planned_start_min or 0.0) >= (prev_s.planned_end_min or 0.0) - 0.02
 
 

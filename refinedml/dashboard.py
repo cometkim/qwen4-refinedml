@@ -3805,6 +3805,7 @@ _WEB_HTML = """<!DOCTYPE html>
   .gantt-plan { position: absolute; top: 2px; bottom: 2px; border-radius: 4px; font-size: 0.66rem; color: var(--muted);
                 border: 1.5px dashed var(--muted); background: rgba(148,163,184,0.14); z-index: 1;
                 display: flex; align-items: center; overflow: hidden; white-space: nowrap; box-sizing: border-box; }
+  .gantt-plan.clipped { border-right: 2px solid var(--ok); border-top-right-radius: 1px; border-bottom-right-radius: 1px; }
   .gantt-plan.replan { border-color: var(--accent); color: var(--accent); background: var(--surface); z-index: 2; opacity: 0.92; }
   .gantt-plan .plbl { padding: 0 5px; overflow: hidden; text-overflow: ellipsis; }
   .gantt-slot { position: absolute; top: 3px; bottom: 3px; border-radius: 5px; font-size: 0.75rem; font-weight: 500;
@@ -3824,6 +3825,7 @@ _WEB_HTML = """<!DOCTYPE html>
   .gantt-early { position: absolute; bottom: 0; height: 3px; border-radius: 2px; z-index: 4; pointer-events: none;
                  background: repeating-linear-gradient(90deg, var(--ok) 0 4px, rgba(22,163,74,0.30) 4px 8px); }
   .gantt-plan-end { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1.5px dashed var(--muted); z-index: 4; pointer-events: none; opacity: 0.85; }
+  .gantt-plan-end.early { border-left-color: var(--ok); }
   .gantt-now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--bad); z-index: 5; pointer-events: none; }
   .legend { display: flex; gap: 10px 14px; flex-wrap: wrap; font-size: 0.76rem; color: var(--muted); margin: 6px 0 10px; }
   .lg-sw { display: inline-block; width: 12px; height: 10px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
@@ -4373,7 +4375,9 @@ async function refresh() {
     const segNodeIds = d.schedule.slots.flatMap(s => (s.segments && s.segments.length ? s.segments.map(g => g.node_id) : [s.node_id]));
     const extraIds = [...new Set(segNodeIds.filter(id => !activeIds.includes(id)))].sort();
     const allNodeIds = [...activeIds, ...extraIds];
-    // Pre-pack single-lane PLAN windows BEFORE sizing `span` so shifted PLAN bars never overflow 100% and collapse to 6px pills.
+    // Align single-lane PLAN boxes honestly: when a locked (done/running) task finishes or projects earlier than its
+    // launch baseline, CLIP its visual right edge at the next task's start instead of shoving calibrated pending bars
+    // far to the right (the green `Saved early` strip below already visualizes the saved slack).
     const packedPlansByNode = {};
     let maxPackedPlanEnd = 1;
     allNodeIds.forEach(nid => {
@@ -4381,21 +4385,43 @@ async function refresh() {
       const singleLane = !nodeCfg || (nodeCfg.max_concurrent ?? 1) <= 1;
       const pNsSorted = d.schedule.slots
         .filter(s => (s.planned_node_id || s.node_id) === nid)
-        .sort((a, b) => ((a.planned_start_min ?? a.start_min) - (b.planned_start_min ?? b.start_min)) || (a.start_min - b.start_min));
-      let planCursor = 0;
-      packedPlansByNode[nid] = pNsSorted.map(s => {
-        const rawPs = s.planned_start_min ?? s.start_min;
-        const rawPe = s.planned_end_min ?? s.end_min;
-        const pDur = Math.max(0.5, rawPe - rawPs);
-        const ps = singleLane ? Math.max(rawPs, planCursor) : rawPs;
-        const pe = ps + pDur;
-        if (singleLane) planCursor = pe;
-        if (pe > maxPackedPlanEnd) maxPackedPlanEnd = pe;
-        return {slot: s, ps, pe, pDur};
+        .sort((a, b) => {
+          const ap = a.planned_start_min ?? a.start_min;
+          const bp = b.planned_start_min ?? b.start_min;
+          if (Math.abs(ap - bp) > 0.01) return ap - bp;
+          const aPend = a.status === 'pending' ? 1 : 0;
+          const bPend = b.status === 'pending' ? 1 : 0;
+          if (aPend !== bPend) return aPend - bPend;
+          return a.start_min - b.start_min;
+        });
+      const items = pNsSorted.map(s => {
+        const ps = s.planned_start_min ?? s.start_min;
+        const origPe = s.planned_end_min ?? s.end_min;
+        const pDur = Math.max(0.5, origPe - ps);
+        return {slot: s, ps, visPe: origPe, origPe, pDur, clipped: false};
       });
+      if (singleLane) {
+        for (let i = 0; i < items.length; i++) {
+          const cur = items[i];
+          const nxt = items[i + 1];
+          if (nxt && cur.visPe > nxt.ps + 0.01) {
+            if (cur.slot.status !== 'pending') {
+              cur.visPe = Math.max(cur.ps, nxt.ps);
+              cur.clipped = true;
+            } else {
+              nxt.ps = cur.visPe;
+              nxt.visPe = nxt.ps + nxt.pDur;
+            }
+          }
+          if (cur.visPe > maxPackedPlanEnd) maxPackedPlanEnd = cur.visPe;
+        }
+      } else {
+        items.forEach(it => { if (it.visPe > maxPackedPlanEnd) maxPackedPlanEnd = it.visPe; });
+      }
+      packedPlansByNode[nid] = items;
     });
     const maxSlotEnd = d.schedule.slots.reduce((m, s) => {
-      const pe = s.planned_end_min ?? s.end_min;
+      const pe = s.status === 'pending' ? (s.planned_end_min ?? s.end_min) : s.end_min;
       const se = (s.segments && s.segments.length) ? Math.max(...s.segments.map(g => g.end_min)) : s.end_min;
       return Math.max(m, pe, se);
     }, 1);
@@ -4424,8 +4450,8 @@ async function refresh() {
     const nowLine = nowMin != null && nowMin > 0
       ? `<div class="gantt-now" style="left:${Math.min(99.6, (nowMin / span) * 100).toFixed(2)}%;" title="NOW: ${nowMin.toFixed(1)}m"></div>`
       : '';
-    const planEndLine = liveMs > planMs + 1.0
-      ? `<div class="gantt-plan-end" style="left:${Math.min(99.2, (planMs / span) * 100).toFixed(2)}%;" title="Planned makespan: ${planMs.toFixed(1)}m (live ${liveMs.toFixed(1)}m)"></div>`
+    const planEndLine = Math.abs(liveMs - planMs) > 1.0
+      ? `<div class="gantt-plan-end${liveMs < planMs ? ' early' : ''}" style="left:${Math.min(99.2, (planMs / span) * 100).toFixed(2)}%;" title="Launch plan makespan: ${planMs.toFixed(1)}m (live ${liveMs.toFixed(1)}m, ${(liveMs - planMs) >= 0 ? '+' : ''}${(liveMs - planMs).toFixed(1)}m)"></div>`
       : '';
     const ganttScroll = document.getElementById('gantt-scroll');
     const prevScroll = ganttScroll ? ganttScroll.scrollLeft : 0;
@@ -4438,13 +4464,16 @@ async function refresh() {
         return segs.filter(x => x.seg.node_id === nid);
       });
       const busy = laneItems.reduce((a, x) => a + (x.seg.end_min - x.seg.start_min), 0);
-      const planGhosts = (packedPlansByNode[nid] || []).map(({slot: s, ps, pe, pDur}) => {
+      const planGhosts = (packedPlansByNode[nid] || []).map(({slot: s, ps, visPe, origPe, pDur, clipped}) => {
         const left = (ps / span) * 100;
-        const wPct = Math.min(((pe - ps) / span) * 100, Math.max(0, 100 - left));
+        const wPct = Math.min(Math.max(0, ((visPe - ps) / span) * 100), Math.max(0, 100 - left));
+        if (clipped && wPct < 0.15) return '';
         const isPending = s.status === 'pending';
-        const pCls = isPending ? 'gantt-plan replan' : 'gantt-plan';
+        const pCls = isPending ? 'gantt-plan replan' : (clipped ? 'gantt-plan clipped' : 'gantt-plan');
         const pKind = isPending ? 'Calibrated plan' : 'Locked plan';
-        return `<div class="${pCls}" style="left:${left.toFixed(3)}%;width:max(6px, calc(${wPct.toFixed(3)}% - 2px));" title="${pKind} ${esc(s.task_id)}: ${ps.toFixed(1)}->${pe.toFixed(1)}m (${pDur.toFixed(1)}m)"><span class="plbl">${esc(s.task_id)}</span></div>`;
+        const wStyle = clipped ? `calc(${wPct.toFixed(3)}% - 2px)` : `max(6px, calc(${wPct.toFixed(3)}% - 2px))`;
+        const clipNote = clipped ? ` · ahead of plan (-${(origPe - visPe).toFixed(1)}m, clipped at ${visPe.toFixed(1)}m)` : '';
+        return `<div class="${pCls}" style="left:${left.toFixed(3)}%;width:${wStyle};" title="${pKind} ${esc(s.task_id)}: ${ps.toFixed(1)}->${origPe.toFixed(1)}m (${pDur.toFixed(1)}m)${clipNote}"><span class="plbl">${esc(s.task_id)}</span></div>`;
       }).join('');
       const bars = laneItems.map(({slot: s, seg, segIdx, segCount}) => {
         const left = (seg.start_min / span) * 100;
