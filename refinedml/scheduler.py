@@ -282,9 +282,14 @@ def load_empirical_speed_scales(
                 prior = rec.est_min
             if prior <= 0.1:
                 continue
+            # Idempotent `data` tasks (e.g. cached `--ensure` fast-passes) and tiny `io_cpu` checks must NEVER
+            # contaminate GPU inference (`compute_heavy`/`memory_heavy`) or `train` speed scales!
+            if rec.role == "data" and rec.workload != "io_cpu" and rec.actual_min < 1.0:
+                continue
             ratio = min(4.0, max(0.25, rec.actual_min / prior))
             wl_ratios[f"{rec.node_id}:{rec.workload}"].append(ratio)
-            node_ratios[rec.node_id].append(ratio)
+            if rec.role != "data" and rec.workload in ("compute_heavy", "memory_heavy") and prior >= 2.0:
+                node_ratios[rec.node_id].append(ratio)
         except Exception:
             continue
     out: dict[str, float] = {}
@@ -508,7 +513,11 @@ def estimate_duration_min(
     if history_medians and (task.id, node.id) in history_medians:
         base_est = 0.60 * history_medians[(task.id, node.id)] + 0.40 * base_est
     wl_key = f"{node.id}:{task.workload}"
-    scale = (speed_scale or {}).get(wl_key, (speed_scale or {}).get(node.id, 1.0))
+    # Isolate `train` and `io_cpu` from generic node inference scale so fast CPU checks never warp GPU training plans.
+    if task.workload in ("train", "io_cpu"):
+        scale = (speed_scale or {}).get(wl_key, 1.0)
+    else:
+        scale = (speed_scale or {}).get(wl_key, (speed_scale or {}).get(node.id, 1.0))
     return round(max(0.1, base_est * scale), 2)
 
 
@@ -946,20 +955,30 @@ def _update_ewma_speed_scales(
     workload: str,
     orig_est: float,
     actual_min: float,
+    *,
+    role: str = "",
 ) -> float:
-    """Update per-node & per-(node,workload) EWMA drift multipliers with single-task outlier clamping."""
+    """Update per-node & per-(node,workload) EWMA drift multipliers with single-task outlier clamping.
+
+    Keeps `io_cpu`, `train`, and cached `data` fast-passes isolated so a 3-second file verification or
+    cache-hit shard check can never distort GPU training or inference speed scales.
+    """
     raw_ratio = actual_min / max(0.1, orig_est)
     drift_pct = round(100.0 * (raw_ratio - 1.0), 1)
+    # Ignore cached idempotent `data` fast-passes on GPU workloads so they never crush GPU eval scales.
+    if role == "data" and workload != "io_cpu" and actual_min < 1.0:
+        return drift_pct
     # Clamp single-task outlier ratios so one mis-sized benchmark cannot explode node_workload_scale and ping-pong tasks.
     clamped_ratio = min(2.25, max(0.40, raw_ratio))
     wl_key = f"{node_id}:{workload}"
-    prev_wl = wl_scales.get(wl_key, scales.get(node_id, 1.0))
+    prev_wl = wl_scales.get(wl_key, 1.0 if workload in ("train", "io_cpu") else scales.get(node_id, 1.0))
     prev_node = scales.get(node_id, 1.0)
     if orig_est >= 1.0:
         new_wl = 0.50 * prev_wl + 0.50 * (prev_wl * clamped_ratio)
-        new_node = 0.65 * prev_node + 0.35 * (prev_node * clamped_ratio)
         wl_scales[wl_key] = round(min(4.0, max(0.25, new_wl)), 3)
-        scales[node_id] = round(min(4.0, max(0.25, new_node)), 3)
+        if role != "data" and workload in ("compute_heavy", "memory_heavy") and orig_est >= 2.0:
+            new_node = 0.65 * prev_node + 0.35 * (prev_node * clamped_ratio)
+            scales[node_id] = round(min(4.0, max(0.25, new_node)), 3)
     return drift_pct
 
 
@@ -1041,7 +1060,9 @@ def rebalance_schedule(
                     elif sl.start_min < eff_now < sl.end_min:
                         sl.status = "running"
 
-        drift_pct = _update_ewma_speed_scales(scales, wl_scales, trig.node_id, trig.workload, orig_est, actual_min)
+        drift_pct = _update_ewma_speed_scales(
+            scales, wl_scales, trig.node_id, trig.workload, orig_est, actual_min, role=trig.role
+        )
         wl_key = f"{trig.node_id}:{trig.workload}"
         if wl_key in wl_scales:
             combined_scales[wl_key] = wl_scales[wl_key]
@@ -1932,6 +1953,7 @@ def run(
                                     sl.workload,
                                     est_min,
                                     actual_min,
+                                    role=sl.role,
                                 )
                                 combined = {**state.node_speed_scale, **state.node_workload_scale}
                                 fixed_map = {s.task_id: s for s in state.slots}

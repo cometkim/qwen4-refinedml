@@ -958,5 +958,51 @@ def test_train_slot_progress_pct_matches_time_axis_now_cursor() -> None:
     assert green_end == pytest.approx(now_min, abs=0.2)
 
 
+def test_io_cpu_and_cached_data_fastpasses_never_pollute_train_or_gpu_scales(tmp_path: Path) -> None:
+    """Fast `io_cpu` verification or cached `data` `--ensure` checks must never shrink train or GPU eval estimates."""
+    from refinedml.models.scheduler import HistoryRecord
+    from refinedml.scheduler import _update_ewma_speed_scales, estimate_duration_min, load_empirical_speed_scales
+
+    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r3-basalt.toml")
+    nodes = {n.id: n for n in cfg.nodes}
+    tasks = {t.id: t for t in cfg.tasks}
+
+    # 1) History pollution check: cached ensure-r3-shard (0.05m & 0.46m vs 1.9m) + data-verify (0.06m vs 1.0m)
+    hist = tmp_path / "history.jsonl"
+    recs = [
+        HistoryRecord(
+            at_utc="2026-12-21T02:07:38Z", run_name="r3a", topology=cfg.topology.name,
+            task_id="ensure-r3-shard", node_id="rtx5090", role="data", workload="compute_heavy",
+            est_min=1.9, actual_min=0.46, drift_pct=-75.8, exit_code=0, work_units=8.0,
+        ),
+        HistoryRecord(
+            at_utc="2026-12-21T02:13:41Z", run_name="r3a", topology=cfg.topology.name,
+            task_id="data-verify", node_id="spark", role="data", workload="io_cpu",
+            est_min=1.0, actual_min=0.06, drift_pct=-94.0, exit_code=0, work_units=1.0,
+        ),
+    ]
+    hist.write_text("\n".join(r.model_dump_json() for r in recs) + "\n", encoding="utf-8")
+    emp = load_empirical_speed_scales(cfg, path=hist)
+    assert "rtx5090" not in emp
+    assert "rtx5090:compute_heavy" not in emp
+    assert "spark" not in emp
+    assert "spark:train" not in emp
+
+    # 2) Live EWMA update check: io_cpu and cached data fast-pass must leave node_speed_scale untouched
+    scales = {"spark": 1.0, "rtx5090": 1.0}
+    wl_scales: dict[str, float] = {}
+    _update_ewma_speed_scales(scales, wl_scales, "spark", "io_cpu", 1.0, 0.06, role="data")
+    _update_ewma_speed_scales(scales, wl_scales, "rtx5090", "compute_heavy", 1.9, 0.05, role="data")
+    assert scales["spark"] == 1.0
+    assert scales["rtx5090"] == 1.0
+    assert "rtx5090:compute_heavy" not in wl_scales
+
+    # 3) Even if generic node_speed_scale drifts (e.g. fast inference), `train-s1` stays isolated unless `spark:train` is set
+    train_est_clean = estimate_duration_min(tasks["train-s1"], nodes["spark"], nodes, speed_scale={"spark": 0.5})
+    train_est_base = estimate_duration_min(tasks["train-s1"], nodes["spark"], nodes, speed_scale={})
+    assert train_est_clean == pytest.approx(train_est_base, abs=0.01)
+
+
+
 
 
