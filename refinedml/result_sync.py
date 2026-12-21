@@ -49,13 +49,17 @@ if data_root:
     runs_dir = os.path.join(data_root, "runs")
 else:
     runs_dir = os.path.join(repo, "runs")
-out = {"runs_dir": runs_dir, "shared": [], "files": []}
+out = {"runs_dir": runs_dir, "shared": [], "judge_shared": False, "files": []}
 if os.path.isdir(runs_dir):
     eval_dir = os.path.join(runs_dir, "eval")
     if os.path.isdir(eval_dir):
         for p in sorted(glob.glob(os.path.join(eval_dir, "runs*.jsonl"))):
             if os.path.isfile(p):
                 out["shared"].append(os.path.basename(p))
+        if os.path.isfile(os.path.join(eval_dir, "spans.jsonl")):
+            out["shared"].append("spans.jsonl")
+        if os.path.isfile(os.path.join(eval_dir, "judge.json")):
+            out["judge_shared"] = True
     patterns = [
         "ext/pfgen-bench/result/p4-" + tag + "/**/*",
         "eval/jaclean_dev/" + tag + "/**/*",
@@ -98,6 +102,87 @@ with open(path, "rb") as fh:
 '''
 
 
+_FILTER_JUDGE_TEMPLATE = r'''
+import json, sys
+path = __PATH__
+tag = __TAG__
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+with open(path, "rb") as fh:
+    for raw in fh:
+        s = raw.decode("utf-8", errors="replace").strip()
+        if not s:
+            continue
+        try:
+            row = json.loads(s)
+        except Exception:
+            continue
+        scores = row.get("scores")
+        if isinstance(scores, dict) and tag in scores:
+            sys.stdout.write(s + "\n")
+'''
+
+_REMOTE_MERGE_TAGGED_TEMPLATE = r'''
+import json, os
+target_path = __TARGET__
+incoming_path = __INCOMING__
+tag = __TAG__
+seen = set()
+if os.path.isfile(target_path):
+    with open(target_path, encoding="utf-8", errors="replace") as fh:
+        for ln in fh:
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                r = json.loads(s)
+            except Exception:
+                continue
+            if r.get("tag") == tag and r.get("id") is not None:
+                seen.add(str(r.get("id")))
+add = []
+dup = 0
+with open(incoming_path, encoding="utf-8", errors="replace") as fh:
+    for ln in fh:
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            r = json.loads(s)
+        except Exception:
+            continue
+        if r.get("tag") != tag:
+            continue
+        ident = r.get("id")
+        if ident is not None:
+            k = str(ident)
+            if k in seen:
+                dup += 1
+                continue
+            seen.add(k)
+        add.append(s)
+if add:
+    os.makedirs(os.path.dirname(target_path), exist_ok=True)
+    need_nl = False
+    if os.path.isfile(target_path) and os.path.getsize(target_path) > 0:
+        with open(target_path, "rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            need_nl = fh.read(1) != b"\n"
+    with open(target_path, "a", encoding="utf-8", newline="\n") as fh:
+        if need_nl:
+            fh.write("\n")
+        for s in add:
+            fh.write(s + "\n")
+try:
+    os.remove(incoming_path)
+except OSError:
+    pass
+print(json.dumps({"added": len(add), "duplicates": dup}))
+'''
+
+
 def _b64(s: str) -> str:
     return base64.b64encode(s.encode("utf-8")).decode("ascii")
 
@@ -116,6 +201,18 @@ def _manifest_script(tag: str, run_name: str, workdir: str) -> str:
 
 def _filter_script(path: str, tag: str) -> str:
     return _FILTER_TEMPLATE.replace("__PATH__", json.dumps(path)).replace("__TAG__", json.dumps(tag))
+
+
+def _filter_judge_script(path: str, tag: str) -> str:
+    return _FILTER_JUDGE_TEMPLATE.replace("__PATH__", json.dumps(path)).replace("__TAG__", json.dumps(tag))
+
+
+def _remote_merge_tagged_script(target_path: str, incoming_path: str, tag: str) -> str:
+    return (
+        _REMOTE_MERGE_TAGGED_TEMPLATE.replace("__TARGET__", json.dumps(target_path))
+        .replace("__INCOMING__", json.dumps(incoming_path))
+        .replace("__TAG__", json.dumps(tag))
+    )
 
 
 def _ssh_capture(ssh_bin: str, host: str, script: str, timeout_s: int = 300, attempts: int = 2) -> str:
@@ -138,14 +235,26 @@ def _ssh_capture(ssh_bin: str, host: str, script: str, timeout_s: int = 300, att
     raise AssertionError("unreachable")
 
 
-def merge_tagged_jsonl(local_path: Path, tag: str, incoming_lines: list[str]) -> dict[str, int]:
-    """Append only new ``(tag, id)`` rows for ``tag``; leave every existing line untouched.
+def merge_tagged_jsonl(
+    local_path: Path,
+    tag: str,
+    incoming_lines: list[str],
+    *,
+    key_fields: tuple[str, ...] = ("id",),
+) -> dict[str, int]:
+    """Append only new ``(tag, *key_fields)`` rows for ``tag``; leave every existing line untouched.
 
     Returns counts of added rows and skipped duplicate rows.  Non-matching or malformed remote lines
     are ignored defensively; this helper never rewrites the existing cumulative ledger.
     """
     local_path = Path(local_path)
-    seen: set[str] = set()
+
+    def _row_key(row: dict[str, Any]) -> tuple[str, ...] | None:
+        if row.get("id") is None:
+            return None
+        return tuple(str(row.get(f, "")) for f in key_fields)
+
+    seen: set[tuple[str, ...]] = set()
     if local_path.is_file():
         with local_path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -156,8 +265,10 @@ def merge_tagged_jsonl(local_path: Path, tag: str, incoming_lines: list[str]) ->
                     row = json.loads(s)
                 except ValueError:
                     continue
-                if row.get("tag") == tag and row.get("id") is not None:
-                    seen.add(str(row.get("id")))
+                if row.get("tag") == tag:
+                    rk = _row_key(row)
+                    if rk is not None:
+                        seen.add(rk)
     new_lines: list[str] = []
     duplicates = 0
     for raw in incoming_lines:
@@ -170,14 +281,64 @@ def merge_tagged_jsonl(local_path: Path, tag: str, incoming_lines: list[str]) ->
             continue
         if row.get("tag") != tag:
             continue
-        ident = row.get("id")
-        if ident is not None:
-            key = str(ident)
-            if key in seen:
+        rk = _row_key(row)
+        if rk is not None:
+            if rk in seen:
                 duplicates += 1
                 continue
-            seen.add(key)
+            seen.add(rk)
         new_lines.append(s)
+    if new_lines:
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        needs_newline = False
+        if local_path.is_file() and local_path.stat().st_size > 0:
+            with local_path.open("rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                needs_newline = fh.read(1) != b"\n"
+        with local_path.open("a", encoding="utf-8", newline="\n") as fh:
+            if needs_newline:
+                fh.write("\n")
+            for s in new_lines:
+                fh.write(s + "\n")
+    return {"added": len(new_lines), "duplicates": duplicates}
+
+
+def merge_judge_json(local_path: Path, tag: str, incoming_lines: list[str]) -> dict[str, int]:
+    """Losslessly append new ``judge.json`` JSONL rows containing ``scores[tag]`` (deduped by ``(id, tag)``)."""
+    local_path = Path(local_path)
+    seen: set[str] = set()
+    if local_path.is_file():
+        with local_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    row = json.loads(s)
+                except ValueError:
+                    continue
+                scores = row.get("scores")
+                if isinstance(scores, dict) and tag in scores and row.get("id") is not None:
+                    seen.add(str(row["id"]))
+    new_lines: list[str] = []
+    duplicates = 0
+    for raw in incoming_lines:
+        s = raw.strip()
+        if not s:
+            continue
+        try:
+            row = json.loads(s)
+        except ValueError:
+            continue
+        scores = row.get("scores")
+        if not isinstance(scores, dict) or tag not in scores or row.get("id") is None:
+            continue
+        ident = str(row["id"])
+        if ident in seen:
+            duplicates += 1
+            continue
+        seen.add(ident)
+        new_lines.append(json.dumps({"id": row["id"], "kind": row.get("kind", ""), "scores": {tag: scores[tag]}}, ensure_ascii=False))
     if new_lines:
         local_path.parent.mkdir(parents=True, exist_ok=True)
         needs_newline = False
@@ -207,6 +368,7 @@ def _manifest_for_node(node: Any, host: str, tag: str, run_name: str, ssh_bin: s
         return {
             "runs_dir": str(data.get("runs_dir") or ""),
             "shared": list(data.get("shared") or []),
+            "judge_shared": bool(data.get("judge_shared")),
             "files": list(data.get("files") or []),
         }
     raise RuntimeError(f"sync-results: no JSON manifest returned by {host}: {out[-300:]!r}")
@@ -257,7 +419,8 @@ def sync_results_from_remote(
                 say(f"[sync-results] DRY-RUN {node.id}: {rel}: {len(lines)} row(s) for tag={tag}")
                 continue
             local_path = local_runs / "eval" / rel
-            stats = merge_tagged_jsonl(local_path, tag, lines)
+            kfields = ("id", "turn") if rel == "spans.jsonl" else ("id",)
+            stats = merge_tagged_jsonl(local_path, tag, lines, key_fields=kfields)
             node_summary["shared"][rel] = stats
             node_summary["rows_added"] += stats["added"]
             if stats["added"] or stats["duplicates"]:
@@ -265,6 +428,21 @@ def sync_results_from_remote(
                     f"[sync-results] {node.id}: {rel}: +{stats['added']} row(s) for tag={tag} "
                     f"({stats['duplicates']} duplicate key(s) skipped)"
                 )
+        if manifest.get("judge_shared"):
+            remote_j = f"{manifest['runs_dir']}/eval/judge.json".replace("//", "/")
+            j_lines = _ssh_capture(ssh_bin, host, _filter_judge_script(remote_j, tag), timeout_s=300).splitlines()
+            if dry_run:
+                node_summary["shared"]["judge.json"] = {"would_fetch_rows": len(j_lines)}
+                say(f"[sync-results] DRY-RUN {node.id}: judge.json: {len(j_lines)} row(s) for tag={tag}")
+            else:
+                j_stats = merge_judge_json(local_runs / "eval" / "judge.json", tag, j_lines)
+                node_summary["shared"]["judge.json"] = j_stats
+                node_summary["rows_added"] += j_stats["added"]
+                if j_stats["added"] or j_stats["duplicates"]:
+                    say(
+                        f"[sync-results] {node.id}: judge.json: +{j_stats['added']} row(s) for tag={tag} "
+                        f"({j_stats['duplicates']} duplicate key(s) skipped)"
+                    )
         for rel in manifest["files"]:
             node_summary["files"].append(rel)
             if dry_run:
@@ -291,3 +469,105 @@ def sync_results_from_remote(
     if not summary["nodes"]:
         say("[sync-results] no enabled remote SSH nodes in topology — nothing to collect")
     return summary
+
+
+def push_tag_inputs_to_remote(
+    cfg: Any,
+    *,
+    node_id: str,
+    tag: str,
+    dry_run: bool = False,
+    emit: Any = None,
+) -> dict[str, Any]:
+    """Push tag-scoped evaluation outputs (`runs.jsonl` rows & `meme` predictions) from local controller to an SSH node.
+
+    Used automatically before dispatching remote `teacher` tasks (`teacher-judge`, `teacher-eye`, `teacher-meme-*`)
+    so a peer GPU node can judge answers that were originally generated on the controller host.
+    """
+    say = emit or (lambda msg: print(msg, flush=True))
+    local_runs = Path(resolve_path("runs"))
+    ssh_bin = resolve_ssh_bin()
+    scp_bin = resolve_scp_bin()
+    node = next((n for n in cfg.nodes if n.id == node_id and getattr(n, "enabled", False)), None)
+    if node is None:
+        return {"node_id": node_id, "tag": tag, "rows_pushed": 0, "files_pushed": 0}
+    mode, host, _ = resolve_node_transport(node)
+    if mode != "ssh" or not host:
+        return {"node_id": node_id, "tag": tag, "rows_pushed": 0, "files_pushed": 0}
+
+    manifest = _manifest_for_node(node, host, tag, "", ssh_bin)
+    remote_runs = manifest["runs_dir"]
+    rows_pushed = 0
+    files_pushed = 0
+
+    # 1) Push tag-filtered rows of local runs/eval/runs.jsonl (losslessly merged into remote runs/eval/runs.jsonl)
+    local_runs_jsonl = local_runs / "eval" / "runs.jsonl"
+    if local_runs_jsonl.is_file():
+        tag_lines: list[str] = []
+        with local_runs_jsonl.open("r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if f'"{tag}"' not in ln:
+                    continue
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    row = json.loads(s)
+                except ValueError:
+                    continue
+                if row.get("tag") == tag:
+                    tag_lines.append(s)
+        if tag_lines:
+            if dry_run:
+                say(f"[sync-inputs] DRY-RUN -> {node_id}: would push {len(tag_lines)} runs.jsonl row(s) for tag={tag}")
+                rows_pushed += len(tag_lines)
+            else:
+                tmp_local = local_runs / "eval" / f".push-{tag}-{node_id}.jsonl"
+                tmp_local.write_text("\n".join(tag_lines) + "\n", encoding="utf-8", newline="\n")
+                remote_eval_dir = f"{remote_runs}/eval".replace("//", "/")
+                remote_tmp = f"{remote_eval_dir}/.push-{tag}.jsonl"
+                remote_target = f"{remote_eval_dir}/runs.jsonl"
+                try:
+                    _ssh_capture(ssh_bin, host, f"import os; os.makedirs({json.dumps(remote_eval_dir)}, exist_ok=True)", timeout_s=30)
+                    rc = run_capture(
+                        [scp_bin, "-q", "-o", "BatchMode=yes", str(tmp_local), f"{host}:{remote_tmp}"],
+                        timeout_s=300,
+                    ).returncode
+                    if rc != 0:
+                        raise RuntimeError(f"sync-inputs: scp failed ({rc}) pushing runs.jsonl slice to {host}")
+                    out = _ssh_capture(
+                        ssh_bin,
+                        host,
+                        _remote_merge_tagged_script(remote_target, remote_tmp, tag),
+                        timeout_s=180,
+                    )
+                    stats = json.loads(out.strip().splitlines()[-1])
+                    rows_pushed += int(stats.get("added", 0))
+                    say(
+                        f"[sync-inputs] -> {node_id}: runs.jsonl +{stats.get('added', 0)} row(s) for tag={tag} "
+                        f"({stats.get('duplicates', 0)} already present)"
+                    )
+                finally:
+                    tmp_local.unlink(missing_ok=True)
+
+    # 2) Push deduplicated MEME predictions (`runs/ibench/meme/pred.<tag>-nd.jsonl`) if present locally
+    nd = tag if tag.endswith("-nd") else f"{tag}-nd"
+    local_meme = local_runs / "ibench" / "meme" / f"pred.{nd}.jsonl"
+    if local_meme.is_file():
+        if dry_run:
+            say(f"[sync-inputs] DRY-RUN -> {node_id}: would push runs/ibench/meme/pred.{nd}.jsonl")
+            files_pushed += 1
+        else:
+            remote_meme_dir = f"{remote_runs}/ibench/meme".replace("//", "/")
+            remote_meme = f"{remote_meme_dir}/pred.{nd}.jsonl"
+            _ssh_capture(ssh_bin, host, f"import os; os.makedirs({json.dumps(remote_meme_dir)}, exist_ok=True)", timeout_s=30)
+            rc = run_capture(
+                [scp_bin, "-q", "-o", "BatchMode=yes", str(local_meme), f"{host}:{remote_meme}"],
+                timeout_s=300,
+            ).returncode
+            if rc != 0:
+                raise RuntimeError(f"sync-inputs: scp failed ({rc}) pushing pred.{nd}.jsonl to {host}")
+            files_pushed += 1
+            say(f"[sync-inputs] -> {node_id}: synced runs/ibench/meme/pred.{nd}.jsonl")
+
+    return {"node_id": node_id, "tag": tag, "rows_pushed": rows_pushed, "files_pushed": files_pushed}
