@@ -259,7 +259,7 @@ def _oracle_record_for_agentic_task(task: dict[str, Any]) -> dict[str, Any]:
         files_after[rel] = (base_body + "\n" + " ".join(extra_needed)).strip()
 
     tgt = ref.get("tgt", "ko")
-    ans_parts = list(must_ans)
+    ans_parts = [str(x[0]) if isinstance(x, (list, tuple)) else str(x) for x in must_ans]
     if not tcs and must_content:
         ans_parts.extend(must_content)
     if tgt == "ko":

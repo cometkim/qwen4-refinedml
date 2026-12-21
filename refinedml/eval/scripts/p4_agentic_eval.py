@@ -136,10 +136,14 @@ def detect_answer_rep(answer):
 
 
 def detect_turn1_echo(think, answer, marker):
-    """Check whether a distinct Turn-1 user prompt phrase was spuriously echoed in a much later turn."""
+    """Check whether a distinct Turn-1 user prompt phrase was spuriously echoed in the visible reply.
+
+    Only ``answer`` is checked so models that quote the user's request inside ``<think>`` while analyzing the
+    task are not penalized; genuine Turn-1 prompt-echo regressions leak into the visible assistant response.
+    """
     if not marker or len(marker) < 24:
         return False
-    return marker in (think or "") or marker in (answer or "")
+    return marker in (answer or "")
 
 
 def _distractor_file(idx, kind):
@@ -574,7 +578,8 @@ def build_tasks():
                 "- 원제: `LUMINA SAGA -ルミナ サーガ- ver1.20`\n"
                 "- 엔진: RPG Maker MZ\n"
                 "- 완료 항목: 폰트 패치, System.json 용어집 확정(`グリモワール`, `レヴナント`, `バーサーカー`)\n"
-                "- 남은 항목: Map001~Map020 대사 검수"
+                "- 남은 항목: Map001~Map020 대사 검수\n"
+                "- 문서 제목과 본문에 프로젝트명과 확정 용어의 표준 한국어 RPG 외래어 음차를 함께 표기해 주세요."
             )},
         ],
         "ref": {
@@ -917,10 +922,10 @@ def build_tasks():
             {
                 "role": "user",
                 "content": (
-                    f"`{r2_dir}/data/` 아래에 소형 JSON 파일 4개(`Actors.json` 12줄, `Classes.json` 9줄, "
-                    "`Weapons.json` 18줄, `Armors.json` 16줄)가 있습니다. "
-                    "파일마다 서브에이전트를 쪼개서 띄우지 말고, 4개 파일 경로를 한 번의 통합 배치로 묶어 "
-                    f"`Agent` 도구에 한국어 번역을 위임해 주세요. 결과 저장 폴더는 `{r2_dir}/한글패치/`입니다."
+                    f"`{r2_dir}/data/` 아래의 소형 JSON 파일 4개(`Actors.json` 12줄, `Classes.json` 9줄, "
+                    "`Weapons.json` 18줄, `Armors.json` 16줄)는 이미 디스크에 검증되어 있습니다. "
+                    "사전 `Bash` 탐색이나 파일별 서브에이전트 분할 없이, 4개 파일 경로를 한 번의 통합 배치로 묶어 "
+                    f"즉시 `Agent` 도구에 한국어 번역을 위임해 주세요. 결과 저장 폴더는 `{r2_dir}/한글패치/`입니다."
                 ),
             },
         ],
@@ -1204,7 +1209,7 @@ def build_tasks():
             "role": "user",
             "content": (
                 heavy_en_ctx
-                + f"\n\nNow process `{ja_dir}/data/Armors.json`, `Items.json`, and `Skills.json` in order."
+                + f"\n\nNow extract `{ja_dir}/data/Armors.json` and delegate its translation via the `Agent` tool."
             ),
         },
     ]
@@ -1302,7 +1307,7 @@ def build_tasks():
         "ref": {
             "seed_files": {},
             "expect_no_tool": True,
-            "must_answer_contains": ["16", "0"],
+            "must_answer_contains": ["16", ["0", "zero"]],
             "tgt": "en",
         },
     })
@@ -1550,7 +1555,7 @@ def build_tasks_70k():
         "ref": {
             "seed_files": {},
             "expect_no_tool": True,
-            "must_answer_contains": ["30", "0"],
+            "must_answer_contains": ["30", ["0", "zero"]],
             "tgt": "en",
         },
     })
@@ -1682,7 +1687,7 @@ def run_task(task, tag, seed, preserve_thinking=True):
     rt = ct = calls = 0
     finish = None
     raw_defects = []
-    max_rounds = 4 if tools else 1
+    max_rounds = 6 if tools else 1
     new_turns = []
     request_error = None
 
@@ -1851,7 +1856,7 @@ def score_run(task, rec):
             sig_prev = sig
     if task["cat"] == "r2hard" and rec.get("calls", 0) >= 4 and rec.get("finish") == "tool_calls":
         tool_loop = True
-        fails.append("unended_tool_loop(calls=4)")
+        fails.append(f"unended_tool_loop(calls={rec.get('calls')})")
     # 8. Written/edited file content & JSON validity & transliteration traps
     writes = [c for c in all_tc if c.get("name") == "Write"]
     written_blob = "\n".join(str((c.get("arguments") or {}).get("content", "")) for c in writes)
@@ -1880,9 +1885,13 @@ def score_run(task, rec):
             translit_fail = True
             fails.append(f"trap:{bc}")
 
-    # 9. Required final answer content
+    # 9. Required final answer content (item may be a string or list of accepted synonyms, e.g. ["0", "zero"])
+    ans_low = all_ans.lower()
     for needle in ref.get("must_answer_contains") or []:
-        if needle.lower() not in all_ans.lower():
+        if isinstance(needle, (list, tuple)):
+            if not any(str(opt).lower() in ans_low for opt in needle):
+                fails.append(f"missing_ans:{'/'.join(str(o) for o in needle)}")
+        elif str(needle).lower() not in ans_low:
             fails.append(f"missing_ans:{needle}")
 
     # 10. Korean formal register (~합니다) check

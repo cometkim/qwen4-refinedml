@@ -1365,6 +1365,28 @@ def merge_rollout_pools(
     return merged
 
 
+def think_length_balanced(
+    effort: str,
+    chosen_think: str,
+    rejected_think: str,
+    max_ratio: float,
+    *,
+    min_think_chars: int = 40,
+) -> bool:
+    """Enforce bidirectional ``1/R <= len(chosen.think) / len(rejected.think) <= R`` for thinking-mode DPO pairs.
+
+    Prevents both Failure 14's brevity bias (short chosen vs long rejected collapsing ``medR`` under ``--avg-logp``)
+    and runaway CoT inflation (over-long teacher chosen vs terse rejected). Non-thinking ``off`` pairs are unconstrained.
+    """
+    if max_ratio <= 0 or effort not in ("medium", "high", "xhigh"):
+        return True
+    c_len = len((chosen_think or "").strip())
+    r_len = len((rejected_think or "").strip())
+    if c_len < min_think_chars or r_len < min_think_chars:
+        return False
+    return (c_len <= max_ratio * r_len) and (r_len <= max_ratio * c_len)
+
+
 def select_contrast_pairs(
     prompt: dict[str, Any],
     rollouts: list[dict[str, Any]],
@@ -1372,13 +1394,16 @@ def select_contrast_pairs(
     *,
     pool_label: str = "stock",
     max_pairs: int = 1,
+    max_think_ratio: float = 0.0,
 ) -> list[tuple[dict[str, Any], dict[str, Any], str]]:
     """Ordered oracle-verified ``(chosen, rejected, kind)`` contrasts for one prompt.
 
     Every side is an on-policy draft (the student itself, or ``pool_rollouts`` sampled from another allowed
-    unmodified-stock source) already verified by ``rule_gate_check``. The student's own pass/fail split comes first
-    (``onpolicy``), then its passes against pool failures (``<pool_label>neg``), then pool passes against its own
-    failures (``<pool_label>pos``); each pair must also satisfy ``_same_mode_think_ok``.
+    source such as unmodified stock or a compressed Muse 1.5 teacher rescue pool) already verified by
+    ``rule_gate_check``. The student's own pass/fail split comes first (``onpolicy``), then its passes against
+    pool failures (``<pool_label>neg``), then pool passes against its own failures (``<pool_label>pos``); each
+    pair must satisfy ``_same_mode_think_ok`` and, when ``max_think_ratio > 0``, bidirectional length balance
+    (``think_length_balanced``) directly at selection time.
     """
     pool = pool_rollouts or []
     ladders: list[tuple[list[tuple[dict[str, Any], dict[str, Any]]], str]] = [
@@ -1389,8 +1414,18 @@ def select_contrast_pairs(
     out: list[tuple[dict[str, Any], dict[str, Any], str]] = []
     seen: set[tuple[int, int]] = set()
     for combos, kind in ladders:
+        # When bidirectional length balance is requested, sort candidates by closest think-length ratio first
+        if max_think_ratio > 0 and prompt.get("effort") in ("medium", "high", "xhigh"):
+            def _ratio_dist(gb: tuple[dict[str, Any], dict[str, Any]]) -> float:
+                cl = max(1, len((gb[0].get("think") or "").strip()))
+                rl = max(1, len((gb[1].get("think") or "").strip()))
+                return max(cl / rl, rl / cl)
+            combos = sorted(combos, key=_ratio_dist)
         for g, b in combos:
-            if (id(g), id(b)) in seen or not _same_mode_think_ok(prompt["effort"], g.get("think", ""), b.get("think", "")):
+            g_th, b_th = g.get("think", ""), b.get("think", "")
+            if (id(g), id(b)) in seen or not _same_mode_think_ok(prompt["effort"], g_th, b_th):
+                continue
+            if max_think_ratio > 0 and not think_length_balanced(prompt["effort"], g_th, b_th, max_think_ratio):
                 continue
             seen.add((id(g), id(b)))
             out.append((g, b, kind))
@@ -1492,6 +1527,26 @@ def drop_long_rejected_think(
         too_long = str(pair.get("effort") or "") in ("medium", "high", "xhigh") and rejected_len > max_ratio * max(1, chosen_len)
         (long_rejected if too_long else kept).append(pair)
     return kept, long_rejected
+
+
+def drop_unbalanced_think_pairs(
+    accepted: list[dict[str, Any]], max_ratio: float
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Filter thinking-mode pairs whose chosen/rejected reasoning lengths differ by more than ``max_ratio`` in either direction."""
+    if max_ratio <= 0:
+        return list(accepted), []
+    kept: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+    for pair in accepted:
+        eff = str(pair.get("effort") or "")
+        ch_th = str((pair.get("chosen") or {}).get("think") or "")
+        rej = pair.get("rejected") or {}
+        rj_th = str(rej.get("think") or rej.get("raw_gen") or "")
+        if think_length_balanced(eff, ch_th, rj_th, max_ratio):
+            kept.append(pair)
+        else:
+            dropped.append(pair)
+    return kept, dropped
 
 
 def exclude_groups(accepted: list[dict[str, Any]], names: str) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1741,6 +1796,20 @@ def main() -> None:
         help="Drop a thinking-mode pair whose rejected reasoning is longer than this multiple of its chosen "
         "reasoning (0 keeps everything): under --avg-logp such a pair rewards brevity.",
     )
+    ap.add_argument(
+        "--think-length-ratio",
+        type=float,
+        default=0.0,
+        help="r3b: enforce bidirectional 1/R..R chosen/rejected think-length balance at BOTH pair selection and "
+        "post-append filtering (e.g. 2.0 enforces 0.5x-2.0x; 0 disables).",
+    )
+    ap.add_argument(
+        "--compress-think-chars",
+        type=int,
+        default=0,
+        help="r3b: when >0 during --sample-rollouts (e.g. 750 for Muse 1.5 rescue pools), compress verbose teacher "
+        "<think> blocks via compress_teacher_think before rule_gate_check.",
+    )
     ap.add_argument("--out-dir", type=Path, default=DPO_DIR)
     a = ap.parse_args()
     a.out_dir = resolve_path(a.out_dir)
@@ -1801,6 +1870,14 @@ def main() -> None:
                     tools=p["tools"] if isinstance(p.get("tools"), list) else None,
                     api_key=a.student_api_key or None,
                 )
+                if a.compress_think_chars > 0 and rep.get("think"):
+                    from refinedml.data.build_r3_muse_shard import compress_teacher_think
+
+                    rep["think"] = compress_teacher_think(
+                        rep["think"],
+                        required_tokens=list(p.get("must_paths") or []),
+                        max_chars=a.compress_think_chars,
+                    )
                 ok, reasons = rule_gate_check(p, rep)
                 rep["rule_ok"] = ok
                 rep["rule_reasons"] = reasons
@@ -1976,6 +2053,7 @@ def main() -> None:
                 neg_pool.get(rec["id"]),
                 pool_label=a.negative_pool_label,
                 max_pairs=a.pairs_per_prompt,
+                max_think_ratio=a.think_length_ratio,
             )
             if cands and p.get("expect_tool"):
                 for i, (ch_r, rj_r, kind) in enumerate(cands):
@@ -2232,6 +2310,13 @@ def main() -> None:
                 f"[dpo] Dropped {len(long_rejected)} pair(s) whose rejected reasoning is more than "
                 f"{a.max_rejected_think_ratio:g}x its chosen reasoning "
                 f"({dict(collections.Counter(x['group'] for x in long_rejected))})",
+                flush=True,
+            )
+        if a.think_length_ratio > 0 and accepted:
+            accepted, unbal = drop_unbalanced_think_pairs(accepted, a.think_length_ratio)
+            print(
+                f"[dpo] Dropped {len(unbal)} pair(s) violating bidirectional {1 / a.think_length_ratio:.2f}x-{a.think_length_ratio:g}x "
+                f"think-length balance ({dict(collections.Counter(x['group'] for x in unbal))})",
                 flush=True,
             )
         pairs_path.write_text(
