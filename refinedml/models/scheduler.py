@@ -330,6 +330,7 @@ class ScheduleRunState(BaseModel, extra="forbid"):
     slots: list[ScheduledSlot] = Field(default_factory=list)
     rebalance_events: list[RebalanceEvent] = Field(default_factory=list)
     makespan_min: NonNegativeFloat = 0.0
+    initial_makespan_min: NonNegativeFloat | None = None
     status: Literal["planned", "running", "paused", "completed", "failed"] = "planned"
 
 
