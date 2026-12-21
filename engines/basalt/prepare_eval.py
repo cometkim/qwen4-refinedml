@@ -324,6 +324,11 @@ def prepare(
             typer.echo(f"[prepare-basalt] Missing static edit file {edit_path}", err=True)
             raise typer.Exit(code=1)
 
+        conv_supports_drafter = (
+            conv_path is not None
+            and conv_path.is_file()
+            and "--drafter" in conv_path.read_text(encoding="utf-8", errors="ignore")
+        )
         adapter_sha = _sha256_file(lora_dir / "adapter_model.safetensors") if lora_dir is not None else "stock"
         stamp_path = out_pack.with_suffix(".stamp.json")
         want_stamp = {
@@ -333,7 +338,7 @@ def prepare(
             "src_trunk_size": trunk_src.stat().st_size,
             "src_trunk_name": trunk_src.name,
             "base_pack_name": base_pack_path.name if base_pack_path else "",
-            "dflash2": df2_path.name if df2_path else "",
+            "dflash2": df2_path.name if (df2_path and conv_supports_drafter) else "",
         }
         with _pack_lock(out_pack.with_suffix(".basalt.lock")):
             cached = False
@@ -401,27 +406,33 @@ def prepare(
                 if rc != 0:
                     raise typer.Exit(code=rc)
                 if df2_path is not None and base_pack_path is None:
-                    import shutil
+                    if not conv_supports_drafter:
+                        typer.echo(
+                            f"[prepare-basalt] convert.py does not expose --drafter (Basalt v0.10+); "
+                            f"keeping standalone v2 pack {out_pack.name}."
+                        )
+                    else:
+                        import shutil
 
-                    undo_dir = engines_dir / f"_undo-{tag}"
-                    if undo_dir.exists():
+                        undo_dir = engines_dir / f"_undo-{tag}"
+                        if undo_dir.exists():
+                            shutil.rmtree(undo_dir, ignore_errors=True)
+                        typer.echo(f"[prepare-basalt] Attaching DFlash 2 drafter -> {out_pack.name}")
+                        rc = subprocess.run(
+                            [
+                                sys.executable,
+                                str(conv_path),
+                                "--drafter",
+                                str(df2_path),
+                                "--into",
+                                str(out_pack),
+                                "--undo-dir",
+                                str(undo_dir),
+                            ]
+                        ).returncode
                         shutil.rmtree(undo_dir, ignore_errors=True)
-                    typer.echo(f"[prepare-basalt] Attaching DFlash 2 drafter -> {out_pack.name}")
-                    rc = subprocess.run(
-                        [
-                            sys.executable,
-                            str(conv_path),
-                            "--drafter",
-                            str(df2_path),
-                            "--into",
-                            str(out_pack),
-                            "--undo-dir",
-                            str(undo_dir),
-                        ]
-                    ).returncode
-                    shutil.rmtree(undo_dir, ignore_errors=True)
-                    if rc != 0:
-                        raise typer.Exit(code=rc)
+                        if rc != 0:
+                            raise typer.Exit(code=rc)
                 stamp_path.write_text(json.dumps(want_stamp, indent=2) + "\n", encoding="utf-8")
     else:
         typer.echo(f"[prepare-basalt] mode=config-only tag={tag} pack={out_pack}")
