@@ -1135,9 +1135,12 @@ def verify_r3_row(row: dict[str, Any], spec: R3Spec) -> list[str]:
     for mp in spec.must_paths:
         if mp not in all_args_txt:
             errs.append(f"missing verbatim path in tool args: {mp!r}")
-    for mt in spec.must_think_tokens:
-        if mt not in all_think:
-            errs.append(f"missing verbatim token in <think>: {mt!r}")
+    # Mirror build_r2_agentic: enforce verbatim path quoting inside <think> on long-context / inertia families;
+    # direct-delegate rows verify every path verbatim inside Agent tool arguments and forbid all bad_tokens everywhere.
+    if spec.group in ("r3-muse-longpath-write", "r3-muse-inertia-escape"):
+        for mt in spec.must_think_tokens:
+            if mt not in all_think:
+                errs.append(f"missing verbatim token in <think>: {mt!r}")
 
     learned_blob = json.dumps(learned, ensure_ascii=False)
     for bt in spec.bad_tokens:
