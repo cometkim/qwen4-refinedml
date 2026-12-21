@@ -931,4 +931,32 @@ def test_dashboard_overlay_handles_legacy_or_cross_topology_task_ids() -> None:
     assert plan_ms == pytest.approx(15.0, abs=0.2)
 
 
+def test_train_slot_progress_pct_matches_time_axis_now_cursor() -> None:
+    """When token-weighted ETA differs from step fraction, train Gantt fill must match NOW on the time axis."""
+    cfg = load_multi_topology(TOPO_DUAL)
+    base_slots, base_ms = compute_schedule(cfg, optimize=True)
+    # 50/572 steps = 8.7%, but token-weighted elapsed=10.1m, eta=156.4m -> time progress = 10.1/166.5 = 6.1%!
+    tel = [
+        NodeTelemetry(
+            at_utc="2026-12-21T02:25:00Z",
+            node_id="spark",
+            label="DGX Spark GB10",
+            online=True,
+            active_train_run="r3a",
+            active_train_state="running",
+            active_train_pid=1234,
+            active_train_step=50,
+            active_train_total=572,
+            active_train_elapsed_min=10.1,
+            active_train_eta_min=156.4,
+        )
+    ]
+    over_slots, _, _, now_min, _ = overlay_live_telemetry_on_schedule(cfg, base_slots, base_ms, tel)
+    tr = next(s for s in over_slots if s["task_id"] == "train-s1")
+    assert now_min is not None
+    green_end = tr["start_min"] + (tr["end_min"] - tr["start_min"]) * (tr["progress_pct"] / 100.0)
+    assert green_end == pytest.approx(now_min, abs=0.2)
+
+
+
 
