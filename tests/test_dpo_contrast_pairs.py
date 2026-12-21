@@ -294,3 +294,30 @@ def test_excluded_groups_leave_the_emitted_file() -> None:
     assert [p["id"] for p in kept] == ["b-1"]
     assert banned == ["nosuch", "tool-anchor"]
     assert exclude_groups(rows, "")[0] == rows
+
+
+def test_bidirectional_think_length_balance_at_selection_and_post_filter() -> None:
+    from refinedml.data.build_r1_dpo import drop_unbalanced_think_pairs, select_contrast_pairs
+
+    prompt = {"id": "r3b-01", "group": "r2b-microbatch", "effort": "high", "expect_tool": "Agent", "prompt_turns": []}
+    good_short = {"think": "a" * 80, "answer": "", "tool_calls": [{"name": "Agent", "arguments": {}}], "rule_ok": True}
+    good_match = {"think": "b" * 220, "answer": "", "tool_calls": [{"name": "Agent", "arguments": {}}], "rule_ok": True}
+    good_bloat = {"think": "c" * 1200, "answer": "", "tool_calls": [{"name": "Agent", "arguments": {}}], "rule_ok": True}
+    bad_mid = {"think": "d" * 240, "answer": "", "tool_calls": [{"name": "Bash", "arguments": {}}], "rule_ok": False}
+
+    # With max_think_ratio=2.0, select_contrast_pairs skips both 80vs240 (3x) and 1200vs240 (5x) and picks 220vs240!
+    picked = select_contrast_pairs(prompt, [good_short, good_bloat, good_match, bad_mid], max_pairs=2, max_think_ratio=2.0)
+    assert len(picked) == 1
+    assert picked[0][0]["think"] == "b" * 220
+
+    # Post-append filter rejects BOTH over-short chosen and over-long chosen, while keeping off-mode unconstrained
+    pairs = [
+        {"id": "ok", "effort": "high", "chosen": {"think": "x" * 200}, "rejected": {"think": "y" * 300}},
+        {"id": "short-chosen", "effort": "high", "chosen": {"think": "x" * 80}, "rejected": {"think": "y" * 300}},
+        {"id": "long-chosen", "effort": "high", "chosen": {"think": "x" * 600}, "rejected": {"think": "y" * 150}},
+        {"id": "empty-rej", "effort": "high", "chosen": {"think": "x" * 200}, "rejected": {"think": ""}},
+        {"id": "off-ok", "effort": "off", "chosen": {"think": ""}, "rejected": {"think": "y" * 400}},
+    ]
+    kept, dropped = drop_unbalanced_think_pairs(pairs, 2.0)
+    assert [p["id"] for p in kept] == ["ok", "off-ok"]
+    assert [p["id"] for p in dropped] == ["short-chosen", "long-chosen", "empty-rej"]

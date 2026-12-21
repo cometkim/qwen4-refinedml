@@ -41,3 +41,27 @@ def test_every_task_still_has_an_eligible_node() -> None:
     env = _tasks()
     for tid, task in env["tasks"].items():
         assert eligible_nodes(task, env["nodes"]), tid
+
+
+def test_r3_topology_and_train_recipe_are_valid_and_placed() -> None:
+    import tomllib
+
+    from refinedml.models.config import TrainRecipeConfig
+
+    recipe_raw = tomllib.loads((REPO_ROOT / "configs/train-r3a-kl-sft.toml").read_text(encoding="utf-8"))
+    recipe = TrainRecipeConfig.model_validate(recipe_raw)
+    assert recipe.run.name == "r3a"
+    assert recipe.train.lr == 2.5e-5
+    assert recipe.train.kl_anchor == 0.10
+    assert recipe.train.mask_empty_think is True
+    assert recipe.train.static_edit == ""
+
+    cfg = load_multi_topology(REPO_ROOT / "configs/topology-spark-5090-r3-basalt.toml")
+    nodes = {n.id: n for n in cfg.nodes}
+    tasks = {t.id: t for t in cfg.tasks}
+    assert "ensure-r3-shard" in tasks
+    assert "ensure-r3-shard" in tasks["data-verify"].depends_on
+    for tid, task in tasks.items():
+        assert eligible_nodes(task, nodes), tid
+    for tid in ("teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b"):
+        assert sorted(n.id for n in eligible_nodes(tasks[tid], nodes)) == ["rtx5090", "spark"], tid
