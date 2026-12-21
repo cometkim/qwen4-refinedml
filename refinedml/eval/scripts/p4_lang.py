@@ -9,6 +9,8 @@
                          mathematics and quotations, in runs of two letters or more that the user's own message
                          does not have (a name, a line of the source that the answer quotes is its own)
     foreign_where(...)   those runs"""
+import json
+import os
 import re
 
 from lingua import Language, LanguageDetectorBuilder
@@ -26,11 +28,26 @@ BARE_MATH = re.compile(r"\b[A-Za-z0-9]+_[α-ωΑ-Ω]{1,4}\b")
 URL = re.compile(r"https?://\S+|www\.\S+|\S+@\S+\.\S+")
 QUOTED = re.compile(r"«[^»\n]*»|“[^”\n]*”|\"[^\"\n]*\"|‘[^’\n]*’|「[^」\n]*」|『[^』\n]*』|《[^》\n]*》|〈[^〉\n]*〉")
 PAREN_GLOSS = re.compile(r"\([^()\n]{1,36}\)|（[^（）\n]{1,36}）")
-QUOTE = re.compile(QUOTED.pattern + r"|>[^\n]*")     # the same, and the lines quoted with >
+QUOTE = re.compile(QUOTED.pattern + r"|^>[^\n]*", re.M)     # quoted strings and line-start markdown blockquotes only (never `->` or `x > 0`!)
 LETTER = re.compile(r"[^\W\d_]")
 SENT = re.compile(r"\n+|(?<=[.!?。．！？;；:])\s+")
 RUN = {k: re.compile("[" + v + "]{2,}") for k, v in SCRIPTS.items()}
+SINGLE_CHAR = {k: re.compile("[" + v + "]") for k, v in SCRIPTS.items() if k not in ("latin", "greek")}
 _det = None
+_zh_simp_only = None
+
+
+def _load_zh_simp_only():
+    global _zh_simp_only
+    if _zh_simp_only is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        cand = os.path.normpath(os.path.join(here, "..", "..", "train", "assets", "zh_simplified_only.json"))
+        if os.path.isfile(cand):
+            with open(cand, encoding="utf-8") as fh:
+                _zh_simp_only = frozenset(chr(int(cp)) for cp in json.load(fh))
+        else:
+            _zh_simp_only = frozenset()
+    return _zh_simp_only
 
 
 def detector():
@@ -87,11 +104,36 @@ def foreign_where(text, tgt, user="", allow=None):
     if allow:
         own |= set(SCRIPT_OF.get(allow, {"latin"}))
     t = PAREN_GLOSS.sub(" ", QUOTE.sub(" ", prose(text)))
+    user_s = user or ""
     out = []
+    covered = set()
     for k, rx in RUN.items():
         if k == "latin" or k in own:
             continue
-        out += [m.group(0) for m in rx.finditer(t) if m.group(0) not in (user or "")]
+        for m in rx.finditer(t):
+            if m.group(0) not in user_s:
+                out.append(m.group(0))
+                covered.update(range(m.start(), m.end()))
+    # Also catch 1-char foreign script splices (both word-internal `サー가` and space/punct-separated `한국어 的 테스트`)
+    for k, rx in SINGLE_CHAR.items():
+        if k in own:
+            continue
+        for m in rx.finditer(t):
+            i = m.start()
+            if i in covered:
+                continue
+            ch = m.group(0)
+            if ch in user_s:
+                continue
+            out.append(ch)
+            covered.add(i)
+    # Catch Simplified-Chinese-only Hanzi inside Japanese targets (unless Chinese is explicitly allowed)
+    if tgt == "ja" and allow != "zh":
+        simp = _load_zh_simp_only()
+        if simp:
+            for ch in t:
+                if ch in simp and ch not in user_s:
+                    out.append(ch)
     return out
 
 

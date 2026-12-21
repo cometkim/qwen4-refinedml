@@ -381,7 +381,7 @@ def _score_row(task, row):
         if isinstance(data, list) and all(isinstance(x, dict) for x in data):
             payload_ok = True
             key = task["out_key"]
-            by_id = {str(x.get("i")): str(x.get(key, "")) for x in data if "i" in x}
+            by_id = {str(x.get("i")): (x.get(key) if isinstance(x.get(key), str) else "") for x in data if "i" in x}
             tgt = task["tgt"]
             for ent in task["entries"]:
                 eid = str(ent["i"])
@@ -405,7 +405,14 @@ def _score_row(task, row):
                         oth_scr = True
                     if tgt == "ko":
                         for bad, label in KNOWN_TRAPS:
-                            if bad in tr and bad not in src:
+                            if bad in src:
+                                continue
+                            if bad in ("서가", "가산"):
+                                pat = r"(?<![가-힣])" + re.escape(bad) + r"(?:(?![가-힣])|(?=(?:은|는|이|가|을|를|의|에|에서|에게|으로|로|와|과|도|만|까지|부터|처럼|보다|하고|하며|이다|입니다|이었다|였다)(?![가-힣])))"
+                                hit = bool(re.search(pat, tr))
+                            else:
+                                hit = bad in tr
+                            if hit:
                                 traps.append(label)
 
     return {

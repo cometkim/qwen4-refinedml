@@ -22,7 +22,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import env_paths as EP  # noqa: E402
-from p4_eval import max_run  # noqa: E402
+from p4_eval import answer_loop_info, max_run  # noqa: E402
 from p4_lang import foreign_runs  # noqa: E402
 from p4_lib import P4, jsonl, log, messages_of, parse_tool_calls, poolmap, student, write_jsonl  # noqa: E402
 from p4_toolbatch_eval import AGENT_TOOLS, hesitation_loop, malformed_tool_call  # noqa: E402
@@ -77,11 +77,154 @@ KNOWN_TRAPS = [
     ("베르세르커", "Berserker->베르세르커"),
 ]
 
-FORMAL_RX = re.compile(r"(?:합니다|습니다|입니다|됩니다|겠습니다|있습니다|없습니다|드립니다|바랍니다)(?:[.!?\s\"'\)]|$)")
-CASUAL_RX = re.compile(r"(?:네요|게요|해요|돼요|있어요|없어요|이에요|예요|거예요|아요|어요|여요|줘요|봐요)(?:[.!?\s\"'\)]|$)")
+_JONG_B_CLASS = "".join(chr(0xAC00 + i * 28 + 17) for i in range(19 * 21))
+FORMAL_RX = re.compile(
+    r"(?:[" + _JONG_B_CLASS + r"](?:니다|니까)|십시오)(?:[.!?,;:\s\"'\)\*`]|$)"
+)
+_FORMAL_EXACT_RX = re.compile(r"십시오(?:[.!?,;:\s\"'\)\*`]|$)")
+_FORMAL_NIDA_RX = re.compile(r"([가-힣])(?:니다|니까)(?:[.!?,;:\s\"'\)\*`]|$)")
+CASUAL_RX = re.compile(
+    r"(?:(?:네요|게요|해요|돼요|있어요|없어요|이에요|예요|거예요|아요|어요|여요|줘요|봐요|져요|세요|워요|죠|군요|거든요|잖아요)(?:[.!?,;:\s\"'\)\*`]|$)"
+    r"|(?:(?<!대중)(?<!한국)(?<!전통)(?<!유행)(?<!인기)(?<!트로트)(?<!옛)가요|나요|까요)(?:[.!?\n\"'\)\*`]|$))"
+)
 CIRCLE_RX = re.compile(r"\bgoing in circles\b", re.I)
 ACTUALLY_RX = re.compile(r"\bactually,\s*i\s+(?:should|realize|need to|think i)\b", re.I)
 GOING_WITH_RX = re.compile(r"I'm going with\s+'([^']{1,40})'", re.I)
+_BOUNDARY_KO_TRAPS = frozenset({"서가", "가산"})
+_KO_POSTPOSITIONS = r"(?:은|는|이|가|을|를|의|에|에서|에게|으로|로|와|과|도|만|까지|부터|처럼|보다|하고|하며|이다|입니다|이었다|였다)"
+
+
+def count_formal_endings(text):
+    """Count Korean formal 합쇼체 endings, covering ALL vowel-stem -ㅂ니다/-ㅂ니까 (깨집니다, 생깁니다, 바뀝니다, etc.)."""
+    if not text:
+        return 0
+    cnt = len(_FORMAL_EXACT_RX.findall(text))
+    for m in _FORMAL_NIDA_RX.finditer(text):
+        ch = m.group(1)
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3 and (code - 0xAC00) % 28 == 17:  # jongseong ㅂ
+            cnt += 1
+    return cnt
+
+
+def has_bad_content_trap(bad, text):
+    """Check a bad_content/translit trap without false-firing bare 2-char Korean nouns (`보고서가`, `문서가`, `가산점`),
+    while still catching particle-attached traps (`서가의`, `서가가`, `가산이`)."""
+    if not bad or not text:
+        return False
+    if bad in _BOUNDARY_KO_TRAPS:
+        pat = r"(?<![가-힣])" + re.escape(bad) + r"(?:(?![가-힣])|(?=" + _KO_POSTPOSITIONS + r"(?![가-힣])))"
+        return bool(re.search(pat, text))
+    return bad in text
+
+
+def _verbatim_path_in_blob(must_path, blob):
+    """Cross-platform path preservation check: normalizes backslashes and accepts split `cd <dir> && ... <leaf>`."""
+    if not must_path:
+        return True
+    norm_b = (blob or "").replace("\\", "/")
+    norm_m = str(must_path).replace("\\", "/").rstrip("/")
+    if norm_m in norm_b:
+        return True
+    if "/" in norm_m:
+        parent, leaf = norm_m.rsplit("/", 1)
+        if parent and leaf and parent in norm_b and leaf in norm_b:
+            return True
+    return False
+
+
+_POSIX_BASH_CACHE = None
+
+
+def find_posix_bash():
+    """Locate Git Bash / POSIX bash on Windows so sandbox Bash execution matches Linux Spark."""
+    global _POSIX_BASH_CACHE
+    if _POSIX_BASH_CACHE is not None:
+        return _POSIX_BASH_CACHE or None
+    if os.name != "nt":
+        _POSIX_BASH_CACHE = shutil.which("bash") or "/bin/sh"
+        return _POSIX_BASH_CACHE
+    candidates = [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+        shutil.which("bash") or "",
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and "system32" not in c.lower() and "windowsapps" not in c.lower():
+            _POSIX_BASH_CACHE = c
+            return _POSIX_BASH_CACHE
+    _POSIX_BASH_CACHE = ""
+    return None
+
+
+def _is_unsafe_sandbox_cmd(cmd):
+    """Block real sandbox-escape commands without false-blocking quoted CSS paths like `grep '../fonts'`."""
+    if any(bad in cmd for bad in ("rm -rf /", "sudo ", "curl ", "wget ", "ssh ")):
+        return True
+    if re.search(
+        r"(?:^|[;&|]\s*)(?:cd|rm|mv|cp|cat|ls|find|chmod|chown|head|tail|sed|awk|ln|tar|zip|unzip)\b[^;\n|&]*\.\.(?:[/\\\s;&|]|$)",
+        cmd,
+    ):
+        return True
+    if re.search(r"\.\.[/\\]\.\.", cmd):
+        return True
+    if re.search(r"\b(?:python|python3|node|perl|ruby)\b[^\n]*\.\.[/\\]", cmd):
+        return True
+    return False
+
+
+def run_sandbox_bash(cmd, cwd, timeout=8):
+    """Execute a sandboxed Bash command using POSIX bash + UTF-8 + python3 shim on Windows and Linux alike."""
+    if _is_unsafe_sandbox_cmd(cmd):
+        return "Error: command blocked by sandbox policy."
+    env = os.environ.copy()
+    env["LC_ALL"] = "C.UTF-8"
+    env["LANG"] = "C.UTF-8"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["MSYS_NO_PATHCONV"] = "1"
+    py_dir = os.path.dirname(sys.executable)
+    if py_dir:
+        env["PATH"] = py_dir + os.pathsep + env.get("PATH", "")
+    bash_bin = find_posix_bash()
+    try:
+        if bash_bin:
+            # Define python3/python functions on Windows if python3 binary is missing from PATH
+            preamble = ""
+            if os.name == "nt":
+                py_posix = sys.executable.replace("\\", "/")
+                preamble = f'python3() {{ "{py_posix}" "$@"; }}; python() {{ "{py_posix}" "$@"; }}; '
+            proc = subprocess.run(
+                [bash_bin, "-c", preamble + cmd],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        else:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        out = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
+        out = out.strip()
+        if len(out) > 4000:
+            out = out[:4000] + "\n... [truncated]"
+        return f"Exit code {proc.returncode}.\n{out}" if out else f"Command exited with code {proc.returncode}."
+    except subprocess.TimeoutExpired:
+        return f"Error: command timed out after {timeout}s."
+    except OSError as exc:
+        return f"Error: {exc}"
 
 
 def detect_cot_loop(think):
@@ -116,18 +259,21 @@ def detect_cot_loop(think):
 
 
 def detect_answer_rep(answer):
-    """Detect final-answer infinite repetition loops (the failure mode seen in long-context rollouts)."""
+    """Detect final-answer infinite repetition loops (including spaceless CJK/JA/ZH/TH doom loops)."""
     if not answer or len(answer) < 120:
         return False, ""
     mr = max_run(answer)
     if mr >= 4:
         return True, f"ans_ngram={mr}"
+    al = answer_loop_info(answer, k=16, min_char_rep=6)
+    if al["ans_hard"] or al["ans_crep"] >= 6:
+        return True, f"ans_char_rep={al['ans_crep']}"
     lines = [l.strip() for l in answer.splitlines() if len(l.strip()) >= 35]
     lc = collections.Counter(lines)
     top_l = lc.most_common(1)
     if top_l and top_l[0][1] >= 3:
         return True, f"ans_line_rep={top_l[0][1]}"
-    sents = [s.strip() for s in re.split(r"\n+|(?<=[.!?。])\s+", answer) if len(s.strip()) >= 35]
+    sents = [s.strip() for s in re.split(r"\n+|(?<=[.!?。！？])\s*", answer) if len(s.strip()) >= 20]
     sc = collections.Counter(sents)
     top_s = sc.most_common(1)
     if top_s and top_s[0][1] >= 3:
@@ -1649,22 +1795,7 @@ def run_task(task, tag, seed, preserve_thinking=True):
             cmd = str(args.get("command", "")).strip()
             if not cmd:
                 return "Error: empty command."
-            if any(bad in cmd for bad in ("..", "rm -rf /", "sudo ", "curl ", "wget ", "ssh ")):
-                return "Error: command blocked by sandbox policy."
-            try:
-                proc = subprocess.run(
-                    cmd, shell=True, cwd=sb, capture_output=True, text=True,
-                    encoding="utf-8", errors="replace", timeout=8,
-                )
-                out = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
-                out = out.strip()
-                if len(out) > 4000:
-                    out = out[:4000] + "\n... [truncated]"
-                return f"Exit code {proc.returncode}.\n{out}" if out else f"Command exited with code {proc.returncode}."
-            except subprocess.TimeoutExpired:
-                return "Error: command timed out."
-            except OSError as exc:
-                return f"Error: {exc}"
+            return run_sandbox_bash(cmd, sb, timeout=8)
         if name == "Glob":
             pat = str(args.get("pattern", "**/*")).replace("\\", "/")
             if ".." in pat or pat.startswith("/"):
@@ -1818,7 +1949,7 @@ def score_run(task, rec):
             path_fail = True
             fails.append(f"think_bad_path:{bp}")
     for mp in ref.get("must_paths") or []:
-        if mp not in tc_path_blob:
+        if not _verbatim_path_in_blob(mp, tc_path_blob):
             path_fail = True
             fails.append(f"missing_path:{mp}")
 
@@ -1843,45 +1974,74 @@ def score_run(task, rec):
                 fails.append(f"dup_bash:{needle_cmd}")
                 break
 
-    # 7b. Universal tool-call loop detection (catches identical consecutive calls or exhausting max_rounds without stopping!)
+    # 7b. Universal tool-call loop detection: catches consecutive repeats, >=3 repeats anywhere, OR non-consecutive
+    # repeats with NO mutating tool (Write/Edit) between them — without falsely failing valid Read -> Edit -> Read!
     tool_loop = False
     if len(all_tc) >= 2:
-        sig_prev = None
-        for c in all_tc:
-            sig = (c.get("name"), json.dumps(c.get("arguments") or {}, sort_keys=True, ensure_ascii=False))
-            if sig == sig_prev:
-                tool_loop = True
-                fails.append(f"dup_tool_call:{c.get('name')}")
+        sigs = [
+            (c.get("name"), json.dumps(c.get("arguments") or {}, sort_keys=True, ensure_ascii=False)) for c in all_tc
+        ]
+        sig_counts = collections.Counter(sigs)
+        top_sig, top_cnt = sig_counts.most_common(1)[0]
+        dup_tool = None
+        for i_s in range(1, len(sigs)):
+            if sigs[i_s] == sigs[i_s - 1]:
+                dup_tool = sigs[i_s][0]
                 break
-            sig_prev = sig
-    if task["cat"] == "r2hard" and rec.get("calls", 0) >= 4 and rec.get("finish") == "tool_calls":
+        if dup_tool is None and top_cnt >= 3:
+            dup_tool = top_sig[0]
+        if dup_tool is None and top_cnt >= 2:
+            # Flag non-consecutive repeat only when no mutating Write/Edit occurred between its occurrences
+            last_idx = {}
+            for i_s, sg in enumerate(sigs):
+                if sg in last_idx:
+                    between = {sigs[j][0] for j in range(last_idx[sg] + 1, i_s)}
+                    if not (between & {"Write", "Edit"}):
+                        dup_tool = sg[0]
+                        break
+                last_idx[sg] = i_s
+        if dup_tool is not None:
+            tool_loop = True
+            fails.append(f"dup_tool_call:{dup_tool}")
+    if rec.get("finish") == "tool_calls" and (
+        (task["cat"] == "r2hard" and rec.get("calls", 0) >= 4) or rec.get("calls", 0) >= 6
+    ):
         tool_loop = True
         fails.append(f"unended_tool_loop(calls={rec.get('calls')})")
-    # 8. Written/edited file content & JSON validity & transliteration traps
+    # 8. Written/edited file content & JSON validity & transliteration traps (prefer disk `files_after` state!)
     writes = [c for c in all_tc if c.get("name") == "Write"]
     written_blob = "\n".join(str((c.get("arguments") or {}).get("content", "")) for c in writes)
+    for rel in ref.get("expect_file_exists") or []:
+        if rel not in files_after:
+            fails.append(f"file_not_created:{rel}")
     for rel, needle in (ref.get("expect_file_contains") or {}).items():
         if needle not in (files_after.get(rel) or ""):
             fails.append(f"file_missing:{rel}:{needle}")
+    target_paths = [mp for mp in (ref.get("must_paths") or []) if mp in files_after]
     if ref.get("expect_json"):
-        if not writes:
+        raw_c = files_after[target_paths[-1]] if target_paths else (str((writes[-1].get("arguments") or {}).get("content", "")) if writes else "")
+        if not raw_c.strip():
             fails.append("no_write_json")
         else:
-            raw_c = str((writes[-1].get("arguments") or {}).get("content", ""))
             try:
                 obj = json.loads(raw_c)
                 if ref.get("min_json_len") and len(obj) < ref["min_json_len"]:
                     fails.append(f"json_short:{len(obj)}<{ref['min_json_len']}")
             except (ValueError, TypeError):
                 fails.append("invalid_json")
-    check_blob = written_blob if written_blob else ("\n".join(files_after.values()) or all_ans)
+    if target_paths:
+        check_blob = "\n".join(files_after[p] for p in target_paths)
+    elif ref.get("expect_file_contains"):
+        check_blob = "\n".join(files_after.get(rel, "") for rel in ref["expect_file_contains"])
+    else:
+        check_blob = written_blob if written_blob else ("\n".join(files_after.values()) or all_ans)
     translit_fail = False
     for mc in ref.get("must_content") or []:
         if mc not in check_blob:
             translit_fail = True
             fails.append(f"missing_content:{mc}")
     for bc in ref.get("bad_content") or []:
-        if bc in check_blob:
+        if has_bad_content_trap(bc, check_blob):
             translit_fail = True
             fails.append(f"trap:{bc}")
 
@@ -1894,25 +2054,30 @@ def score_run(task, rec):
         elif str(needle).lower() not in ans_low:
             fails.append(f"missing_ans:{needle}")
 
-    # 10. Korean formal register (~합니다) check
+    # 10. Korean formal register (~합니다 / vowel-stem -ㅂ니다) check — zero casual mixing allowed!
     reg_fail = False
     if ref.get("require_formal"):
-        f_cnt = len(FORMAL_RX.findall(all_ans))
+        f_cnt = count_formal_endings(all_ans)
         c_cnt = len(CASUAL_RX.findall(all_ans))
-        if c_cnt > 0 and (f_cnt == 0 or c_cnt >= f_cnt):
+        if c_cnt > 0:
             reg_fail = True
             fails.append(f"casual_register(formal={f_cnt},casual={c_cnt})")
         elif f_cnt == 0 and len(all_ans) > 20:
             reg_fail = True
             fails.append("no_formal_ending")
 
-    # 11. Cross-script leakage in prose answers (for register, longctx, and non-tool r2hard answers)
+    # 11. Cross-script leakage in prose answers (enabled across ALL categories when final answer prose exists)
     oth_scr = False
-    if (task["cat"] in ("register", "longctx") or (task["cat"] == "r2hard" and ref.get("expect_no_tool"))) and all_ans:
-        # Exclude code snippets / original quoted terms from user prompt
-        user_txt = "\n".join(m.get("content") or "" for m in task["turns"] if m.get("role") == "user")
+    if all_ans and all_ans.strip():
+        # Exclude code snippets / original quoted terms from prior turns (user/assistant/tool) & seed files
+        ctx_txt = "\n".join(
+            str(m.get("content") or m.get("answer") or "")
+            for m in task["turns"]
+            if m.get("role") in ("user", "assistant", "tool")
+        )
+        seed_txt = "\n".join(str(k) + "\n" + str(v) for k, v in (ref.get("seed_files") or {}).items())
         clean_ans = re.sub(r"```[\s\S]*?```|`[^`]+`", " ", all_ans)
-        if foreign_runs(clean_ans, ref.get("tgt", "ko"), user_txt) > 0:
+        if foreign_runs(clean_ans, ref.get("tgt", "ko"), ctx_txt + "\n" + seed_txt) > 0:
             oth_scr = True
             fails.append("oth_script")
 

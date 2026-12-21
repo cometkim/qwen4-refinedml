@@ -28,7 +28,7 @@ ToolsField = bool | list[ToolDefinition]
 class ToolCall(BaseModel, extra="forbid"):
     id: str = ""
     name: NonEmptyStr
-    arguments: dict[str, Any] | str = Field(default_factory=dict)
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 class Turn(BaseModel, extra="forbid"):
@@ -40,15 +40,27 @@ class Turn(BaseModel, extra="forbid"):
     tool_call_id: str | None = None
     issues: list[Any] | None = None
     focus: list[Any] | None = None
+    mask: bool | None = None
 
     @model_validator(mode="after")
     def _validate_role_fields(self) -> Self:
-        if self.role in ("system", "user") and self.content is None:
-            raise ValueError(f"role={self.role!r} requires non-null `content`")
-        if self.role == "tool" and (self.content is None or not self.tool_call_id):
+        if self.role in ("system", "user") and not (self.content or "").strip():
+            raise ValueError(f"role={self.role!r} requires non-empty `content`")
+        if self.role == "tool" and (self.content is None or not (self.tool_call_id or "").strip()):
             raise ValueError("role='tool' requires both `content` and `tool_call_id`")
-        if self.role == "assistant" and self.answer is None and not self.tool_calls:
-            raise ValueError("role='assistant' requires `answer` or `tool_calls`")
+        if self.role == "assistant":
+            has_ans = bool((self.answer or "").strip())
+            has_tc = bool(self.tool_calls)
+            if not has_ans and not has_tc:
+                raise ValueError("role='assistant' requires non-empty `answer` or `tool_calls`")
+            if self.focus is not None:
+                ans_len = len((self.answer or "").strip())
+                for item in self.focus:
+                    if not isinstance(item, list) or len(item) < 2:
+                        raise ValueError(f"invalid focus range entry: {item!r}")
+                    s, e = int(item[0]), int(item[1])
+                    if s < 0 or e < s or e > ans_len:
+                        raise ValueError(f"focus range [{s}, {e}) out of bounds for answer len {ans_len}")
         return self
 
 
@@ -60,7 +72,9 @@ class ConversationRow(BaseModel, extra="forbid"):
     effort: EffortLevel
     turns: Annotated[list[Turn], Field(min_length=2)]
     tools: ToolsField = False
-    history: str | None = None
+    history: Literal["keep", "drop"] | None = None
+    preserve_thinking: bool | None = None
+    learn_last_n: Annotated[int, Field(ge=1)] | None = None
     part: str | None = None
     lang: str | None = None
     fresh: bool | None = None
@@ -71,6 +85,22 @@ class ConversationRow(BaseModel, extra="forbid"):
         roles = {t.role for t in self.turns}
         if "user" not in roles or "assistant" not in roles:
             raise ValueError("ConversationRow must contain at least one 'user' and one 'assistant' turn")
+        if self.turns[-1].role != "assistant":
+            raise ValueError("ConversationRow must end on an 'assistant' turn")
+        has_tc = any(bool(t.tool_calls) for t in self.turns if t.role == "assistant")
+        if has_tc and not self.tools:
+            raise ValueError("ConversationRow has tool_calls but `tools` is False/empty")
+        seen_ids: set[str] = set()
+        ass_turns = [t for t in self.turns if t.role == "assistant"]
+        if all(bool(t.mask) for t in ass_turns):
+            raise ValueError("ConversationRow cannot mask every assistant turn")
+        for t in self.turns:
+            if t.role == "assistant" and t.tool_calls:
+                for c in t.tool_calls:
+                    if c.id:
+                        seen_ids.add(c.id)
+            elif t.role == "tool" and (not seen_ids or t.tool_call_id not in seen_ids):
+                raise ValueError(f"role='tool' tool_call_id={t.tool_call_id!r} not declared by prior assistant turn")
         return self
 
     def first_user_prompt(self) -> str:
@@ -100,10 +130,18 @@ class PrefixExitRow(BaseModel, extra="forbid"):
     effort: EffortLevel
     prefix: NonEmptyStr
     learn: NonEmptyStr
-    turns: list[Turn] = Field(default_factory=list)
+    turns: Annotated[list[Turn], Field(min_length=1)]
     tools: ToolsField = False
     lang: str | None = None
     part: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_prefix_exit(self) -> Self:
+        if self.effort == "off":
+            raise ValueError("PrefixExitRow cannot use effort='off'")
+        if "</think>" not in self.learn:
+            raise ValueError("PrefixExitRow `learn` must contain '</think>'")
+        return self
 
     def first_user_prompt(self) -> str:
         for t in self.turns:

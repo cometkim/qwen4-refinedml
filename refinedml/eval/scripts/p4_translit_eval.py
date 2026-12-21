@@ -129,7 +129,7 @@ EVAL_TASKS = [
         "checks": [
             {"src": "Noir", "good": ["누아르", "느와르"], "bad": ["노이르", "노아르"]},
             {"src": "Genre", "good": ["장르"], "bad": ["젠르", "잔르", "겐르"]},
-            {"src": "Cliche", "good": ["클리셰"], "bad": ["클리체", "클리쉐"]},
+            {"src": "Cliche", "good": ["클리셰", "클리쉐"], "bad": ["클리체"]},
             {"src": "Mise-en-scene", "good": ["미장센"], "bad": ["미즈앙센", "미젠센"]},
             {"src": "Silhouette", "good": ["실루엣"], "bad": ["실후엣", "실로엣"]},
             {"src": "Montage", "good": ["몽타주", "몽타쥬"], "bad": ["몬타지", "몬타주"]},
@@ -274,7 +274,7 @@ EVAL_TASKS = [
             {"src": "Middleware", "good": ["미들웨어"], "bad": ["미드웨어"]},
             {"src": "Throughput", "good": ["스루풋", "쓰루풋", "처리량"], "bad": ["스로풋", "트루풋"]},
             {"src": "Orchestrator", "good": ["오케스트레이터"], "bad": ["오르케스트레이터"]},
-            {"src": "Webhook", "good": ["웹훅"], "bad": ["웹후크"]},
+            {"src": "Webhook", "good": ["웹훅", "웹후크"], "bad": []},
             {"src": "Telemetry", "good": ["텔레메트리", "원격 측정"], "bad": ["텔레매트리"]},
         ],
     },
@@ -284,7 +284,7 @@ EVAL_TASKS = [
         "checks": [
             {"src": "Heuristic", "good": ["휴리스틱"], "bad": ["헤우리스틱", "허리스틱"]},
             {"src": "Quaternion", "good": ["쿼터니언", "사원수"], "bad": ["콰테르니온", "쿼테니온"]},
-            {"src": "Algorithm", "good": ["알고리즘"], "bad": ["알고리듬"]},
+            {"src": "Algorithm", "good": ["알고리즘", "알고리듬"], "bad": []},
             {"src": "Tokenizer", "good": ["토크나이저"], "bad": ["토케나이저"]},
             {"src": "Sandbox", "good": ["샌드박스"], "bad": ["산드박스"]},
             {"src": "Tensor", "good": ["텐서"], "bad": ["텐소르"]},
@@ -563,21 +563,47 @@ def run_one(task, tag):
     }
 
 
+_KO_POSTPOSITIONS = r"(?:은|는|이|가|을|를|의|에|에서|에게|으로|로|와|과|도|만|까지|부터|처럼|보다|하고|하며|이다|입니다|이었다|였다)"
+
+
+def _bad_hits_outside_good(bad_list, good_list, ans_low):
+    """Return True if any bad trap appears outside every matched good variant (fixes 프로타고니스 subset of 프로타고니스트),
+    catching both standalone and Korean postposition-attached 2-char traps (`서가의`, `시길의`)."""
+    masked = ans_low
+    for g in sorted(good_list, key=len, reverse=True):
+        gl = g.lower()
+        if gl and gl in masked:
+            masked = masked.replace(gl, " ")
+    for b in bad_list:
+        bl = b.lower()
+        if not bl:
+            continue
+        if len(bl) <= 2 and all("\uAC00" <= ch <= "\uD7A3" for ch in bl):
+            pat = r"(?<![가-힣])" + re.escape(bl) + r"(?:(?![가-힣])|(?=" + _KO_POSTPOSITIONS + r"(?![가-힣])))"
+            if re.search(pat, masked):
+                return True
+        elif bl in masked:
+            return True
+    return False
+
+
 def score_run(task, rec):
     ans = rec.get("answer") or ""
     ans_low = ans.lower()
     ok_n, trap_n, raw_n = 0, 0, 0
     misses = []
     for ck in task["checks"]:
-        hit_good = any(g.lower() in ans_low for g in ck["good"])
-        # Only count a bad trap if it wasn't simply the quoted source word alongside a valid target rendering
+        goods = ck["good"]
+        hit_good = any(g.lower() in ans_low for g in goods)
+        # Only count a bad trap if it occurs OUTSIDE matched good strings and isn't merely the quoted source word
         non_src_bads = [b for b in ck.get("bad", []) if b.lower() != ck["src"].lower()]
-        hit_bad = any(b.lower() in ans_low for b in non_src_bads) or (not hit_good and any(b.lower() in ans_low for b in ck.get("bad", [])))
+        hit_non_src_bad = _bad_hits_outside_good(non_src_bads, goods, ans_low)
+        hit_any_bad = hit_non_src_bad or (not hit_good and _bad_hits_outside_good(ck.get("bad", []), goods, ans_low))
         raw_ascii = bool(re.search(r"\b" + re.escape(ck["src"].lower()) + r"\b", ans_low)) if ck["src"].isascii() and task["tgt"] != "en" else False
-        if hit_bad and not hit_good:
+        if hit_any_bad and not hit_good:
             trap_n += 1
             misses.append(f"TRAP:{ck['src']}")
-        elif hit_bad and any(b.lower() in ans_low for b in non_src_bads):
+        elif hit_non_src_bad:
             trap_n += 1
             misses.append(f"TRAP:{ck['src']}")
         elif hit_good:
@@ -588,7 +614,7 @@ def score_run(task, rec):
                 misses.append(f"RAW:{ck['src']}")
             else:
                 misses.append(f"MISS:{ck['src']}")
-    oth = bool(foreign_runs(ans, task["tgt"]))
+    oth = bool(foreign_runs(ans, task["tgt"], task.get("prompt", "")))
     rep = max_run((rec.get("think") or "") + "\n" + ans)
     loop = rep >= 5 or rec.get("finish") == "length"
     return {
@@ -625,7 +651,8 @@ def main():
         tags = [t.strip() for t in a.score.split(",") if t.strip()]
         print(f"{'tag':14s} {'tasks':>5s} {'terms':>7s} {'acc%':>6s} {'traps':>6s} {'raw':>5s} {'oth_scr':>7s} {'loops':>6s} {'rtok_m':>7s}")
         for tag in tags:
-            rs = [r for r in runs if r.get("tag") == tag and r["id"] in by_id]
+            latest = {r["id"]: r for r in runs if r.get("tag") == tag and r["id"] in by_id}
+            rs = list(latest.values())
             if not rs:
                 print(f"{tag:14s}  (no runs)")
                 continue

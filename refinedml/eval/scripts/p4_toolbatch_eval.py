@@ -334,29 +334,8 @@ def run_task(task, tag, seed):
             cmd = str(args.get("command", "")).strip()
             if not cmd:
                 return "Error: empty command."
-            # Allow safe read/verify commands inside the isolated sandbox directory (never outside sb)
-            if any(bad in cmd for bad in ("..", "rm -rf /", "sudo ", "curl ", "wget ", "ssh ")):
-                return "Error: command blocked by sandbox policy."
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    shell=True,
-                    cwd=sb,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=8,
-                )
-                out = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
-                out = out.strip()
-                if len(out) > 4000:
-                    out = out[:4000] + "\n... [truncated]"
-                return f"Exit code {proc.returncode}.\n{out}" if out else f"Command exited with code {proc.returncode}."
-            except subprocess.TimeoutExpired:
-                return "Error: command timed out after 8s."
-            except OSError as exc:
-                return f"Error: {exc}"
+            from p4_agentic_eval import run_sandbox_bash
+            return run_sandbox_bash(cmd, sb, timeout=8)
         if name == "Glob":
             pat = str(args.get("pattern", "**/*")).replace("\\", "/")
             if ".." in pat or pat.startswith("/"):
@@ -374,7 +353,7 @@ def run_task(task, tag, seed):
     finish = None
     raw_defects = []
     for rnd in range(5):
-        reply = student(messages_of(conv), effort=task["effort"], seed=(seed + 7 * rnd) % 2**31, temperature=0.7, max_tokens=16384, tools=task["tools"])
+        reply = student(messages_of(conv, with_reasoning=True), effort=task["effort"], seed=(seed + 7 * rnd) % 2**31, temperature=0.7, max_tokens=16384, tools=task["tools"])
         calls += 1
         rt += reply["reasoning_tokens"] or 0
         ct += reply["completion_tokens"] or 0
@@ -403,7 +382,8 @@ def score_tags(tags):
     runs = jsonl(RUNS_OUT)
     print(f"{'tag':14s} {'n':>3s} {'write':>6s} {'malf':>5s} {'hesit':>6s} {'rep5':>5s} {'cut':>4s} {'full/ok':>8s} {'mk_lost':>7s} {'oth_scr':>7s} {'rtok_med':>8s}")
     for tag in tags:
-        rs = [r for r in runs if r.get("tag") == tag and r["id"] in tasks]
+        latest = {r["id"]: r for r in runs if r.get("tag") == tag and r["id"] in tasks}
+        rs = list(latest.values())
         if not rs:
             print(f"{tag:14s}   (no runs)")
             continue

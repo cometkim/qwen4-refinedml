@@ -14,6 +14,6 @@ PositiveFloat = Annotated[float, Field(gt=0.0)]
 UnitFloat = Annotated[float, Field(ge=0.0, le=1.0)]
 Sha256Hex = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$")]
 
-EffortLevel = Literal["high", "low", "off"]
+EffortLevel = Literal["high", "low", "off", "xhigh"]
 TurnRole = Literal["system", "user", "assistant", "tool"]
 CheckStatus = Literal["PASS", "WARN", "FAIL"]

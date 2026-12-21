@@ -1,0 +1,87 @@
+# Qwen4-35B-A3B-RefinedML — Stage 1 r4a Clean-Slate Audited KL-Anchored rsLoRA SFT
+# Built from the 6-subagent forensic audit + 4-auditor pre-use sign-off (P0=0, P1=0):
+#   - Clean start from unmodified stock Qwen4-35B-A3B (NO rejected checkpoint reuse, NO static head edit)
+#   - Clean-slate `data_r4/` corpus (2,650 train + 131 strictly disjoint val-r4-* rows; 0% train/val/eval overlap):
+#       * 05_r4_core_off (1,293), 05_r4_euro6 (176), 05_r4_translit_off (495), 05_r4_anchors (514),
+#         05_r4_multiturn_u4 (28), 05_r4_multiturn_thinking (24), 05_r4_agentic (120, 7 families, 1:1 effort parity,
+#         100% real sandbox exec, SWE-Lego error masking, ReleaseSynth compaction, cross-scaffold schemas)
+#   - Runs on the P0-fixed `train_lora.py` (`combine_pass_losses` removes 34-65% CE/KL dilution; `n_ban` counts only
+#     active answer tokens; `EXEMPT_SPAN_RX` exempts inline backticks; TITO `preserve_thinking=True` parity)
+#   - Retains r1a's proven translation balance (`lr = 2.5e-5`, `kl_anchor = 0.10`, calibrated prose-only answer
+#     `script_ban_answer = 0.35` / `script_ban_english_answer = 0.35` for undiluted answer-only `n_ban`) and r2a's
+#     mechanistic loop-circuit reach (`self_attn.{q,o}_proj`, L16..L39 `linear_attn.out_proj`, `shared_expert`,
+#     L12..L39 `mlp.gate` Router LoRA `r=4`) while freezing `lm_head`, 256 routed experts, and DeltaNet recurrence.
+
+[run]
+name = "r4a"
+description = "Stage 1 r4a Clean-Slate Audited KL-rsLoRA SFT (data_r4 2,650 rows, lr=2.5e-5, kl=0.10, undiluted CE/KL)"
+
+[paths]
+weights = "weights/Qwen4-35B-A3B"
+train_jsonl = "runs/assembled/train-r4a.jsonl"
+runs_dir = "runs"
+resume_adapter = ""
+eval_vals = [
+    "data_r4/validation/val-r4-core.jsonl",
+    "data_r4/validation/val-r4-euro6-translit.jsonl",
+    "data_r4/validation/val-r4-multiturn.jsonl",
+    "data_r4/validation/val-r4-agentic.jsonl",
+]
+diag_files = ["data_r4/validation/val-r4-core.jsonl"]
+
+[train]
+epochs = 1
+lr = 2.5e-5
+rank = 16
+alpha = 16
+rslora = true
+no_lm_head = true
+targets = [
+    "self_attn.o_proj",
+    "self_attn.q_proj",
+    "layers\\.(1[6-9]|2[0-9]|3[0-9])\\.linear_attn\\.out_proj",
+    "shared_expert.gate_proj",
+    "shared_expert.up_proj",
+    "shared_expert.down_proj",
+]
+router_lora_rank = 4
+router_lora_alpha = 4.0
+router_lora_layers = "12..39"
+router_lr_mult = 0.25
+accum = 8
+batch = 16
+token_cap = 8192
+max_len = 16384
+bucket = 16
+head_chunk = 512
+focus_weight = 1.0
+experts = "bf16"
+ngram = "file"
+mem_cap = 0.85
+checkpoint = true
+save_every = 60
+
+# Prose-only script-hinge regularization (calibrated for undiluted answer-only `n_ban`):
+# - CoT (`script_ban`, `script_ban_english`): unconstrained (0.0/0.0) to protect bilingual reasoning & glossary planning
+# - Final Answer prose (`script_ban_answer`, `script_ban_english_answer`): 0.35/0.35 (matches pre-fix effective push)
+# - <tool_call>...</tool_call>, ```...``` fences, and inline `...` code spans: 100% exempted
+script_ban = 0.0
+script_ban_english = 0.0
+script_ban_answer = 0.35
+script_ban_english_answer = 0.35
+script_ban_eps = 3e-4
+exempt_tool_calls = true
+
+# Selective forward-KL anchor at r1a's proven 0.10 strength (exempt on focus-edited spans):
+kl_anchor = 0.10
+kl_mode = "forward"
+kl_exempt_focus = true
+
+# Blackwell SM120/SM121 acceleration + empty-think guard:
+optimizer = "adamw_bf16"
+lora_dtype = "bf16"
+blackwell_fuse = true
+triton_grouped_mm = true
+fla_conv1d = true
+mask_empty_think = true
+static_edit = ""

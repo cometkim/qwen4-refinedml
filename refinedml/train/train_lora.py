@@ -468,13 +468,40 @@ NL = chr(10)
 
 def tool_call_text(calls):
     """a tool call the way the chat template renders it (its render_tool_calls)"""
-    out = ""
+    blocks = []
     for c in calls:
-        out += "<tool_call>" + NL + "<function=%s>" % c["name"] + NL
+        out = "<tool_call>" + NL + "<function=%s>" % c["name"] + NL
         for k, v in (c.get("arguments") or {}).items():
             out += "<parameter=%s>" % k + NL + (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)) + NL + "</parameter>" + NL
         out += "</function>" + NL + "</tool_call>"
-    return out
+        blocks.append(out)
+    return NL.join(blocks)
+
+
+def _normalize_chat_messages(turns, *, effort, preserve):
+    """Normalize training row turns into Qwen4 chat-template messages (preserving prior reasoning when requested)."""
+    msgs, assist = [], []
+    for t in turns:
+        if t["role"] == "assistant":
+            m = {"role": "assistant", "content": (t.get("answer") if "answer" in t else t.get("content") or "").strip()}
+            if preserve and effort != "off" and (t.get("think") or "").strip():
+                m["reasoning_content"] = t["think"].strip()
+            if t.get("tool_calls"):
+                m["tool_calls"] = [
+                    {
+                        "id": c.get("id", "call_0"),
+                        "type": "function",
+                        "function": {"name": c["name"], "arguments": dict(c["arguments"])},
+                    }
+                    for c in t["tool_calls"]
+                ]
+            msgs.append(m)
+            assist.append(t)
+        elif t["role"] == "tool":
+            msgs.append({"role": "tool", "tool_call_id": t.get("tool_call_id", "call_0"), "content": t.get("content", "")})
+        else:
+            msgs.append({"role": t["role"], "content": t.get("content", "")})
+    return msgs, assist
 
 
 def gen_offsets(tok, gen, ids):
@@ -490,6 +517,8 @@ def gen_offsets(tok, gen, ids):
 def token_range(tok, gen, c0, c1, ids):
     """the positions - among IDS, the tokens of GEN - of the tokens whose letters lie in [c0, c1) of GEN; None without
     the tokenizer's offsets"""
+    if c1 <= c0:
+        return []
     offs = gen_offsets(tok, gen, ids)
     return None if offs is None else [p for p, (s, e) in enumerate(offs) if s < c1 and c0 < e]
 
@@ -505,14 +534,21 @@ def focus_positions(tok, gen, a0, ranges, ids):
     return [(p, max(w for s, e, w in spans if s < b and a < e)) for p, (a, b) in enumerate(offs) if any(s < b and a < e for s, e, w in spans)]
 
 
-EXEMPT_SPAN_RX = re.compile(r"<tool_call>[\s\S]*?(?:</tool_call>|$)|```[\s\S]*?(?:```|$)")
+EXEMPT_SPAN_RX = re.compile(r"<tool_call>[\s\S]*?</tool_call>|```[\s\S]*?```|(?<!`)`[^`\n]+`(?!`)")
 
 
-def exempt_token_positions(tok, gen, ids, extra_char_spans=()):
+def exempt_token_positions(tok, gen, ids, extra_char_spans=(), segment_spans=None):
     """sorted token positions inside IDS that overlap any <tool_call>...</tool_call>, fenced code block (```...```),
-    or explicit EXTRA_CHAR_SPANS in GEN.  Falls back to cumulative token-text span matching when the tokenizer has no
-    offset mapping so tool calls are never left unexempted."""
-    spans = [(m.start(), m.end()) for m in EXEMPT_SPAN_RX.finditer(gen)]
+    inline backtick span (`...`), or explicit EXTRA_CHAR_SPANS in GEN.  Scans SEGMENT_SPANS independently when
+    provided so an unclosed fence in `<think>` can never span across `</think>` into `<answer>`."""
+    spans = []
+    segs = segment_spans if segment_spans is not None else ((0, len(gen)),)
+    for seg_s, seg_e in segs:
+        if seg_e <= seg_s:
+            continue
+        sub = gen[seg_s:seg_e]
+        for m in EXEMPT_SPAN_RX.finditer(sub):
+            spans.append((seg_s + m.start(), seg_s + m.end()))
     for s, e in extra_char_spans:
         if e > s:
             spans.append((s, e))
@@ -547,30 +583,18 @@ def encode_conv(tok, ex, max_len, focus=None, marks=None, exempt=None, mask_empt
     <think> dropped from the labels, so the row teaches its answer and tool call but never "close the thinking at once"."""
     tools = ex["tools"] if isinstance(ex.get("tools"), list) else ([WRITE] if ex.get("tools") else None)
     effort = ex["effort"]
-    keep = ex.get("history", "keep") == "keep"
-    msgs, assist = [], []
-    for t in ex["turns"]:
-        if t["role"] == "assistant":
-            m = {"role": "assistant", "content": (t.get("answer") or "").strip()}
-            if keep and effort != "off" and (t.get("think") or "").strip():
-                m["reasoning_content"] = t["think"].strip()
-            if t.get("tool_calls"):
-                m["tool_calls"] = [{"id": c.get("id", "call_0"), "type": "function",      # the template wants the arguments as a dict
-                                    "function": {"name": c["name"], "arguments": dict(c["arguments"])}} for c in t["tool_calls"]]
-            msgs.append(m)
-            assist.append(t)
-        elif t["role"] == "tool":
-            msgs.append({"role": "tool", "tool_call_id": t.get("tool_call_id", "call_0"), "content": t.get("content", "")})
-        else:
-            msgs.append({"role": t["role"], "content": t.get("content", "")})
+    hist_mode = ex.get("history") or "keep"
+    keep = hist_mode == "keep"
+    preserve = bool(ex["preserve_thinking"]) if ex.get("preserve_thinking") is not None else (effort != "off")
+    learn_last_n = ex.get("learn_last_n")
+    msgs, assist = _normalize_chat_messages(ex["turns"], effort=effort, preserve=preserve)
     try:
         full = tok.apply_chat_template(
-            msgs, tools=tools, add_generation_prompt=False, tokenize=False, reasoning_effort=effort, preserve_thinking=keep
+            msgs, tools=tools, add_generation_prompt=False, tokenize=False, reasoning_effort=effort, preserve_thinking=preserve
         )
     except TypeError:
         full = tok.apply_chat_template(msgs, tools=tools, add_generation_prompt=False, tokenize=False, reasoning_effort=effort)
     head = HEAD + ("</think>" if effort == "off" else "")
-    end = tok(END, add_special_tokens=False)["input_ids"]
     ids, labels, pos, k = [], [], 0, 0
 
     def piece(text, learn):
@@ -583,26 +607,36 @@ def encode_conv(tok, ex, max_len, focus=None, marks=None, exempt=None, mask_empt
         if a < 0:
             break
         b = full.find(END, a)
+        if b < 0:
+            raise ValueError(f"encode_conv: unclosed assistant turn in {ex.get('id')}")
+        if k >= len(assist):
+            raise ValueError(f"encode_conv: assistant head overflow ({k + 1} > {len(assist)}) in {ex.get('id')}")
         piece(full[pos:a + len(head)], False)
         t = assist[k]
-        learned = keep or k == len(assist) - 1
+        if t.get("mask"):
+            learned = False
+        elif learn_last_n is not None:
+            learned = k >= len(assist) - int(learn_last_n)
+        else:
+            learned = keep or k == len(assist) - 1
         if not learned:
             at_end = []
             piece(full[a + len(head):b], False)          # the template's own compact form of an earlier turn
         else:
             calls = tool_call_text(t.get("tool_calls") or [])
             answer = (t.get("answer") or "").strip()
+            body = (answer + NL + calls) if (answer and calls) else (answer or calls)
             if effort == "off":
-                gen = NL * 2 + answer + calls
+                gen = NL * 2 + body
             else:
-                gen = NL + (t.get("think") or "").strip() + NL + "</think>" + NL * 2 + answer + calls
+                gen = NL + (t.get("think") or "").strip() + NL + "</think>" + NL * 2 + body
             base = len(ids)
             piece(gen, True)
             if mask_empty_think and effort != "off" and not (t.get("think") or "").strip():
                 close = tok(NL + NL + "</think>", add_special_tokens=False)["input_ids"]
                 if ids[base : base + len(close)] == close:
                     labels[base : base + len(close)] = [-100] * len(close)
-            a0 = len(gen) - len(answer) - len(calls)
+            a0 = len(gen) - len(body)
             if focus is not None and answer and t.get("focus"):
                 found = focus_positions(tok, gen, a0, t["focus"], ids[base:])
                 if found is None:
@@ -612,19 +646,32 @@ def encode_conv(tok, ex, max_len, focus=None, marks=None, exempt=None, mask_empt
             # a range empty at the answer's end: what a teacher took off the end (scripts/p4_focus.py); the end token weighs there
             at_end = [r[0] for s, e, *r in t.get("focus") or [] if s == e == len(answer) and r] if focus is not None and answer else []
             if marks is not None:
-                head0 = a0 - len(NL) - len("</think>") if effort != "off" else 0
+                head0 = a0 - len(NL * 2) - len("</think>") - len(NL) if effort != "off" else 0
                 think = token_range(tok, gen, len(NL) if effort != "off" else 0, head0, ids[base:])
                 said = token_range(tok, gen, a0, len(gen), ids[base:])
                 marks.append(None if think is None or said is None else ([base + p for p in think], [base + p for p in said]))
             if exempt is not None:
-                extra = ((a0 + len(answer), len(gen)),) if calls else ()
-                exempt.extend(base + p for p in exempt_token_positions(tok, gen, ids[base:], extra_char_spans=extra))
+                calls_start = len(gen) - len(calls)
+                extra = ((calls_start, len(gen)),) if calls else ()
+                if effort != "off":
+                    think_end = a0 - len(NL * 2) - len("</think>") - len(NL)
+                    segs = ((len(NL), max(len(NL), think_end)), (a0, calls_start))
+                else:
+                    segs = ((a0, calls_start),)
+                exempt.extend(
+                    base + p
+                    for p in exempt_token_positions(tok, gen, ids[base:], extra_char_spans=extra, segment_spans=segs)
+                )
         piece(END, learned)
         if at_end and focus is not None and learned:
             focus["pos"].extend((len(ids) - 1, w) for w in at_end)   # the label of the end token, predicted from the state before it
         pos = b + len(END)
         k += 1
+    if k != len(assist):
+        raise ValueError(f"encode_conv: aligned {k}/{len(assist)} assistant turns in {ex.get('id')}")
     piece(full[pos:], False)
+    if not ex.get("kd") and not any(x >= 0 for x in labels):
+        raise ValueError(f"encode_conv: zero learned tokens in {ex.get('id')}")
     return (ids, labels) if len(ids) <= max_len else None
 
 
@@ -634,11 +681,20 @@ def encode_exit(tok, ex, max_len, marks=None, exempt=None):
     three times, which is not learned (the loop is not what to teach); then "learn" - what it says next: the sentences that
     notice the circle and settle the matter, the end of the thinking, the answer - and the end token, learned"""
     tools = ex["tools"] if isinstance(ex.get("tools"), list) else ([WRITE] if ex.get("tools") else None)
-    text = tok.apply_chat_template(ex["turns"], tools=tools, add_generation_prompt=True, tokenize=False, reasoning_effort=ex["effort"])
+    msgs, _ = _normalize_chat_messages(ex["turns"], effort=ex["effort"], preserve=True)
+    try:
+        text = tok.apply_chat_template(
+            msgs, tools=tools, add_generation_prompt=True, tokenize=False, reasoning_effort=ex["effort"], preserve_thinking=True
+        )
+    except TypeError:
+        text = tok.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=False, reasoning_effort=ex["effort"])
     if not text.endswith(HEAD):
         sys.exit("an exit line whose prompt does not end in the head: %s" % ex.get("id"))
-    pre_ids = tok(text, add_special_tokens=False)["input_ids"] + tok(NL + ex["prefix"], add_special_tokens=False)["input_ids"]
+    prefix_txt = ex["prefix"]
     learn_txt = ex["learn"]
+    if prefix_txt and learn_txt and not prefix_txt[-1].isspace() and not learn_txt[0].isspace():
+        learn_txt = NL + learn_txt
+    pre_ids = tok(text, add_special_tokens=False)["input_ids"] + tok(NL + prefix_txt, add_special_tokens=False)["input_ids"]
     end_ids = tok(END, add_special_tokens=False)["input_ids"]
     if marks is not None and "</think>" in learn_txt:
         before, sep, after = learn_txt.partition("</think>")
@@ -871,7 +927,15 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
         if gid < 0:
             continue
         rows = (g == gid).nonzero(as_tuple=True)[0]
-        n += int(rows.numel())
+        if pos_w is None and word_w is None:
+            n += int(rows.numel())
+        else:
+            active = torch.zeros(rows.shape, dtype=torch.bool, device=rows.device)
+            if pos_w is not None:
+                active |= pos_w[rows] > 0
+            if word_w is not None:
+                active |= word_w[rows] > 0
+            n += int(active.sum().item())
         inside = rows < want.numel() - 1                # the last position of a chunk sees no next token: no hinge there
         exempt = ~inside
         exempt[inside] = nxt[rows[inside]]
@@ -890,6 +954,42 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
                 t_ = ban_term(of_words, whole(of_words, kept), eps, form, word_w is None)
                 of_english = of_english + (t_ if word_w is None else (t_ * word_w[kept]).sum())
     return total, n, of_english
+
+
+def combine_pass_losses(
+    *,
+    ce=None,
+    n_ce=0,
+    kl_sum=0.0,
+    n_kl=0.0,
+    kl_anchor=0.0,
+    banned=None,
+    n_ban=0,
+    ban_scale=0.0,
+    words=None,
+    eng_scale=0.0,
+    kd_loss=None,
+    kd_norm=0.0,
+    kd_weight=1.0,
+):
+    """Combine supervised CE + additive KL/script-ban auxiliaries + optional on-policy KD without diluting CE/KL."""
+    sup_loss = None
+    if ce is not None and n_ce > 0:
+        sup_loss = ce / float(n_ce)
+        if kl_anchor > 0.0 and n_kl > 0.0:
+            sup_loss = sup_loss + float(kl_anchor) * (kl_sum / float(n_kl))
+        if banned is not None and ban_scale > 0.0 and n_ban > 0:
+            sup_loss = sup_loss + float(ban_scale) * (banned / float(n_ban))
+        if words is not None and eng_scale > 0.0 and n_ban > 0:
+            sup_loss = sup_loss + float(eng_scale) * (words / float(n_ban))
+    if sup_loss is not None and kd_loss is not None and kd_norm > 0.0:
+        w_kd = float(kd_norm) * float(kd_weight)
+        return (sup_loss * float(n_ce) + kd_loss * w_kd) / (float(n_ce) + w_kd)
+    if sup_loss is not None:
+        return sup_loss
+    if kd_loss is not None:
+        return kd_loss
+    raise ValueError("combine_pass_losses: pass has neither supervised CE nor KD tokens")
 
 
 def ban_banner(a, group_of, foreign, english):
@@ -940,7 +1040,7 @@ def plan_epoch(data, accum, batch, token_cap, bucket):
     return out
 
 
-def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of=None, exit_rows=None):     # rows: the lines kept, in the order of data
+def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of=None, exit_rows=None, dropped_by_group=None):     # rows: the lines kept, in the order of data
     """--dry-run: everything checked that can be checked without the model - the lines, the teacher's signals, the
     checkpoint gone on from, the validation file, the output folder - and the plan printed with its cost; exits 1 on
     anything that would waste the run"""
@@ -962,6 +1062,14 @@ def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of
         learned_by[g] = learned_by.get(g, 0) + (len(kd_of[k]["ids"]) if k in kd_of else sum(1 for x in lab if x >= 0))
     if long > 0.03 * max(1, len(rows)):
         fail("%d of %d lines are longer than --max-len %d and would be dropped" % (long, len(rows), a.max_len))
+    if dropped_by_group:
+        for grp_name, n_drop in sorted(dropped_by_group.items()):
+            if n_drop <= 0:
+                continue
+            n_kept = sum(1 for r in rows if (r.get("group") or "?") == grp_name)
+            tot_grp = n_kept + n_drop
+            if n_drop > 0.10 * max(1, tot_grp):
+                fail("group `%s` lost %d/%d (%.0f%%) lines to --max-len %d" % (grp_name, n_drop, tot_grp, 100.0 * n_drop / tot_grp, a.max_len))
     if unmatched > 0.03 * max(1, sum(1 for r in rows if r.get("kd"))):
         fail("%d distillation lines would be left out: their tokens are not found in the line" % unmatched)
     k_of, judged = None, {"translation": 0, "original": 0}
@@ -1218,6 +1326,7 @@ def main():
     if a.limit:
         rows = rows[: a.limit]
     data, kd_of, long, unmatched, kept, focus_of, unplaced = [], {}, 0, 0, [], {}, 0
+    dropped_by_group = {}
     said_of = {}                                   # a line -> the positions of its learned answers' tokens (encode_conv's marks), for the hinges' weight in an answer
     exempt_of = {}                                 # a line -> sorted token positions inside <tool_call> or fenced code blocks, exempted from script-ban
     exit_rows = set()                              # line indices of loop-exit antidote ("prefix") rows, exempted from stock KL anchor
@@ -1230,6 +1339,8 @@ def main():
         ex = encode_exit(tok, r, a.max_len, marks, ex_pos) if "prefix" in r else encode_conv(tok, r, a.max_len, foc, marks, ex_pos, mask_empty_think=a.mask_empty_think) if "turns" in r else encode(tok, r, a.max_len)
         if ex is None:
             long += 1
+            grp_k = r.get("group") or "?"
+            dropped_by_group[grp_k] = dropped_by_group.get(grp_k, 0) + 1
             continue
         if r.get("kd"):
             # a line of on-policy distillation (teacher_score.py, p4_kd_build.py): the student's own reasoning and answer,
@@ -1286,8 +1397,13 @@ def main():
             if "turns" not in r or r.get("kd") or r.get("effort") == "off":
                 continue
             said = [t for t in r["turns"] if t.get("role") == "assistant"]
+            keep = (r.get("history") or "keep") == "keep"
+            lln = r.get("learn_last_n")
             for k, t in enumerate(said):
-                if not (t.get("think") or "").strip() and (r.get("history", "keep") == "keep" or k == len(said) - 1):
+                if t.get("mask"):
+                    continue
+                learned_t = (k >= len(said) - int(lln)) if lln is not None else (keep or k == len(said) - 1)
+                if learned_t and not (t.get("think") or "").strip():
                     n_unlearned_close += 1
         print("the closing of %d empty <think> blocks is not learned (mask-empty-think)" % n_unlearned_close, flush=True)
     ban_on = a.script_ban > 0 or a.script_ban_answer > 0
@@ -1314,7 +1430,7 @@ def main():
             a.kl_anchor, a.kl_mode, a.kl_exempt_focus, n_foc_tok, len(exit_rows), n_exit_tok,
             max(0, n_learn - n_exit_tok - n_foc_tok), n_learn), flush=True)
     if a.dry_run:
-        dry_run(a, tok, data, kd_of, kept, long, unmatched, exempt_of=exempt_of, focus_of=focus_of, exit_rows=exit_rows)
+        dry_run(a, tok, data, kd_of, kept, long, unmatched, exempt_of=exempt_of, focus_of=focus_of, exit_rows=exit_rows, dropped_by_group=dropped_by_group)
         return
 
     from refinedml.train.router_lora import (
@@ -1561,7 +1677,7 @@ def main():
             t_ = time.time()
         with region("pass.forward"):
             hidden = inner.model(input_ids=t["input_ids"]).last_hidden_state
-        with_kl = a.kl_anchor > 0 and torch.is_grad_enabled() and bool(take.any())
+        with_kl = a.kl_anchor > 0 and torch.is_grad_enabled() and bool(take.any()) and not all(j in exit_rows for j in g)
         ref_states = None
         if with_kl:
             was_train = inner.training
@@ -1577,7 +1693,9 @@ def main():
             torch.cuda.synchronize()
             timed["fwd"] += time.time() - t_
             t_ = time.time()
-        parts, weights = [], []                          # a pass's losses and what each weighs: its tokens
+        ce_val = banned_val = words_val = kd_loss = None
+        n_ce = n_ban_val = 0
+        kl_sum_val = n_kl_val = kd_norm_val = 0.0
         if take.any():                                  # the lines learned by heart: the cross-entropy of their tokens, and the script-ban loss on them
             states, want = hidden[:, :-1][take], lab[:, 1:][take]
             n_ce = int(take.sum())
@@ -1638,20 +1756,32 @@ def main():
                         for pos in exempt_of.get(j, ()):
                             if 1 <= pos <= exempt_full.shape[1]:
                                 exempt_full[row, pos - 1] = True
-                for row_i in range(lab.shape[0]):
+                for row_i, j in enumerate(g):
                     rt = take[row_i] if exempt_full is None else (take[row_i] & ~exempt_full[row_i])
                     if not rt.any():
                         continue
-                    r_toks = lab[row_i, 1:][rt]
-                    rg = g_full[row_i][rt]
+                    # Measure language dominance on the row's answer positions when available so <think> or quoted
+                    # Japanese titles inside Korean/English answers never mis-promote Han -> Japanese.
+                    ans_mask = None
+                    if said_of and j in said_of:
+                        am = torch.zeros(lab.shape[1] - 1, dtype=torch.bool, device=lab.device)
+                        for pos in said_of[j]:
+                            if 1 <= pos <= am.shape[0]:
+                                am[pos - 1] = True
+                        if (rt & am).any():
+                            ans_mask = rt & am
+                    probe_mask = ans_mask if ans_mask is not None else rt
+                    r_toks = lab[row_i, 1:][probe_mask]
+                    rg = g_full[row_i][probe_mask]
                     n_kana = int((rg == 2).sum())
                     n_han = int((rg == 1).sum())
+                    n_hangul = int((rg == 3).sum())
                     has_zh_simp = bool((foreign[2, r_toks] & (rg == 1)).any())
-                    if n_kana >= 3 and n_kana * 5 >= n_han and not has_zh_simp:
+                    if n_kana >= 3 and n_kana * 5 >= n_han and n_kana > n_hangul and not has_zh_simp:
                         if not changed_g:
                             g_full = g_full.clone()
                             changed_g = True
-                        m_han = rt & (g_full[row_i] == 1)
+                        m_han = probe_mask & (g_full[row_i] == 1)
                         g_full[row_i][m_han] = 2
                 if exempt_full is not None and exempt_full.any():
                     if not changed_g:
@@ -1687,21 +1817,19 @@ def main():
                     ce, banned, n_ban, words, kl_sum = (sum(x) for x in zip(*(piece(s, y, w, p, q, go, rs, kw) for s, y, w, p, q, go, rs, kw in cuts)))
                 else:
                     ce, banned, n_ban, words, kl_sum = (sum(x) for x in zip(*(checkpoint(piece, s, y, w, p, q, go, rs, kw, use_reentrant=False) for s, y, w, p, q, go, rs, kw in cuts)))
-            parts.append(ce / states.shape[0])
-            weights.append(n_ce)
+            ce_val = ce
             if with_kl and n_kl > 0.0:
-                parts.append(kl_sum / n_kl)
-                weights.append(a.kl_anchor * n_kl)
+                kl_sum_val = kl_sum
+                n_kl_val = n_kl
                 kl_acc[0] += float(kl_sum.detach())
                 kl_acc[1] += n_kl
-            if banned is not None and n_ban:              # the script-ban loss a part of its own, a token for a token against the cross-entropy
-                parts.append(banned / n_ban)
-                weights.append(ban_scale * n_ban)
+            if banned is not None and n_ban:
+                banned_val = banned
+                n_ban_val = n_ban
                 ban_acc[0] += float(banned.detach())
                 ban_acc[1] += n_ban
-                if english is not None and eng_scale > 0: # its English part a part of its own too, where the learned text goes on in its own script
-                    parts.append(words / n_ban)
-                    weights.append(eng_scale * n_ban)
+                if english is not None and eng_scale > 0:
+                    words_val = words
                     word_acc[0] += float(words.detach())
                     word_acc[1] += n_ban
         if on:
@@ -1724,15 +1852,29 @@ def main():
             def judged_piece(s, tp, tl, w):                  # the tokens' losses, each weighed as the teacher is certain there
                 return -(w[:, None] * tl.exp() * F.log_softmax(inner.lm_head(s).float(), dim=-1).gather(1, tp)).sum()
             if not (chunk and a.head_chunk) or n_kd <= a.head_chunk:
-                parts.append(judged_piece(sel, top, topl, wt) / norm)
+                kd_loss = judged_piece(sel, top, topl, wt) / norm
             elif not torch.is_grad_enabled():
-                parts.append(sum(judged_piece(sel[i:i + a.head_chunk], top[i:i + a.head_chunk], topl[i:i + a.head_chunk], wt[i:i + a.head_chunk])
-                                 for i in range(0, n_kd, a.head_chunk)) / norm)
+                kd_loss = sum(judged_piece(sel[i:i + a.head_chunk], top[i:i + a.head_chunk], topl[i:i + a.head_chunk], wt[i:i + a.head_chunk])
+                              for i in range(0, n_kd, a.head_chunk)) / norm
             else:
-                parts.append(sum(checkpoint(judged_piece, sel[i:i + a.head_chunk], top[i:i + a.head_chunk], topl[i:i + a.head_chunk], wt[i:i + a.head_chunk],
-                                            use_reentrant=False) for i in range(0, n_kd, a.head_chunk)) / norm)
-            weights.append(norm * a.kd_weight)
-        return sum(p * w for p, w in zip(parts, weights)) / sum(weights)
+                kd_loss = sum(checkpoint(judged_piece, sel[i:i + a.head_chunk], top[i:i + a.head_chunk], topl[i:i + a.head_chunk], wt[i:i + a.head_chunk],
+                                         use_reentrant=False) for i in range(0, n_kd, a.head_chunk)) / norm
+            kd_norm_val = norm
+        return combine_pass_losses(
+            ce=ce_val,
+            n_ce=n_ce,
+            kl_sum=kl_sum_val,
+            n_kl=n_kl_val,
+            kl_anchor=a.kl_anchor if with_kl else 0.0,
+            banned=banned_val,
+            n_ban=n_ban_val,
+            ban_scale=ban_scale,
+            words=words_val,
+            eng_scale=eng_scale if (english is not None and eng_scale > 0) else 0.0,
+            kd_loss=kd_loss,
+            kd_norm=kd_norm_val,
+            kd_weight=a.kd_weight,
+        )
 
     def attempt(g, weight, keep):
         """the mean loss of a pass as a float once its backward, times `weight`, is gathered; None when the device ran
@@ -1973,6 +2115,7 @@ def main():
     while not done:
         for pass_of in plan_epoch(data, a.accum, a.batch, a.token_cap, a.bucket):
             total = sum(learned[k] for g in pass_of for k in g)
+            step_w = 0
             for g in pass_of:
                 share = sum(learned[k] for k in g) / max(1, total)     # a step's loss is a mean over its learned tokens
                 whole = sum(learned[k] for k in g)
@@ -2022,17 +2165,24 @@ def main():
                             if not broke:
                                 break
                         for k in left:
-                            print("out of memory on %s (%d tokens): left out" % (rows[k]["id"], len(data[k][0])), flush=True)
+                            print("out of memory on %s (%d tokens): left out" % (kept[k]["id"], len(data[k][0])), flush=True)
                         got = sum(w for _, w in parts)
                         loss = sum(l * w for l, w in parts) / got if got else None
                 del pre_snap
                 if got:
                     loss_sum += loss * got
                 w_sum += got
+                step_w += got
                 tokens += sum(len(data[k][0]) for k in g)
                 passes += 1
-            clip_and_step(opt, params, 1.0)
-            sched.step()
+            if step_w > 0:
+                if 0 < step_w < total:
+                    rescale = float(total) / float(step_w)
+                    for prm in params:
+                        if prm.grad is not None:
+                            prm.grad.mul_(rescale)
+                clip_and_step(opt, params, 1.0)
+                sched.step()
             opt.zero_grad(set_to_none=True)
             step += 1
             if step % a.log_every == 0 or step == 1 or a.bench:

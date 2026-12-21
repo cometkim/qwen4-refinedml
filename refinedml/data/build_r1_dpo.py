@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import collections
 import glob
+import hashlib
 import json
 import os
 import queue
@@ -36,13 +37,26 @@ from pathlib import Path
 from typing import Any
 
 from refinedml.config import resolve_path
-from refinedml.data.build_r1_redesign import AGENT_TOOLS, CASUAL_RX, FORMAL_RX
+from refinedml.data.build_r1_redesign import AGENT_TOOLS
 
 DATA_DIR = resolve_path("data")
 DPO_DIR = resolve_path("runs/r1_dpo")
 
+_KO_POSTPOSITIONS = r"(?:은|는|이|가|을|를|의|에|에서|에게|으로|로|와|과|도|만|까지|부터|처럼|보다|하고|하며|이다|입니다|이었다|였다)"
 TRAPS_KO = ("서가", "자아자아", "가산", "그리모와르", "리버넌트", "베르세르커", "키아로스크로로")
-TRAPS_KO_RX = [(t, re.compile(r"(?<![가-힣])" + re.escape(t))) for t in TRAPS_KO]
+TRAPS_KO_RX = [
+    (
+        t,
+        re.compile(
+            r"(?<![가-힣])"
+            + re.escape(t)
+            + (r"(?:(?![가-힣])|(?=" + _KO_POSTPOSITIONS + r"(?![가-힣])))" if t in ("서가", "가산") else "")
+        ),
+    )
+    for t in TRAPS_KO
+]
+_ZERO_WORD_SYNONYMS_RX = re.compile(r"(?<!\w)(?:zero|null|zéro|ноль)(?!\w)", re.I)
+_ZERO_CJK_KO_SYNONYMS = ("없음", "없습니다", "없으며", "零")
 
 
 def _load_existing_prompts() -> set[str]:
@@ -145,6 +159,7 @@ def _http_chat(
             ch = data["choices"][0]
             msg = ch["message"]
             tcs = []
+            arg_parse_errs = 0
             for c in msg.get("tool_calls") or []:
                 fn = c.get("function") or {}
                 args = fn.get("arguments", {})
@@ -153,12 +168,16 @@ def _http_chat(
                         args = json.loads(args)
                     except ValueError:
                         args = {}
+                        arg_parse_errs += 1
                 tcs.append({"id": c.get("id") or "call_0", "name": fn.get("name", ""), "arguments": args})
+            usage = data.get("usage") or {}
             return {
                 "think": (msg.get("reasoning_content") or "").strip(),
                 "answer": (msg.get("content") or "").strip(),
                 "tool_calls": tcs,
                 "finish": ch.get("finish_reason"),
+                "completion_tokens": int(usage.get("completion_tokens") or 0),
+                "arg_parse_errs": arg_parse_errs,
             }
         except Exception as exc:
             last_err = exc
@@ -1192,8 +1211,14 @@ def _same_mode_think_ok(effort: str, chosen_think: str, rejected_think: str, *, 
 
 def rule_gate_check(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> tuple[bool, list[str]]:
     """Hard deterministic Rule Gate 1 (Nemotron-Cascade §4.4.2 style)."""
-    from refinedml.eval.scripts.p4_agentic_eval import detect_answer_rep, detect_cot_loop
+    from refinedml.eval.scripts.p4_agentic_eval import CASUAL_RX as AG_CASUAL_RX
+    from refinedml.eval.scripts.p4_agentic_eval import (
+        count_formal_endings,
+        detect_answer_rep,
+        detect_cot_loop,
+    )
     from refinedml.eval.scripts.p4_lang import foreign_runs
+    from refinedml.eval.scripts.p4_toolbatch_eval import malformed_tool_call
 
     reasons: list[str] = []
     if rollout.get("finish") not in ("stop", "tool_calls"):
@@ -1208,25 +1233,53 @@ def rule_gate_check(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> tupl
     if detect_answer_rep(ans)[0]:
         reasons.append("ans_rep")
 
+    # Include ALL prior turns (both user and assistant) so multi-turn explanations quoting prior words don't false-fail
+    ctx_txt = "\n".join(
+        str(t.get("content") or t.get("answer") or "")
+        for t in prompt_rec["prompt_turns"]
+        if t.get("role") in ("user", "assistant")
+    )
+    tgt = prompt_rec.get("tgt") or ""
+
     # Tool-calling path checks
     if prompt_rec.get("expect_tool"):
-        if prompt_rec["expect_tool"] not in names:
-            reasons.append(f"missing_tool:{prompt_rec['expect_tool']}")
-        path_blob = "\n".join(
+        exp_tool = str(prompt_rec["expect_tool"])
+        if rollout.get("arg_parse_errs"):
+            reasons.append("malformed_tool_args")
+        allowed_tools = (
+            [t["function"]["name"] for t in prompt_rec["tools"] if isinstance(t, dict) and "function" in t]
+            if isinstance(prompt_rec.get("tools"), list)
+            else None
+        )
+        malf = malformed_tool_call(ans, think, tcs, allowed_tools=allowed_tools)
+        if malf:
+            reasons.append(f"malf:{malf[0]}")
+        if exp_tool not in names:
+            reasons.append(f"missing_tool:{exp_tool}")
+        # Check must_path(s) on the target expect_tool calls (not an arbitrary Read before a bad Write!),
+        # and check bad_path(s) across ALL tool calls.
+        all_path_blob = "\n".join(
             str((c.get("arguments") or {}).get(k, ""))
             for c in tcs
             for k in ("path", "command", "pattern", "batch", "prompt", "description")
             if isinstance(c.get("arguments"), dict) and k in c["arguments"]
         )
-        if prompt_rec.get("must_path") and not _verbatim_path_preserved(str(prompt_rec["must_path"]), path_blob):
+        target_tcs = [c for c in tcs if c.get("name") == exp_tool]
+        target_path_blob = "\n".join(
+            str((c.get("arguments") or {}).get(k, ""))
+            for c in target_tcs
+            for k in ("path", "command", "pattern", "batch", "prompt", "description")
+            if isinstance(c.get("arguments"), dict) and k in c["arguments"]
+        )
+        if prompt_rec.get("must_path") and not _verbatim_path_preserved(str(prompt_rec["must_path"]), target_path_blob):
             reasons.append("missing_verbatim_path")
         for mp in prompt_rec.get("must_paths") or []:
-            if not _verbatim_path_preserved(str(mp), path_blob):
+            if not _verbatim_path_preserved(str(mp), target_path_blob):
                 reasons.append(f"missing_verbatim_path:{mp}")
-        if prompt_rec.get("bad_path") and prompt_rec["bad_path"] in path_blob:
+        if prompt_rec.get("bad_path") and prompt_rec["bad_path"] in all_path_blob:
             reasons.append("translated_path")
         for bp in prompt_rec.get("bad_paths") or []:
-            if bp and bp in path_blob:
+            if bp and bp in all_path_blob:
                 reasons.append(f"translated_path:{bp}")
             elif bp and prompt_rec.get("check_think_paths") and bp in think:
                 reasons.append(f"think_bad_path:{bp}")
@@ -1246,20 +1299,34 @@ def rule_gate_check(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> tupl
                     reasons.append(f"dup_bash:{needle_cmd}")
                     break
         # Also block transliteration traps inside <think> for Write-translit prompts (prevents r1b dpo-wtrans-01 typo!)
-        if prompt_rec.get("expect_tool") == "Write" and prompt_rec.get("must_terms") and think:
+        if exp_tool == "Write" and prompt_rec.get("must_terms") and think:
             for trap, rx in TRAPS_KO_RX:
                 if rx.search(think):
                     reasons.append(f"think_trap:{trap}")
-        # For Write transliteration prompts, check written content for required terms, traps, & valid JSON
-        if prompt_rec.get("expect_tool") == "Write":
-            content_blob = "\n".join(
-                str((c.get("arguments") or {}).get("content", "")) for c in tcs if isinstance(c.get("arguments"), dict)
-            )
-            if str(prompt_rec.get("must_path", "")).endswith(".json") and content_blob.strip():
-                try:
-                    json.loads(content_blob)
-                except ValueError:
-                    reasons.append("invalid_json_write")
+        # For Write prompts: validate EVERY Write call individually (never accept empty content; validate JSON/Python per file!)
+        if exp_tool == "Write" and target_tcs:
+            import ast
+
+            write_contents: list[tuple[str, str]] = [
+                (str((c.get("arguments") or {}).get("path", "")), str((c.get("arguments") or {}).get("content", "")))
+                for c in target_tcs
+                if isinstance(c.get("arguments"), dict)
+            ]
+            if not write_contents or any(not txt.strip() for _, txt in write_contents):
+                reasons.append("empty_write_content")
+            must_p = str(prompt_rec.get("must_path") or "")
+            if must_p.endswith(".json"):
+                json_targets = [txt for pth, txt in write_contents if pth.endswith(".json") or must_p in pth] or [
+                    txt for _, txt in write_contents
+                ]
+                for txt in json_targets:
+                    if txt.strip():
+                        try:
+                            json.loads(txt)
+                        except ValueError:
+                            reasons.append("invalid_json_write")
+                            break
+            content_blob = "\n".join(txt for _, txt in write_contents)
             if prompt_rec.get("must_terms"):
                 for trap, rx in TRAPS_KO_RX:
                     if rx.search(content_blob):
@@ -1267,13 +1334,27 @@ def rule_gate_check(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> tupl
                 for term in prompt_rec["must_terms"]:
                     if term not in content_blob:
                         reasons.append(f"write_missing:{term}")
-            if prompt_rec.get("require_valid_python") and content_blob.strip():
-                import ast
-
-                try:
-                    ast.parse(content_blob)
-                except SyntaxError:
-                    reasons.append("invalid_python_write")
+            if prompt_rec.get("require_valid_python"):
+                py_targets = [txt for pth, txt in write_contents if pth.endswith(".py")] or [
+                    txt for _, txt in write_contents
+                ]
+                for txt in py_targets:
+                    if txt.strip():
+                        try:
+                            ast.parse(txt)
+                        except SyntaxError:
+                            reasons.append("invalid_python_write")
+                            break
+        # Also check prose answer on tool turns for foreign-script leaks and requested formal Korean register
+        if tgt and ans.strip():
+            clean_ans = re.sub(r"```[\s\S]*?```|`[^`]+`", " ", ans)
+            if foreign_runs(clean_ans, tgt, ctx_txt) > 0:
+                reasons.append("foreign_script")
+        if prompt_rec.get("require_formal") and ans.strip():
+            f_cnt = count_formal_endings(ans)
+            c_cnt = len(AG_CASUAL_RX.findall(ans))
+            if c_cnt > 0 or (f_cnt == 0 and len(ans.strip()) > 20):
+                reasons.append(f"register(f={f_cnt},c={c_cnt})")
     else:
         if not ans.strip():
             reasons.append("empty_answer")
@@ -1283,25 +1364,32 @@ def rule_gate_check(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> tupl
             n_lines = len([ln for ln in ans.splitlines() if ln.strip()])
             if n_lines > int(prompt_rec["max_answer_lines"]):
                 reasons.append(f"answer_lines:{n_lines}>{prompt_rec['max_answer_lines']}")
-        tgt = prompt_rec.get("tgt") or ""
-        # Include ALL prior turns (both user and assistant) so multi-turn explanations quoting Turn 1 words don't false-fail!
-        ctx_txt = "\n".join(
-            str(t.get("content") or t.get("answer") or "")
-            for t in prompt_rec["prompt_turns"]
-            if t.get("role") in ("user", "assistant")
-        )
         if tgt and ans and foreign_runs(ans, tgt, ctx_txt) > 0:
             reasons.append("foreign_script")
-        if tgt == "ko":
+        grp_low = str(prompt_rec.get("group") or "").lower()
+        if tgt == "ko" and ("trtrap" in grp_low or "translit" in grp_low or "rpg" in grp_low or prompt_rec.get("must_terms")):
             for trap, rx in TRAPS_KO_RX:
                 if rx.search(ans):
                     reasons.append(f"trap:{trap}")
+        ans_low = ans.lower()
         for term in prompt_rec.get("must_terms") or []:
-            if term not in ans:
-                reasons.append(f"missing_term:{term}")
+            term_s = str(term)
+            if term_s == "0":
+                has_zero = (
+                    bool(re.search(r"(?<!\d)0(?!\d)", ans))
+                    or bool(_ZERO_WORD_SYNONYMS_RX.search(ans))
+                    or any(syn in ans_low for syn in _ZERO_CJK_KO_SYNONYMS)
+                )
+                if not has_zero:
+                    reasons.append("missing_term:0")
+            elif term_s.isdigit():
+                if not re.search(r"(?<!\d)" + re.escape(term_s) + r"(?!\d)", ans):
+                    reasons.append(f"missing_term:{term_s}")
+            elif term_s not in ans:
+                reasons.append(f"missing_term:{term_s}")
         if prompt_rec.get("require_formal"):
-            f_cnt = len(FORMAL_RX.findall(ans))
-            c_cnt = len(CASUAL_RX.findall(ans))
+            f_cnt = count_formal_endings(ans)
+            c_cnt = len(AG_CASUAL_RX.findall(ans))
             if f_cnt == 0 or c_cnt > 0:
                 reasons.append(f"register(f={f_cnt},c={c_cnt})")
 
@@ -1870,15 +1958,23 @@ def main() -> None:
                     tools=p["tools"] if isinstance(p.get("tools"), list) else None,
                     api_key=a.student_api_key or None,
                 )
-                if a.compress_think_chars > 0 and rep.get("think"):
+                # Run rule_gate_check BEFORE any think compression so looping teacher drafts never get masked into CHOSEN!
+                pre_ok, pre_reasons = rule_gate_check(p, rep)
+                if a.compress_think_chars > 0 and rep.get("think") and pre_ok:
                     from refinedml.data.build_r3_muse_shard import compress_teacher_think
 
+                    req_toks = list(p.get("must_paths") or [])
+                    if p.get("must_path"):
+                        req_toks.append(str(p["must_path"]))
+                    req_toks.extend(str(t) for t in (p.get("must_terms") or []))
                     rep["think"] = compress_teacher_think(
                         rep["think"],
-                        required_tokens=list(p.get("must_paths") or []),
+                        required_tokens=req_toks,
                         max_chars=a.compress_think_chars,
                     )
-                ok, reasons = rule_gate_check(p, rep)
+                    ok, reasons = rule_gate_check(p, rep)
+                else:
+                    ok, reasons = pre_ok, pre_reasons
                 rep["rule_ok"] = ok
                 rep["rule_reasons"] = reasons
                 rls.append(rep)
@@ -2108,7 +2204,7 @@ def main() -> None:
                     ),
                     None,
                 )
-                if w_base is not None:
+                if w_base is not None and _same_mode_think_ok(p["effort"], w_base.get("think") or "", w_base.get("think") or ""):
                     wcall = next(c for c in (w_base.get("tool_calls") or []) if c.get("name") == "Write")
                     orig_content = str(wcall["arguments"].get("content", ""))
                     ge = gemma_cache.get(p["id"]) or gemma_edit_and_score(
@@ -2171,7 +2267,9 @@ def main() -> None:
             # Case 3: Non-tool multilingual/form/register rollout -> Gemma-4 minimal-edit + Rule Gate + Stock Qwen4 veto
             if not p.get("expect_tool") and rec["rollouts"]:
                 base_r = bad[0] if bad else good[0]
-                if not base_r.get("answer"):
+                if not base_r.get("answer") or not _same_mode_think_ok(
+                    p["effort"], base_r.get("think") or "", base_r.get("think") or ""
+                ):
                     continue
                 ge = gemma_cache.get(p["id"]) or gemma_edit_and_score(
                     a.teacher_api, a.teacher_model, p, base_r["answer"], api_key=a.teacher_api_key or None
@@ -2208,19 +2306,28 @@ def main() -> None:
                     }
                 )
 
-        # Reuse already-parsed (non-error) Stock Qwen4 verdicts from prior calibration file so reruns only retry parse_err!
+        def _veto_cache_key(pid: str, ch_txt: str, rj_txt: str) -> str:
+            h = hashlib.sha1((ch_txt + "\x00" + rj_txt).encode("utf-8")).hexdigest()[:16]
+            return f"{pid}:{h}"
+
+        # Reuse already-parsed (non-error) Stock Qwen4 verdicts ONLY when (id, chosen, rejected) match!
         stock_cache: dict[str, dict[str, Any]] = {}
         if cal_path.is_file():
             try:
                 prev_cal = json.loads(cal_path.read_text(encoding="utf-8"))
                 for c in prev_cal.get("calibration") or []:
                     st_v = c.get("stock")
-                    if isinstance(st_v, dict) and st_v.get("winner_mapped") not in (None, "parse_err", "json_err"):
-                        stock_cache[str(c["id"])] = st_v
+                    ckey = c.get("cache_key")
+                    if ckey and isinstance(st_v, dict) and st_v.get("winner_mapped") not in (None, "parse_err", "json_err"):
+                        stock_cache[str(ckey)] = st_v
             except Exception:
                 pass
         stock_apis = _split_apis(a.stock_api)
-        to_call = sum(1 for it in pending_veto if it["p"]["id"] not in stock_cache)
+        to_call = sum(
+            1
+            for it in pending_veto
+            if _veto_cache_key(it["p"]["id"], it["chosen_txt"], it["rejected_txt"]) not in stock_cache
+        )
         print(
             f"[dpo] Running Stock Qwen4 blind A/B veto on {len(pending_veto)} rule-passing candidates "
             f"({len(pending_veto) - to_call} cached, {to_call} live; urls={len(stock_apis)}, workers={a.workers}/url)...",
@@ -2230,7 +2337,9 @@ def main() -> None:
 
         def _veto_one(idx_item: tuple[int, dict[str, Any]], api_url: str) -> tuple[dict[str, Any], dict[str, Any]]:
             idx, item = idx_item
-            cached_v = stock_cache.get(item["p"]["id"])
+            ckey = _veto_cache_key(item["p"]["id"], item["chosen_txt"], item["rejected_txt"])
+            item["cache_key"] = ckey
+            cached_v = stock_cache.get(ckey)
             if cached_v is not None:
                 return item, cached_v
             v = stock_qwen_veto_judge(
@@ -2249,6 +2358,7 @@ def main() -> None:
             cal_records.append(
                 {
                     "id": item["p"]["id"],
+                    "cache_key": item.get("cache_key"),
                     "kind": item["kind"],
                     "gemma_score": item["gemma_score"],
                     "issues": item["issues"],
