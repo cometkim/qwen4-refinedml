@@ -1361,15 +1361,22 @@ def draft_all_r3(
 
 
 def _sync_shard_to_peer(out_path: Path, sync_env: str, remote_workdir: str) -> None:
-    host = os.environ.get(sync_env, "").strip()
+    from refinedml.dashboard import _read_dotenv_var, resolve_scp_bin
+
+    host = os.environ.get(sync_env, "").strip() or (_read_dotenv_var(sync_env) or "").strip()
     if not host:
-        return
-    scp_bin = (
-        os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "OpenSSH", "scp.exe")
-        if os.name == "nt"
-        else "scp"
-    )
-    remote = f"{host}:{remote_workdir.rstrip('/')}/{out_path.as_posix()}"
+        raise RuntimeError(
+            f"[build_r3_muse_shard] --sync-to-env={sync_env!r} resolved empty "
+            "(not set in process env or .env); refusing to silently skip peer sync."
+        )
+    scp_bin = resolve_scp_bin()
+    rel = out_path.as_posix().lstrip("./")
+    if out_path.is_absolute():
+        try:
+            rel = out_path.relative_to(Path.cwd()).as_posix()
+        except ValueError:
+            rel = out_path.name
+    remote = f"{host}:{remote_workdir.rstrip('/')}/{rel}"
     subprocess.run([scp_bin, "-q", str(out_path), remote], check=True)
     print(f"[build_r3_muse_shard] Synced shard -> {remote}", flush=True)
 

@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from refinedml.data.build_r2_agentic import RESERVED_EVAL_VAL_MARKERS, TOOLS
 from refinedml.data.build_r2_dpo import PROJECTS as R2_DPO_PROJECTS
 from refinedml.data.build_r3_muse_shard import (
     DEFAULT_MAX_THINK_CHARS,
     HARD_MAX_THINK_CHARS,
     R3_PROJECTS,
+    _sync_shard_to_peer,
     audit_r3_rows,
     build_r3_specs,
     compress_teacher_think,
@@ -110,3 +113,30 @@ def test_verify_r3_row_rejects_bloated_muse_cot_and_accepts_compressed_oracle() 
 
     # Global contamination audit passes against real eval_suites & validation!
     assert audit_r3_rows([good_row], Path("data/eval_suites"), Path("data/validation")) == []
+
+
+def test_sync_shard_to_peer_uses_dotenv_and_fails_loudly_when_unset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess
+
+    from refinedml import dashboard
+
+    shard = tmp_path / "04_muse_agentic.jsonl"
+    shard.write_text("{}\n", encoding="utf-8")
+
+    # Empty in both os.environ and .env -> must raise, never silently skip!
+    monkeypatch.delenv("TEST_PEER_HOST", raising=False)
+    monkeypatch.setattr(dashboard, "_read_dotenv_var", lambda _k: "")
+    with pytest.raises(RuntimeError, match="refusing to silently skip"):
+        _sync_shard_to_peer(shard, "TEST_PEER_HOST", "~/repo")
+
+    # Populated via .env fallback -> resolves host and invokes scp with exact remote target.
+    monkeypatch.setattr(dashboard, "_read_dotenv_var", lambda k: "peer-host" if k == "TEST_PEER_HOST" else "")
+    monkeypatch.setattr(dashboard, "resolve_scp_bin", lambda: "scp-mock")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, check=False: calls.append(list(cmd)))
+
+    rel = Path("data/tool_calling_batch/04_muse_agentic.jsonl")
+    _sync_shard_to_peer(rel, "TEST_PEER_HOST", "~/repo/")
+    assert calls == [["scp-mock", "-q", str(rel), "peer-host:~/repo/data/tool_calling_batch/04_muse_agentic.jsonl"]]
