@@ -2318,8 +2318,10 @@ def overlay_live_telemetry_on_schedule(
                         s.start_min = aligned_start
                         s.end_min = round(aligned_start + s.est_min, 2)
 
+    cfg_task_ids = {t.id for t in cfg.tasks}
+    slots_match_cfg = all(s.task_id in cfg_task_ids for s in slots)
     has_active_and_pending = any(s.status != "pending" for s in slots) and any(s.status == "pending" for s in slots)
-    if any_overlaid or has_active_and_pending:
+    if (any_overlaid or has_active_and_pending) and slots_match_cfg and any(s.status == "pending" for s in slots):
         eff_now = live_now_min if live_now_min is not None else 0.0
         if eff_now <= 0.0 and run_started_utc and any(s.status in ("running", "done", "failed") for s in slots):
             try:
@@ -2724,6 +2726,38 @@ def _adapt_topology_for_run(
     return cloned
 
 
+_TOPO_NAME_CACHE: dict[str, tuple[Path, float, MultiNodeTopologyConfig]] = {}
+
+
+def _resolve_topology_for_state(
+    cfg: MultiNodeTopologyConfig,
+    state: Any,
+) -> MultiNodeTopologyConfig:
+    """Resolve the matching topology config when viewing a run created by a different topology."""
+    from refinedml.scheduler import load_multi_topology
+
+    want = str(getattr(state, "topology_name", "") or "").strip()
+    if not want or want == cfg.topology.name:
+        return cfg
+    cached = _TOPO_NAME_CACHE.get(want)
+    if cached is not None:
+        cpath, cmtime, ccfg = cached
+        if cpath.is_file() and cpath.stat().st_mtime == cmtime:
+            return ccfg
+    cfg_dir = REPO_ROOT / "configs"
+    if cfg_dir.is_dir():
+        for p in sorted(cfg_dir.glob("topology-*.toml")):
+            try:
+                cand = load_multi_topology(p)
+                mt = p.stat().st_mtime
+                _TOPO_NAME_CACHE[cand.topology.name] = (p, mt, cand)
+                if cand.topology.name == want:
+                    return cand
+            except Exception:
+                continue
+    return cfg
+
+
 def collect_dashboard_snapshot(
     cfg: MultiNodeTopologyConfig,
     *,
@@ -2813,7 +2847,10 @@ def collect_dashboard_snapshot(
     live_nodes = {} if viewing_history else detect_live_eval_nodes(cfg)
     sched_tels = _historical_train_telemetry(cfg, active_run_label) if viewing_history else tels
     eff_run_key = active_run_label or (state.run_name if state else "planned")
-    eff_cfg = _adapt_topology_for_run(cfg, eff_run_key, sched_tels, train_metrics) if state is None else cfg
+    if state is None:
+        eff_cfg = _adapt_topology_for_run(cfg, eff_run_key, sched_tels, train_metrics)
+    else:
+        eff_cfg = _resolve_topology_for_state(cfg, state)
     saved_migs = load_task_migrations(eff_run_key)
     if state is None:
         base_slots, base_ms = compute_schedule(eff_cfg, optimize=True)
@@ -4564,8 +4601,12 @@ def run_web_dashboard(
             if parsed.path == "/api/status":
                 qs = urllib.parse.parse_qs(parsed.query)
                 req_run = (qs.get("run") or [""])[0]
-                payload = json.dumps(_get_snapshot(req_run), ensure_ascii=False).encode("utf-8")
-                self.send_response(HTTPStatus.OK)
+                try:
+                    payload = json.dumps(_get_snapshot(req_run), ensure_ascii=False).encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                except Exception as exc:
+                    payload = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(HTTPStatus.INTERNAL_SERVER_ERROR)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(payload)))
