@@ -1481,9 +1481,22 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
         b_files = sorted([p for p in pf_trials_list if 16 <= _trial_num(p) <= 30], key=lambda p: p.stat().st_mtime)
         t0_dir = float(min(pf_subdirs[0].stat().st_ctime, pf_subdirs[0].stat().st_mtime)) if pf_subdirs else 0.0
 
+        b_start_ref = 0.0
+        if b_files:
+            first_b_mt = float(b_files[0].stat().st_mtime)
+            if len(a_files) >= 15 and 0.0 <= (first_b_mt - float(a_files[-1].stat().st_mtime)) <= 180.0:
+                b_start_ref = float(a_files[-1].stat().st_mtime)
+            elif len(b_files) >= 2:
+                # Estimate shard-B start from observed inter-trial cadence instead of an unrelated earlier shard-A finish.
+                span_b = max(10.0, float(b_files[-1].stat().st_mtime) - first_b_mt)
+                per_t = span_b / max(1, len(b_files) - 1)
+                b_start_ref = max(0.0, first_b_mt - per_t)
+            else:
+                b_start_ref = max(0.0, first_b_mt - 30.0)
+
         for shard_id, sfiles, lbl_rng, start_ref in (
             ("eval-pfgen-a", a_files, "1..15", t0_dir),
-            ("eval-pfgen-b", b_files, "16..30", (a_files[-1].stat().st_mtime if len(a_files) >= 15 else (b_files[0].stat().st_ctime if b_files else 0.0))),
+            ("eval-pfgen-b", b_files, "16..30", b_start_ref),
         ):
             n_s = len(sfiles)
             if n_s == 0 and not (shard_id == "eval-pfgen-a" and pf_started):
@@ -2047,6 +2060,11 @@ def overlay_live_telemetry_on_schedule(
             ev_el = ev.get("elapsed_min")
             ev_proj = ev.get("projected_min")
             ev_rem = ev.get("remaining_min")
+            # Guard against stale file-mtime heuristics (e.g., shard-B referencing an earlier shard-A timestamp):
+            # a running task's true elapsed time cannot exceed its authoritative scheduler `started_at` wall clock.
+            if st_ev == "running" and started_el is not None and ev_el is not None and float(ev_el) > float(started_el) + 1.0:
+                ev_el = started_el
+                ev_proj = None
             if st_ev == "done":
                 live_dur = round(max(0.5, float(ev_el)), 2) if ev_el is not None else plan_dur
             elif ev_proj is not None and float(ev_proj) > 0:
