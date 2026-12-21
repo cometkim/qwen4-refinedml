@@ -50,7 +50,7 @@ optional = false
 compute_speed = 0.65
 memory_path_speed = 0.55
 capabilities = [
-    "eval-short", "eval-medium", "eval-long", "agentic", "long-ctx", "basalt-long", "cpu",
+    "eval-short", "eval-medium", "eval-long", "agentic", "long-ctx", "basalt-long", "cpu", "ext-bench",
 ]
 [nodes.vars]
 vram_reserve_mib = "4096"
@@ -258,7 +258,7 @@ name = "Stop Spark Student Basalt Server"
 role = "score"
 workload = "io_cpu"
 work_units = 0.2
-depends_on = ["gate-agentic", "eval-core-s0", "eval-extra-stress", "eval-meme", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-sandglass", "gate-agentic-70k"]
+depends_on = ["gate-agentic", "eval-core-s0", "eval-extra-stress", "eval-meme", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-sandglass", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "gate-agentic-70k"]
 requires = ["long-ctx"]
 movable = false
 allow_fail = true

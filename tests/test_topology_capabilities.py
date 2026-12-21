@@ -16,12 +16,12 @@ def _tasks() -> dict:
 def test_external_benchmarks_only_land_where_they_are_checked_out() -> None:
     env = _tasks()
     nodes = env["nodes"]
-    # `pfgen-bench` and `qwen4-ja-clean` are checked out on the RTX 5090 host only (runs/ext); the training host
-    # once failed `eval-pfgen-b` with ModuleNotFoundError because the preset advertised the capability anyway.
+    # `pfgen-bench` and `qwen4-ja-clean` (`runs/ext`) are checked out on both hosts so HEFT can schedule
+    # Japanese evals on Spark while RTX 5090 runs teacher judging (and auto-collect via `sync-results`).
     assert "ext-bench" in nodes["rtx5090"].capabilities
-    assert "ext-bench" not in nodes["spark"].capabilities
+    assert "ext-bench" in nodes["spark"].capabilities
     for tid in ("eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp0", "eval-jaclean-pp15"):
-        assert [n.id for n in eligible_nodes(env["tasks"][tid], nodes)] == ["rtx5090"], tid
+        assert sorted(n.id for n in eligible_nodes(env["tasks"][tid], nodes)) == ["rtx5090", "spark"], tid
 
 
 def test_judging_and_metricx_never_land_on_the_training_host() -> None:

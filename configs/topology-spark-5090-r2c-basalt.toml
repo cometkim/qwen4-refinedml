@@ -40,10 +40,11 @@ remote_workdir = "~/Workspace/src/github.com/cometkim/qwen4-refinedml"
 gpu_index = 0
 enabled = true
 optional = false
-# Only what this host really has: no teacher pack and no MetricX checkout, and none of the external benchmark
-# checkouts (`runs/ext`), which the `uma-128g` preset would otherwise advertise.
+# Only what this host really has: no teacher pack and no MetricX checkout.
+# `ext-bench` (`runs/ext/pfgen-bench`, `runs/ext/qwen4-ja-clean`) is provisioned on both hosts so HEFT can balance
+# Japanese benchmarks onto Spark whenever RTX 5090 is busy with Teacher judging.
 capabilities = [
-    "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long", "agentic", "long-ctx", "basalt-long", "cpu",
+    "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long", "agentic", "long-ctx", "basalt-long", "cpu", "ext-bench",
 ]
 
 [[nodes]]
@@ -56,7 +57,7 @@ ssh_host_env = "RTX5090_SSH_HOST"
 gpu_index = 1
 enabled = true
 optional = true
-# `ext-bench`: the external benchmark checkouts (`runs/ext/pfgen-bench`, `runs/ext/qwen4-ja-clean`) live only here.
+# `ext-bench` is shared with Spark; `teacher` and `metricx` live only on this host.
 capabilities = ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu", "ext-bench"]
 [nodes.vars]
 sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
