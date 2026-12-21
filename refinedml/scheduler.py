@@ -581,6 +581,9 @@ def compute_schedule(
 
     # Track per-node concurrency lanes only for enabled nodes (historical detached nodes handled safely)
     lanes: dict[str, list[float]] = {n.id: [now_min] * n.max_concurrent for n in cfg.nodes if n.enabled}
+    # Separate non-overlapping PLAN lanes so rolling pending plans never collide with an earlier task's locked PLAN
+    # tail when that earlier task finishes (or projects finishing) faster than its locked launch plan.
+    plan_lanes: dict[str, list[float]] = {n.id: [0.0] * n.max_concurrent for n in cfg.nodes if n.enabled}
     result: dict[str, ScheduledSlot] = {}
 
     if fixed_slots:
@@ -594,6 +597,11 @@ def compute_schedule(
                 if copied.planned_node_id is None:
                     copied.planned_node_id = copied.node_id
                 result[tid] = copied
+                p_nid = copied.planned_node_id or copied.node_id
+                if p_nid in plan_lanes and copied.planned_end_min is not None:
+                    pl = plan_lanes[p_nid]
+                    p_idx = pl.index(min(pl))
+                    pl[p_idx] = max(pl[p_idx], copied.planned_end_min)
                 if sl.status in ("running", "paused"):
                     est_end = max(now_min + 0.5, sl.end_min)
                     copied.end_min = round(est_end, 2)
@@ -633,10 +641,12 @@ def compute_schedule(
 
     pending_ids = [tid for tid in tasks if tid not in result]
     base_lanes = {nid: list(lv) for nid, lv in lanes.items()}
+    base_plan_lanes = {nid: list(lv) for nid, lv in plan_lanes.items()}
     base_result = {tid: sl.model_copy(deep=True) for tid, sl in result.items()}
 
     def _simulate(forced_nodes: dict[str, str] | None) -> tuple[float, float, dict[str, ScheduledSlot]]:
         sim_lanes = {nid: list(lv) for nid, lv in base_lanes.items()}
+        sim_plan_lanes = {nid: list(lv) for nid, lv in base_plan_lanes.items()}
         sim_res = {tid: sl.model_copy(deep=True) for tid, sl in base_result.items()}
         rem = set(pending_ids)
         while rem:
@@ -672,10 +682,23 @@ def compute_schedule(
             assert best_choice is not None
             eft, start, chosen_node, lane_idx, dur = best_choice
             sim_lanes[chosen_node][lane_idx] = eft
-            # Pending (not-yet-started) tasks continuously recalibrate their planned window/node to live measured
-            # speeds and upstream finish times. Once dispatched (`running`/`done`), their launch plan stays locked.
+            # Pending (not-yet-started) tasks continuously recalibrate their planned duration/node to live measured
+            # speeds, while advancing `planned_start_min` past both live `start` (on overrun) and any prior task's
+            # locked PLAN tail on the same node / dependency (on early finish) so PLAN boxes never overlap.
             r_start = round(start, 2)
             r_end = round(eft, 2)
+            dep_plan_ready = max(
+                (
+                    sim_res[d].planned_end_min if sim_res[d].planned_end_min is not None else sim_res[d].end_min
+                    for d in t.depends_on
+                ),
+                default=0.0,
+            )
+            p_lane = sim_plan_lanes[chosen_node]
+            p_lane_idx = p_lane.index(min(p_lane))
+            p_start = round(max(start, dep_plan_ready, p_lane[p_lane_idx]), 2)
+            p_end = round(p_start + dur, 2)
+            p_lane[p_lane_idx] = p_end
             sim_res[tid] = ScheduledSlot(
                 task_id=t.id,
                 name=t.name,
@@ -685,8 +708,8 @@ def compute_schedule(
                 start_min=r_start,
                 end_min=r_end,
                 est_min=round(dur, 2),
-                planned_start_min=r_start,
-                planned_end_min=r_end,
+                planned_start_min=p_start,
+                planned_end_min=p_end,
                 planned_node_id=chosen_node,
                 progress_pct=0.0,
                 live_delta_min=0.0,
@@ -1777,10 +1800,25 @@ def run(
                         sl.started_at = _utc_now()
                         sl.start_min = now_start
                         sl.end_min = round(now_start + sl.est_min, 2)
-                        # Lock this task's calibrated launch plan at dispatch time so live overrun/saved-early
-                        # always compares actual runtime against the real node & calibrated estimate it launched with.
-                        sl.planned_start_min = sl.start_min
-                        sl.planned_end_min = sl.end_min
+                        # Lock this task's calibrated launch plan at dispatch time without overlapping an earlier
+                        # task's locked PLAN tail on the same single-lane node when the earlier task finished early.
+                        prev_plan_end = (
+                            max(
+                                (
+                                    other.planned_end_min
+                                    for other in state.slots
+                                    if other.task_id != sl.task_id
+                                    and other.status != "pending"
+                                    and (other.planned_node_id or other.node_id) == sl.node_id
+                                    and other.planned_end_min is not None
+                                ),
+                                default=0.0,
+                            )
+                            if nodes[sl.node_id].max_concurrent <= 1
+                            else 0.0
+                        )
+                        sl.planned_start_min = round(max(sl.start_min, prev_plan_end), 2)
+                        sl.planned_end_min = round(sl.planned_start_min + sl.est_min, 2)
                         sl.planned_node_id = sl.node_id
                         active_by_node[sl.node_id] += 1
                         if meter_thread is not None:

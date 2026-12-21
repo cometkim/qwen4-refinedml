@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import threading
 from pathlib import Path
 
@@ -844,9 +845,26 @@ def test_rolling_pending_plan_locks_started_tasks_and_clamps_outliers() -> None:
     assert live_ms > plan_ms + 5.0
     for os_ in over_slots:
         if os_["status"] == "pending":
-            assert os_["planned_start_min"] == pytest.approx(os_["start_min"], abs=0.01)
-            assert os_["planned_end_min"] == pytest.approx(os_["end_min"], abs=0.01)
+            assert os_["planned_end_min"] - os_["planned_start_min"] == pytest.approx(os_["est_min"], abs=0.05)
             assert os_["planned_node_id"] == os_["node_id"]
+
+    # Early-finish non-overlap invariant: if a running task projects finishing much earlier than its locked plan,
+    # downstream pending tasks' PLAN bars must NEVER overlap the running task's locked PLAN bar on the same node!
+    pf_b = next(s for s in st1.slots if s.task_id == "eval-pfgen-b").model_copy(deep=True)
+    pf_b.status = "running"
+    pf_b.start_min = 100.0
+    pf_b.end_min = 106.0  # running 14m faster than locked plan!
+    pf_b.est_min = 6.0
+    pf_b.planned_start_min = 100.0
+    pf_b.planned_end_min = 120.0
+    pf_b.planned_node_id = pf_b.node_id
+    early_slots, _ = compute_schedule(cfg, optimize=True, fixed_slots={pf_b.task_id: pf_b}, now_min=102.0)
+    on_same = sorted(
+        (s for s in early_slots if (s.planned_node_id or s.node_id) == pf_b.node_id),
+        key=lambda x: (x.planned_start_min or 0.0, x.planned_end_min or 0.0),
+    )
+    for prev_s, next_s in itertools.pairwise(on_same):
+        assert (next_s.planned_start_min or 0.0) >= (prev_s.planned_end_min or 0.0) - 0.02
 
 
 def test_ibench_merge_shards_deduplicates_resumed_single_file(tmp_path: Path) -> None:

@@ -4280,10 +4280,17 @@ async function refresh() {
         return segs.filter(x => x.seg.node_id === nid);
       });
       const busy = laneItems.reduce((a, x) => a + (x.seg.end_min - x.seg.start_min), 0);
-      const planGhosts = pNs.map(s => {
-        const ps = s.planned_start_min ?? s.start_min;
-        const pe = s.planned_end_min ?? s.end_min;
-        const pDur = Math.max(0.5, pe - ps);
+      const nodeCfg = d.nodes_cfg.find(n => n.id === nid);
+      const singleLane = !nodeCfg || (nodeCfg.max_concurrent ?? 1) <= 1;
+      const pNsSorted = [...pNs].sort((a, b) => ((a.planned_start_min ?? a.start_min) - (b.planned_start_min ?? b.start_min)) || (a.start_min - b.start_min));
+      let planCursor = 0;
+      const planGhosts = pNsSorted.map(s => {
+        const rawPs = s.planned_start_min ?? s.start_min;
+        const rawPe = s.planned_end_min ?? s.end_min;
+        const pDur = Math.max(0.5, rawPe - rawPs);
+        const ps = singleLane ? Math.max(rawPs, planCursor) : rawPs;
+        const pe = ps + pDur;
+        if (singleLane) planCursor = pe;
         const left = (ps / span) * 100;
         const wPct = Math.min(((pe - ps) / span) * 100, Math.max(0, 100 - left));
         const isPending = s.status === 'pending';
