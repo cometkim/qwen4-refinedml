@@ -2354,6 +2354,35 @@ def overlay_live_telemetry_on_schedule(
             eff_now = round(max((s.end_min for s in slots if s.status in ("done", "failed")), default=0.0), 2)
             if live_now_min is None:
                 live_now_min = eff_now
+        # Ensure running tasks with no incremental JSONL row counter (e.g. `diag-loop-64k` or pack build)
+        # still report live wall-clock elapsed time, projected duration, and time-axis progress_pct != 0%.
+        if eff_now > 0.0 and run_started_utc:
+            try:
+                t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                t_run = None
+            if t_run is not None:
+                for s in slots:
+                    if s.status != "running" or s.segments or not s.started_at:
+                        continue
+                    if s.actual_min is not None and float(s.progress_pct or 0.0) > 0.0:
+                        continue
+                    try:
+                        t_s = datetime.strptime(s.started_at, "%Y-%m-%dT%H:%M:%SZ")
+                    except ValueError:
+                        continue
+                    s.start_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
+                    el = round(max(0.1, eff_now - s.start_min), 2)
+                    s.actual_min = round(el, 1)
+                    s.est_min = round(max(s.est_min, el + 0.5), 2)
+                    s.end_min = round(s.start_min + s.est_min, 2)
+                    s.progress_pct = round(max(1.0, min(99.0, 100.0 * el / max(0.5, s.est_min))), 1)
+                    plan_dur_s = (
+                        s.planned_end_min - s.planned_start_min
+                        if s.planned_end_min is not None and s.planned_start_min is not None
+                        else s.est_min
+                    )
+                    s.live_delta_min = round((s.end_min - s.start_min) - max(0.5, plan_dur_s), 1)
         re_slots, live_ms = compute_schedule(
             cfg,
             optimize=True,
