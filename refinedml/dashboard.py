@@ -1472,8 +1472,15 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
 
     mm_p = rec_dir / f"mmlu2-{tag}.json"
     he_p = rec_dir / f"humaneval-{tag}.json"
-    mm_ok, he_ok = int(mm_p.is_file()), int(he_p.is_file())
-    if mm_ok + he_ok > 0:
+    gs_p = rec_dir / f"think-{tag}.json"
+    mm_ok, he_ok, gs_ok = int(mm_p.is_file()), int(he_p.is_file()), int(gs_p.is_file())
+    if he_ok:
+        out["eval-humaneval"] = _entry(1, 1, "humaneval:1/1")
+    if mm_ok:
+        out["eval-mmlu"] = _entry(1, 1, "mmlu:1/1")
+    if gs_ok:
+        out["eval-gsm8k"] = _entry(1, 1, "gsm8k:1/1")
+    if mm_ok + he_ok + gs_ok > 0:
         cm_el: float | None = None
         if mm_ok and he_ok:
             span_m = (he_p.stat().st_mtime - mm_p.stat().st_mtime) / 60.0
@@ -1674,9 +1681,13 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
         (out.get(k) or {}).get("status") == "done"
         for k in ("eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress")
     )
+    code_ok = (out.get("eval-code-mmlu") or {}).get("status") == "done" or all(
+        (out.get(k) or {}).get("status") == "done" for k in ("eval-humaneval", "eval-mmlu", "eval-gsm8k")
+    )
     upstream_done = (
         teacher_ok
         and extra_ok
+        and code_ok
         and all(
             (out.get(k) or {}).get("status") == "done"
             for k in (
@@ -1685,7 +1696,6 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
                 "eval-pfgen-b",
                 "eval-jaclean-pp15",
                 "eval-jaclean-pp0",
-                "eval-code-mmlu",
             )
         )
     )
@@ -1740,7 +1750,8 @@ def detect_remote_eval_progress(
             f"echo ib_meme $(wc -l < runs/ibench/meme/pred.{nd}.jsonl 2>/dev/null || echo 0); "
             f"echo ib_sandglass $(wc -l < runs/ibench/sandglass/pred.{nd}.jsonl 2>/dev/null || echo 0); "
             f"echo rec_mmlu $([ -f runs/records/mmlu2-{tag}.json ] && echo 1 || echo 0); "
-            f"echo rec_humaneval $([ -f runs/records/humaneval-{tag}.json ] && echo 1 || echo 0)"
+            f"echo rec_humaneval $([ -f runs/records/humaneval-{tag}.json ] && echo 1 || echo 0); "
+            f"echo rec_gsm8k $([ -f runs/records/think-{tag}.json ] && echo 1 || echo 0)"
         )
 
     counts: dict[str, int] = {}
@@ -1836,11 +1847,18 @@ def detect_remote_eval_progress(
         sh_n = 600 if counts.get(k_done, 0) > 0 else min(599, counts.get(k_cnt, 0))
         if sh_n > 0:
             out_prog[tid_sh] = _ent(sh_n, 600, f"meme-{lbl_sh}:{sh_n}/600")
-    mm_ok = int(counts.get("rec_mmlu", 0) > 0) + int(counts.get("rec_humaneval", 0) > 0)
+    r_mm = int(counts.get("rec_mmlu", 0) > 0)
+    r_he = int(counts.get("rec_humaneval", 0) > 0)
+    r_gs = int(counts.get("rec_gsm8k", 0) > 0)
+    if r_he:
+        out_prog["eval-humaneval"] = _ent(1, 1, "humaneval:1/1")
+    if r_mm:
+        out_prog["eval-mmlu"] = _ent(1, 1, "mmlu:1/1")
+    if r_gs:
+        out_prog["eval-gsm8k"] = _ent(1, 1, "gsm8k:1/1")
+    mm_ok = r_mm + r_he
     if mm_ok > 0:
-        out_prog["eval-code-mmlu"] = _ent(
-            mm_ok, 2, f"mmlu:{int(counts.get('rec_mmlu', 0) > 0)}/1 he:{int(counts.get('rec_humaneval', 0) > 0)}/1"
-        )
+        out_prog["eval-code-mmlu"] = _ent(mm_ok, 2, f"mmlu:{r_mm}/1 he:{r_he}/1")
     it, me, sg = min(counts.get("ib_insttrans", 0), 600), min(counts.get("ib_meme", 0), 1200), min(counts.get("ib_sandglass", 0), 3600)
     if it + me + sg > 0:
         out_prog["eval-ibench"] = _ent(it + me + sg, 5400, f"in:{it} me:{me} sa:{sg}")

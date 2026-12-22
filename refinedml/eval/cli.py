@@ -218,7 +218,7 @@ def run(
                     "p4_agentic_eval.py", ["--suite", "70k", "--run", tag, "--workers", str(min(workers, 2))], env_extra
                 )
             elif suite == "mmlu":
-                rc |= _run_script("mmlu2.py", [tag], env_extra)
+                rc |= _run_script("mmlu2.py", [tag, "--workers", str(workers)], env_extra)
             elif suite == "humaneval":
                 rc |= _run_script("humaneval.py", [tag, "--workers", str(workers)], env_extra)
             elif suite == "gsm8k":

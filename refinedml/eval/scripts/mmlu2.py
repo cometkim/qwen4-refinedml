@@ -1,6 +1,7 @@
 """mmlu2.py TAG - the quality harness's 300-question MMLU sample (thinking off, greedy) with a second ask: an answer that
 carries no letter is asked again as 'a single letter and nothing else'.  Reports the letter-only score, how many answers
 needed the second ask, and the score with the second answers counted."""
+import argparse
 import json
 import os
 import sys
@@ -14,7 +15,11 @@ sys.path.insert(0, str(HERE))
 import env_paths as EP  # noqa: E402
 import quality_eval as qe  # noqa: E402
 
-tag = sys.argv[1] if len(sys.argv) > 1 else "student"
+ap = argparse.ArgumentParser(description=__doc__)
+ap.add_argument("tag", nargs="?", default="student")
+ap.add_argument("--workers", type=int, default=8)
+_args = ap.parse_args()
+tag = _args.tag
 base = EP.STUDENT_URL
 model = EP.STUDENT_MODEL
 try:
@@ -39,7 +44,7 @@ def one(item):
     return row
 
 
-with ThreadPoolExecutor(max_workers=4) as pool:
+with ThreadPoolExecutor(max_workers=max(1, _args.workers)) as pool:
     rows = list(pool.map(one, items))
 first_right = sum(1 for r in rows if qe.grade_letter(r["first"]) == r["gold"])
 again = sum(1 for r in rows if r["second"] is not None)
