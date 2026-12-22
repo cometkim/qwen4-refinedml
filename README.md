@@ -18,7 +18,7 @@ Instead of engine-level token blocking, aggressive sampling penalties, or modify
    - Supports both multilingual Dual-Judge DPO (`--prompt-set r1`: deterministic Rule Gate + Gemma-4-31B-IT + Stock Qwen4 veto) and clean-room agentic hard-negative DPO (`--prompt-set r2b --accept-rule-split --skip-teacher-rescue --variance-filter`, with `--negative-pool` borrowing oracle-verified unmodified-stock rollouts and `--max-pairs-per-group` balancing families).
    - Trains 1-epoch length-normalized preference optimization (`--avg-logp --beta 2.0 --sft-weight 0.15 --router-lr-mult 0.25`) with **no artificial brevity penalty**.
 3. **Hard-Gate Evaluation (`refinedml-eval`, Real-Time Streaming Loop Guard & Two-Tier `32K`/`70K` Agentic Gates)**:
-   - Evaluates 14+ held-out suites (`core` 1,106 tasks, 5 individually distributable stress suites `euro6` / `toolbatch` / `translit` / `rpgbatch` / `cotstress`, `pfgen-bench`, `ja-clean 300`, `GSM8K`, `Index-Translate-bench` (`InstTrans`/`MEME`/`Sandglass`), `MetricX-24`, 4-way distributed `Gemma-4 Judge` & `Teacher's Eye 300`, `HumanEval`, `MMLU`) plus Two-Tier clean-room multilingual coding-agent gates (`agentic` 33-task 32K w/ `medR >= 45` floor + `agentic-70k` 6-task 70K + `p4_loop_diag.py --ctx 64k`) before any release.
+   - Evaluates 14+ held-out suites — **zero multi-suite bundles** in active Basalt DAG templates (`core` 1,106 tasks, individually distributable `euro6` / `toolbatch` / `translit` / `rpgbatch` / `cotstress` / `humaneval` / `mmlu` / `gsm8k`, `pfgen-a/b`, `ja-clean pp15/pp0`, `Index-Translate-bench` `InstTrans-a/b` / `MEME` / `Sandglass`, `MetricX-24`, 4-way distributed `Gemma-4 Judge` & `Teacher's Eye 300`) plus Two-Tier clean-room multilingual coding-agent gates (`agentic` 33-task 32K w/ `medR >= 45` floor + `agentic-70k` 6-task 70K + `p4_loop_diag.py --ctx 64k`) before any release.
    - **Real-Time SSE Streaming Loop-Abort Guard (`refinedml/eval/loop_guard.py`)**: Enabled by default (`REFINEDML_STREAM_LOOP_GUARD=1`); watches streamed `think`, `answer`, and `tool_calls.arguments` deltas and closes the HTTP socket immediately on confirmed degenerate repetition/hesitation/syllable/collapse loops (`finish="loop_abort"`, `0` false positives across 1,679 clean reference runs) so a single looping sample fails cleanly in seconds instead of stalling an eval task for minutes.
 
 ---
@@ -35,9 +35,9 @@ qwen4-refinedml/
 │   ├── train-r4a-kl-sft.toml               # Clean-slate r4a baseline SFT recipe
 │   ├── train-r2a-kl-sft.toml               # Legacy r2a recipe
 │   ├── eval-standard.toml                  # Engine-neutral evaluation defaults
-│   ├── topology-spark-5090-r4-basalt.toml  # Primary reusable hardware-agnostic Basalt DAG (5-way split extra-stress + 4-way Teacher)
+│   ├── topology-spark-5090-r4-basalt.toml  # Primary reusable hardware-agnostic Basalt DAG (zero multi-suite bundles + 4-way Teacher)
 │   ├── topology-spark-5090-r4a2-basalt.toml # Active r4a2 clean-slate Basalt DAG topology
-│   ├── topology-spark-5090-eval-pack-basalt.toml # Reusable prebuilt `.basalt` pack full-suite evaluation DAG (5-way split extra-stress)
+│   ├── topology-spark-5090-eval-pack-basalt.toml # Reusable prebuilt `.basalt` pack full-suite evaluation DAG (zero multi-suite bundles)
 │   ├── topology-single-basalt-24h.toml     # Single-node 24h loop using unified Basalt multi-model router
 │   └── rclone-filter.txt                   # Single-directory rclone sync filter for $REFINEDML_DATA_DIR
 ├── refinedml/

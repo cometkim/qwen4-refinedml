@@ -220,15 +220,37 @@ priority = 80
 cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers} --student-api {student_api}"
 
 [[tasks]]
-id = "eval-code-mmlu"
-name = "HumanEval (164) + MMLU (300) + GSM8K (40)"
+id = "eval-humaneval"
+name = "HumanEval Pass@1 (164)"
 role = "eval"
 workload = "compute_heavy"
-work_units = 23.1
+work_units = 14.5
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 76
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites humaneval --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-mmlu"
+name = "MMLU Letter-Only (300)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 3.5
 depends_on = ["gate-agentic"]
 requires = ["eval-short"]
 priority = 75
-cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites humaneval,mmlu,gsm8k --tag {tag} --workers {student_workers} --student-api {student_api}"
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites mmlu --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-gsm8k"
+name = "GSM8K (40) + Everyday Think (16)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 5.1
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 75
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites gsm8k --tag {tag} --workers {student_workers} --student-api {student_api}"
 
 [[tasks]]
 id = "eval-jaclean-pp15"
@@ -350,7 +372,7 @@ name = "Stop Spark Basalt Server"
 role = "score"
 workload = "io_cpu"
 work_units = 0.2
-depends_on = ["eval-core-s0", "eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b"]
+depends_on = ["eval-core-s0", "eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-humaneval", "eval-mmlu", "eval-gsm8k", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b"]
 requires = ["long-ctx"]
 movable = false
 allow_fail = true
@@ -363,7 +385,7 @@ name = "CPU Unified Scorecard"
 role = "score"
 workload = "io_cpu"
 work_units = 1.5
-depends_on = ["eval-core-s0", "eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b", "stop-spark-basalt"]
+depends_on = ["eval-core-s0", "eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-humaneval", "eval-mmlu", "eval-gsm8k", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b", "stop-spark-basalt"]
 requires = ["cpu"]
 preferred_node = "rtx5090"
 movable = false

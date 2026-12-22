@@ -278,10 +278,26 @@ def test_scorers_treat_loop_abort_as_loop_failure() -> None:
     ],
 )
 def test_split_extra_stress_suites_are_independently_distributable(topo_rel: str) -> None:
+    import re
+
     cfg = load_multi_topology(REPO / topo_rel)
     tasks = {t.id: t for t in cfg.tasks}
-    split_ids = ("eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress")
+    split_ids = (
+        "eval-euro6",
+        "eval-toolbatch",
+        "eval-translit",
+        "eval-rpgbatch",
+        "eval-cotstress",
+        "eval-humaneval",
+        "eval-mmlu",
+        "eval-gsm8k",
+    )
     assert "eval-extra-stress" not in tasks
+    assert "eval-code-mmlu" not in tasks
+    # Hard guardrail: no eval task in active Basalt topologies may bundle comma-separated `--suites a,b`!
+    for t in cfg.tasks:
+        m = re.search(r"--suites\s+([^\s]+)", t.cmd)
+        assert not (m and "," in m.group(1)), f"bundled multi-suite task `{t.id}` in {topo_rel}: {m.group(0)}"
     for sid in split_ids:
         assert sid in tasks, f"missing {sid} in {topo_rel}"
         assert tasks[sid].movable is True
@@ -292,7 +308,6 @@ def test_split_extra_stress_suites_are_independently_distributable(topo_rel: str
     slots, ms = compute_schedule(cfg, optimize=True)
     assert ms > 0 and len(slots) == len(cfg.tasks)
     by_id = {s.task_id: s for s in slots}
-    # All 5 split tasks must schedule cleanly and be eligible on both nodes
     for sid in split_ids:
         assert by_id[sid].node_id in ("spark", "rtx5090")
 
@@ -302,7 +317,9 @@ def test_detect_eval_progress_emits_both_split_and_legacy_keys(tmp_path: Path, m
 
     monkeypatch.setattr(dash, "resolve_path", lambda rel: tmp_path / rel)
     ev_dir = tmp_path / "runs" / "eval"
+    rec_dir = tmp_path / "runs" / "records"
     ev_dir.mkdir(parents=True, exist_ok=True)
+    rec_dir.mkdir(parents=True, exist_ok=True)
     (ev_dir / "runs_euro6.jsonl").write_text(
         "\n".join(json.dumps({"tag": "t1", "id": f"e{i}", "seconds": 12.0}) for i in range(81)) + "\n",
         encoding="utf-8",
@@ -311,8 +328,15 @@ def test_detect_eval_progress_emits_both_split_and_legacy_keys(tmp_path: Path, m
         "\n".join(json.dumps({"tag": "t1", "id": f"r{i}", "seconds": 20.0}) for i in range(12)) + "\n",
         encoding="utf-8",
     )
+    (rec_dir / "humaneval-t1.json").write_text("{}", encoding="utf-8")
+    (rec_dir / "mmlu2-t1.json").write_text("{}", encoding="utf-8")
+    (rec_dir / "think-t1.json").write_text("{}", encoding="utf-8")
     prog = detect_eval_progress("demo", "t1")
     assert prog["eval-euro6"]["done"] == 81 and prog["eval-euro6"]["total"] == 162
     assert prog["eval-euro6"]["status"] == "running"
     assert prog["eval-rpgbatch"]["done"] == 12 and prog["eval-rpgbatch"]["status"] == "done"
+    assert prog["eval-humaneval"]["status"] == "done"
+    assert prog["eval-mmlu"]["status"] == "done"
+    assert prog["eval-gsm8k"]["status"] == "done"
     assert "eval-extra-stress" in prog
+    assert "eval-code-mmlu" in prog
