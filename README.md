@@ -8,16 +8,18 @@ Training, evaluation, dataset, scheduling, and release repository for **Qwen4-35
 
 Instead of engine-level token blocking, aggressive sampling penalties, or modifying `lm_head` / recurrent `linear_attn` state dynamics, **RefinedML** uses a two-stage architecture:
 
-1. **Stage 1 — Clean-Start KL-Anchored rsLoRA SFT (`train_lora.py`, `configs/train-r2a-kl-sft.toml`)**:
-   - Starts fresh from unmodified `stock` `Qwen/Qwen4-35B-A3B` with **`lm_head`, DeltaNet recurrence (`A_log`/`dt_bias`/`in_proj_*`/`conv1d`), and all 256 routed experts 100% frozen**. `r2a` unlocks post-recurrence `linear_attn.out_proj` (`L16..L39`), `self_attn.{q,o}_proj`, `shared_expert`, and gentle `fp32` `mlp.gate` Router LoRA (`r=4, lr_mult=0.25, L12..L39`, ~9.56M trainable params / `0.34%`).
-   - **Selective Forward-KL Anchor** (`--kl-anchor 0.15 --kl-mode forward --kl-exempt-focus`) via zero-extra-VRAM `disable_adapter()` + `disable_router_lora()` anchors non-edit/CoT/agentic tokens to `stock` while letting Gemma-4 `focus`-edited spans drive multilingual fluency.
-   - **Tool-Call & Code-Fence Script-Hinge Exemption** (`--exempt-tool-calls`, default `True`): prose-only answer script-ban hinge (`0.50 / 0.50`) with **100% exemption** inside `<tool_call>...</tool_call>` and fenced ```` ```...``` ```` blocks so non-ASCII paths and code literals are never penalized.
+1. **Stage 1 — Clean-Start KL-Anchored rsLoRA SFT (`train_lora.py`, `configs/train-r4a2-kl-sft.toml`)**:
+   - Starts fresh from unmodified `stock` `Qwen/Qwen4-35B-A3B` with **`lm_head`, DeltaNet recurrence (`A_log`/`dt_bias`/`in_proj_*`/`conv1d`), and all 256 routed experts 100% frozen**. Unlocks post-recurrence `linear_attn.out_proj` (`L16..L39`), `self_attn.{q,o}_proj`, `shared_expert`, and gentle `fp32` `mlp.gate` Router LoRA (`r=4, lr_mult=0.25, L12..L39`, ~9.56M trainable params / `0.34%`).
+   - **Selective Forward-KL Anchor** (`--kl-anchor 0.10 --kl-mode forward --kl-exempt-focus`) via zero-extra-VRAM `disable_adapter()` + `disable_router_lora()` anchors non-edit/CoT/agentic tokens to `stock` while letting teacher `focus`-edited spans drive multilingual fluency.
+   - **Tool-Call & Code-Fence Script-Hinge Exemption** (`--exempt-tool-calls`, default `True`): prose-only answer script-ban hinge (`0.50 / 0.50`) with **100% exemption** inside `<tool_call>...</tool_call>`, inline backticks `` `...` ``, and fenced ```` ```...``` ```` blocks so non-ASCII paths and code literals are never penalized.
+   - **Clean-Slate `data_r4/` Corpus Discipline**: Strictly audited, 1:1 `effort`-matched (`effort="high"` vs `effort="off"` parity, zero artificial CoT truncation, zero `val`/`eval` contamination), assembled via `refinedml-data verify --data-dir data_r4 --strict`.
 2. **Stage 2 — On-Policy Preference Refinement (`build_r1_dpo.py` + `build_r2_dpo.py` + `train_dpo.py`)**:
-   - Collects on-policy boundary rollouts from Stage 1 on strictly disjoint clean-room prompts with **multi-turn reasoning preserved (`with_reasoning=True`)** and strict non-empty `chosen` CoT checks (`_same_mode_think_ok`).
-   - Supports both legacy multilingual Dual-Judge DPO (`--prompt-set r1`: deterministic Rule Gate + Gemma-4-31B-IT + Stock Qwen4 Q8 veto) and `r2b` clean-room agentic hard-negative DPO (`--prompt-set r2b --accept-rule-split --skip-teacher-rescue --variance-filter`, with `--negative-pool` borrowing oracle-verified unmodified-stock rollouts for prompts Stage 1 always passes and `--max-pairs-per-group` balancing the hard-negative families).
+   - Collects on-policy boundary rollouts from Stage 1 on strictly disjoint clean-room prompts with **multi-turn reasoning preserved (`with_reasoning=True`)**, strict non-empty `chosen` CoT checks (`_same_mode_think_ok`), and bidirectional length parity (`--think-length-ratio 2.0`) so Stage 2 never induces CoT brevity collapse.
+   - Supports both multilingual Dual-Judge DPO (`--prompt-set r1`: deterministic Rule Gate + Gemma-4-31B-IT + Stock Qwen4 veto) and clean-room agentic hard-negative DPO (`--prompt-set r2b --accept-rule-split --skip-teacher-rescue --variance-filter`, with `--negative-pool` borrowing oracle-verified unmodified-stock rollouts and `--max-pairs-per-group` balancing families).
    - Trains 1-epoch length-normalized preference optimization (`--avg-logp --beta 2.0 --sft-weight 0.15 --router-lr-mult 0.25`) with **no artificial brevity penalty**.
-3. **Hard-Gate Evaluation (`refinedml-eval` + Two-Tier `32K`/`70K` Agentic Gates)**:
-   - Evaluates 14+ held-out suites (`core` 1,106 tasks, `euro6`, `toolbatch`, `translit`, `rpgbatch`, `cotstress`, `pfgen-bench`, `ja-clean 300`, `GSM8K`, `Index-Translate-bench` (`InstTrans`/`MEME`/`Sandglass`), `MetricX-24`, `Gemma-4 Judge`, `Teacher's Eye 300`, `HumanEval`, `MMLU`) plus Two-Tier clean-room multilingual coding-agent gates (`agentic` 33-task 32K w/ `medR >= 45` floor + `agentic-70k` 6-task 70K + `p4_loop_diag.py --ctx 64k`) before any release.
+3. **Hard-Gate Evaluation (`refinedml-eval`, Real-Time Streaming Loop Guard & Two-Tier `32K`/`70K` Agentic Gates)**:
+   - Evaluates 14+ held-out suites (`core` 1,106 tasks, 5 individually distributable stress suites `euro6` / `toolbatch` / `translit` / `rpgbatch` / `cotstress`, `pfgen-bench`, `ja-clean 300`, `GSM8K`, `Index-Translate-bench` (`InstTrans`/`MEME`/`Sandglass`), `MetricX-24`, 4-way distributed `Gemma-4 Judge` & `Teacher's Eye 300`, `HumanEval`, `MMLU`) plus Two-Tier clean-room multilingual coding-agent gates (`agentic` 33-task 32K w/ `medR >= 45` floor + `agentic-70k` 6-task 70K + `p4_loop_diag.py --ctx 64k`) before any release.
+   - **Real-Time SSE Streaming Loop-Abort Guard (`refinedml/eval/loop_guard.py`)**: Enabled by default (`REFINEDML_STREAM_LOOP_GUARD=1`); watches streamed `think`, `answer`, and `tool_calls.arguments` deltas and closes the HTTP socket immediately on confirmed degenerate repetition/hesitation/syllable/collapse loops (`finish="loop_abort"`, `0` false positives across 1,679 clean reference runs) so a single looping sample fails cleanly in seconds instead of stalling an eval task for minutes.
 
 ---
 
@@ -29,36 +31,36 @@ qwen4-refinedml/
 ├── EXPERIMENT_LOG.md                # Permanent Phase 0-4 experiment record, post-mortems & exploration backlog
 ├── .env.example                     # Portable environment configuration template
 ├── configs/
-│   ├── train-r2a-kl-sft.toml           # Stage 1 r2a recipe (late DeltaNet readout + Router LoRA + 0.15 KL)
-│   ├── train-r1-kl-sft.toml            # Stage 1 r1a clean-start KL-anchored rsLoRA SFT recipe
-│   ├── train-refinedml.toml            # Legacy decoupled CoT/Answer script-hinge recipe
-│   ├── train-int8-lowmem.toml          # Low-memory recipe (~52 GiB peak, int8 experts)
-│   ├── eval-standard.toml              # Engine-neutral evaluation defaults
-│   ├── topology-spark-5090-r2-basalt.toml # Primary hardware-agnostic Basalt-only r2 DAG (`node_types` + `work_units` + live EWMA)
-│   ├── topology-spark-5090-r2.toml     # Legacy Strata r2 DAG (clean filter + 64K/70K gates + ibench/QE)
-│   ├── topology-spark-5090.toml        # Mutable multi-node DAG topology (4-shard eval + auto engine ensure)
-│   ├── topology-single-basalt-24h.toml # Single-node 24h loop using unified Basalt multi-model router
-│   ├── topology-single-spark-24h.toml  # Single-node 24h loop using Strata (student) + Basalt (teacher)
-│   ├── topology-two-node.toml          # Multi-node / external OpenAI-API evaluation topology
-│   └── rclone-filter.txt               # Single-directory rclone sync filter for $REFINEDML_DATA_DIR
+│   ├── train-r4a2-kl-sft.toml              # Current Stage 1 clean-slate r4a2 recipe (lr=2.5e-5, KL=0.10, mask_empty_think, data_r4)
+│   ├── train-r4a-kl-sft.toml               # Clean-slate r4a baseline SFT recipe
+│   ├── train-r2a-kl-sft.toml               # Legacy r2a recipe
+│   ├── eval-standard.toml                  # Engine-neutral evaluation defaults
+│   ├── topology-spark-5090-r4-basalt.toml  # Primary reusable hardware-agnostic Basalt DAG (5-way split extra-stress + 4-way Teacher)
+│   ├── topology-spark-5090-r4a2-basalt.toml # Active r4a2 clean-slate Basalt DAG topology
+│   ├── topology-spark-5090-eval-pack-basalt.toml # Reusable prebuilt `.basalt` pack full-suite evaluation DAG (5-way split extra-stress)
+│   ├── topology-single-basalt-24h.toml     # Single-node 24h loop using unified Basalt multi-model router
+│   └── rclone-filter.txt                   # Single-directory rclone sync filter for $REFINEDML_DATA_DIR
 ├── refinedml/
 │   ├── config.py                    # Workspace-relative path, .env & TOML loader
 │   ├── models/                      # Pydantic v2 domain models (`RefinedMLSettings`, scheduler & telemetry schemas)
 │   ├── client.py                    # Engine-neutral OpenAI-compatible HTTP client (Student & Teacher)
 │   ├── preflight.py                 # Memory/disk/dataset checks, bandwidth probe & ETA planner
+│   ├── proctree.py                  # Tree-killing subprocess helper (`taskkill /T` / `killpg`) preventing Windows pipe-drain hangs
+│   ├── result_sync.py               # Automatic bidirectional pre-dispatch input push & lossless tag-scoped post-completion result pull
 │   ├── train/                       # Stage 1 KL-SFT (`train_lora.py`), Stage 2 DPO (`train_dpo.py`), Blackwell `adamw_bf16.py` & `triton_kernels.py`, `router_lora.py`
-│   ├── eval/                        # Engine-neutral eval runners (`agentic`, `tito_probe.py`, sharded `pfgen`/`jaclean`/`ibench`, `gsm8k`, `p4_qe.py`)
+│   ├── eval/                        # Engine-neutral eval runners (`loop_guard.py` SSE abort, `agentic`, `tito_probe.py`, sharded `pfgen`/`jaclean`/`ibench`, `gsm8k`, `p4_qe.py`)
 │   ├── teacher/                     # OpenAI-API Teacher workflows (draft, review, judge, Teacher's Eye spans)
-│   ├── data/                        # Dataset partitioning, assembly, on-policy builders (`build_r2_agentic.py`, `build_r1_dpo.py`, `build_r2_dpo.py`), `difficulty_filter.py`, `verifier_hardening.py`
-│   ├── scheduler.py                 # Controller-agnostic HEFT + 2-opt multi-node DAG scheduler, `--skip-tasks` & live rebalancer
-│   ├── dashboard.py                 # Attachable in-place TUI & scrollable 2-row Gantt Web dashboard + energy meter
+│   ├── data/                        # Dataset partitioning, assembly, clean-slate `r4` builders (`build_r4_thinking_trans.py`, `build_r4_agentic.py`), DPO builders (`build_r1_dpo.py`, `build_r2_dpo.py`), `difficulty_filter.py`, `verifier_hardening.py`
+│   ├── scheduler.py                 # Controller-agnostic work-conserving HEFT + 2-opt multi-node DAG scheduler, `--skip-tasks`, hot-reload guard & live rebalancer
+│   ├── dashboard.py                 # Attachable in-place TUI & scrollable 2-row Gantt Web dashboard (LAN `--host 0.0.0.0`, remote train/eval probes) + energy meter
 │   └── sync.py                      # Dry-run-by-default Hugging Face Hub sync helper
 ├── engines/                         # Standalone server setup & zero-config lifecycle managers
 │   ├── basalt/                      # Primary unified Student+Teacher Basalt v2 bridge (`prepare_eval.py --serve`, `serve_basalt.py`)
 │   └── strata/                      # Universal GGUF PEFT/Router/DeltaNet merger (`merge_peft_gguf.py`); Strata serving is retired
 ├── model/                           # Hugging Face model sync root (`model/base/`, `model/gguf/`)
-├── data/                            # 5,065 clean-room synthetic train rows in 7 subdirs (incl. 56 on-policy `03_r2_agentic.jsonl`) + 7 val (222) + 8 held-out eval suites (1,413)
-├── tests/                           # Pytest suite (scheduler, trainer upgrades, DPO, data verification)
+├── data_r4/                         # Audited clean-slate r4 corpus (2,329 train + 131 strictly disjoint `val-r4-*`, 0/0/0 train/val/eval contamination)
+├── data/                            # Held-out evaluation suites (`data/eval_suites/`) & archived Phase 1-5 legacy shards
+├── tests/                           # Pytest suite (scheduler, loop guard, r4 audit fixes, trainer upgrades, DPO, data verification)
 └── space/                           # Hugging Face Space interactive experiment dashboard
 ```
 
@@ -227,8 +229,14 @@ uv run --extra eval refinedml-eval --suites agentic --tag r2a0 --workers 4
 #    Tier 2 (68K-70K true long-horizon gate, 6 multilingual tasks, Spark >=96K ctx ~6m)
 uv run --extra eval refinedml-eval --suites agentic-70k --tag r2a0 --workers 2
 
-# 2) Core (1,106 tasks) + Extra 5 stress suites
-uv run --extra eval refinedml-eval --suites core,euro6,toolbatch,translit,rpgbatch,cotstress --tag r1b0 --workers 6
+# 2) Core (1,106 tasks) + 5 independently distributable extra stress suites
+#    Real-time SSE streaming loop-abort guard is enabled by default (`REFINEDML_STREAM_LOOP_GUARD=1`; set `=0` for raw uncut forensic traces)
+uv run --extra eval refinedml-eval --suites core --tag r4a20 --workers 12
+uv run --extra eval refinedml-eval --suites euro6 --tag r4a20 --workers 12
+uv run --extra eval refinedml-eval --suites toolbatch --tag r4a20 --workers 12
+uv run --extra eval refinedml-eval --suites translit --tag r4a20 --workers 12
+uv run --extra eval refinedml-eval --suites rpgbatch --tag r4a20 --workers 12
+uv run --extra eval refinedml-eval --suites cotstress --tag r4a20 --workers 12
 
 # 3) Sharded Japanese benchmarks (run across 2 nodes in parallel or single node)
 uv run --extra eval refinedml-eval --suites pfgen-a --tag r1b0 --workers 4       # trials 1..15
@@ -271,25 +279,28 @@ uv run python refinedml/eval/scripts/p4_loop_diag.py --weights "$BASE_MODEL_DIR"
 
 ```bash
 # Inspect auto-resolved node transports (local GPU via match_gpu vs SSH vs offline)
-uv run refinedml-schedule nodes --topology configs/topology-spark-5090-r2-basalt.toml
+uv run refinedml-schedule nodes --topology configs/topology-spark-5090-r4-basalt.toml
 
-# Audit dynamic HEFT + 2-opt placement (hardware-agnostic node_types + work_units + empirical EWMA calibration)
-uv run refinedml-schedule audit --topology configs/topology-spark-5090-r2-basalt.toml
-uv run refinedml-schedule audit --topology configs/topology-spark-5090-r2-basalt.toml --drop-node rtx5090
-uv run refinedml-schedule audit --topology configs/topology-spark-5090-r2-basalt.toml --node-var rtx5090:vram_reserve_mib=256
-uv run refinedml-schedule plan --topology configs/topology-spark-5090-r2-basalt.toml --run-name r2a
+# Audit dynamic work-conserving HEFT + 2-opt placement (5-way split extra-stress + 4-way Teacher + empirical EWMA)
+uv run refinedml-schedule audit --topology configs/topology-spark-5090-r4-basalt.toml
+uv run refinedml-schedule audit --topology configs/topology-spark-5090-r4-basalt.toml --drop-node rtx5090
+uv run refinedml-schedule audit --topology configs/topology-spark-5090-r4-basalt.toml --node-var rtx5090:vram_reserve_mib=256
+uv run refinedml-schedule plan --topology configs/topology-spark-5090-r4-basalt.toml --run-name r4a
 
 # Dynamically rebalance remaining steps if a task finishes early/late or a node drops/joins
-uv run refinedml-schedule rebalance --topology configs/topology-spark-5090-r2-basalt.toml --run-name r2a --probe-live
-uv run refinedml-schedule rebalance --topology configs/topology-spark-5090-r2-basalt.toml --run-name r2a --drop-node rtx5090
+uv run refinedml-schedule rebalance --topology configs/topology-spark-5090-r4-basalt.toml --run-name r4a --probe-live
+uv run refinedml-schedule rebalance --topology configs/topology-spark-5090-r4-basalt.toml --run-name r4a --drop-node rtx5090
 
-# Execute full DAG unattended (auto-prepares Basalt packs & configs, tracks segments & energy)
-uv run refinedml-schedule run --topology configs/topology-spark-5090-r2-basalt.toml --run-name r2a --tag r2a0
+# Execute full DAG unattended (auto-prepares Basalt packs, pushes/pulls cross-host artifacts via result_sync, tracks energy)
+uv run refinedml-schedule run --topology configs/topology-spark-5090-r4-basalt.toml --run-name r4a --tag r4a0 --no-auto-rebalance
 
-# Reuse the exact same evaluation DAG for Stage 2 DPO (`r2b`) by pinning skipped tasks at t=0 and recomputing HEFT:
-uv run refinedml-schedule run --topology configs/topology-spark-5090-r2-basalt.toml \
-  --run-name r2b --tag r2b0 \
-  --skip-tasks ensure-r2-shard --skip-tasks data-verify --skip-tasks train-s1
+# Evaluate any standalone prebuilt `.basalt` pack across all 14+ suites (5-way split extra-stress + 4-way Teacher):
+uv run refinedml-schedule run --topology configs/topology-spark-5090-eval-pack-basalt.toml --run-name ref --tag ref0
+
+# Reuse the exact same evaluation DAG for Stage 2 DPO by pinning skipped tasks at t=0 and recomputing HEFT:
+uv run refinedml-schedule run --topology configs/topology-spark-5090-r4-basalt.toml \
+  --run-name r4b --tag r4b0 \
+  --skip-tasks data-verify --skip-tasks train-s1 --no-auto-rebalance
 
 # Fast DAG/command smoke check (`--dry-run` returns rc=0 with no sleep so all START lines print in the same second;
 # read the header table's Makespan for the real HEFT ETA):
@@ -318,10 +329,10 @@ uv run refinedml-schedule dashboard --web --host 0.0.0.0 --port 8765 --kwh-rate 
 
 **Dashboard Features:**
 - **Spacious 2-Row (`Plan` + `Live`) Horizontally-Scrollable Gantt**:
-  - Dedicated `PLAN` (top ghost baseline) and `LIVE` (bottom progress/elapsed/overrun) tracks per node with sticky opaque node headers, time-axis ruler, segmented **`Zoom: Fit | 1x | 2x`** controls, distinct red **`● Jump to NOW`** button, and automatic initial scroll focus onto `NOW`.
-  - Honest per-step pace (`live_dur - plan_dur`), internal overrun hatch stripes inside `.gantt-slot` (never obscuring adjacent labels, works across migrated nodes), true recomputed `CRIT` badges, and `NOW - elapsed` running-bar alignment.
+  - Dedicated `PLAN` (top ghost baseline, clipped green edge on early finish, red-hatched `.gantt-plan-ov` extension on overruns) and `LIVE` (bottom progress/elapsed/overrun) tracks per node with sticky opaque node headers, work-conserving HEFT backfill (zero phantom idle holes), time-axis ruler, segmented **`Zoom: Fit | 1x | 2x`** controls, distinct red **`● Jump to NOW`** button, and automatic initial scroll focus onto `NOW`.
+  - Honest per-step pace (`live_dur - plan_dur`), one-time startup-overhead ETA preservation, internal overrun hatch stripes inside `.gantt-slot`, true recomputed `CRIT` badges, and `NOW - elapsed` running-bar alignment.
   - Persistent ground-truth multi-segment tracking (`ExecutionSegment` in `runs/schedule/migrations.json`) when a resumable step migrates mid-run across nodes (`spark [1..18] -> rtx5090 [19..30]`).
-- **Persistent 4-Panel Training Metrics Trend + `eval-diag` + Calibration Strip**: Auto-detects `SFT` (`CE`, `Script-Ban`, `Selective KL`, `tok/s + LR`) vs `DPO` (`Total Loss`, `DPO/NLL`, `Reward Margin`, `Accuracy + LR`), preserves completed runs & prior rounds, and survives transient SSH timeouts via 30s grace fallback.
+- **Persistent 4-Panel Training Metrics Trend + `eval-diag` + Calibration Strip**: Auto-detects `SFT` (`CE`, `Script-Ban`, `Selective KL`, `tok/s + LR`) vs `DPO` (`Total Loss`, `DPO/NLL`, `Reward Margin`, `Accuracy + LR`), falls back automatically to the SSH training peer (`_fetch_remote_train_run`, 30s cache) when `log.jsonl` has not been synced locally yet, preserves completed runs & prior rounds, and survives transient SSH timeouts via grace fallback.
 - **Continuous Cumulative Power & Energy Metering**: Gap-capped trapezoidal Wh/kWh integration into `$REFINEDML_DATA_DIR/runs/schedule/energy.jsonl` with per-node, per-run, today, session, and electricity cost breakdown:
 
 ```bash
@@ -333,7 +344,8 @@ uv run refinedml-schedule meter stop
 
 #### C. Operational Guardrails (Avoid Recurring Multi-Host Pitfalls)
 
-- **Windows Detached Launch:** Never run multi-hour `refinedml-schedule run` or `refinedml-dashboard` foregrounded inside a time-limited agent shell (command timeout kills the DAG mid-flight with exit `-1` / `4294967295`). Launch detached with PowerShell `Start-Process -WindowStyle Hidden` redirecting stdout/stderr into `$REFINEDML_DATA_DIR\runs\schedule\`.
+- **Windows Detached Launch:** Never run multi-hour `refinedml-schedule run` or `refinedml-dashboard` foregrounded inside a time-limited agent shell (command timeout kills the DAG mid-flight with exit `-1` / `4294967295`). Launch detached via hidden WMI (`Win32_Process.Create` with `Win32_ProcessStartup.ShowWindow = 0`, zero blank console popups) redirecting stdout/stderr into `$REFINEDML_DATA_DIR\runs\schedule\`. When restarting the Web Dashboard (`--host 0.0.0.0 --port 8765`), filter process lookups strictly by port `8765` listener / non-shell worker PIDs (`$_.ProcessId -ne $PID -and $_.Name -notmatch 'powershell|pwsh|cmd'`) so the active DAG scheduler is never interrupted.
+- **Topology Hot-Reload Safety:** Never rename or delete task IDs in a topology TOML file that is actively used by a live `refinedml-schedule run` process; `scheduler.py` also guards against incompatible mid-run task-graph edits automatically.
 - **Windows Native OpenSSH vs Git Bash:** Always use `%SystemRoot%\System32\OpenSSH\ssh.exe` (and `scp.exe`). Git Bash / MSYS2 `ssh.exe` fails on Windows `Include` paths in `~/.ssh/config` with `Permission denied (publickey,password)`.
 - **Remote Login Shells (`zsh` / non-interactive SSH):** When running one-liners over `ssh <host> '...'`, avoid unquoted `|`, `()`, or glob patterns (`*`) that `zsh` rejects (`no matches found` / `parse error`); quote regexes/globs or wrap complex remote commands in `bash -lc '...'`, and include `export PATH="$HOME/.local/bin:$PATH"` for `uv`.
 - **`.env` vs Bare `os.environ`:** `pydantic-settings` reads `.env` without mutating `os.environ`, and dynamic host keys like `SPARK_SSH_HOST` live in `.env` (not as fixed `RefinedMLSettings` fields). Both `refinedml-schedule` and `engines/basalt/prepare_eval.py --sync-lora-from-env` fall back to `_read_dotenv_var()` automatically — a bare `os.environ` is normal.
