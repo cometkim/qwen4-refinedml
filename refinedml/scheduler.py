@@ -644,9 +644,50 @@ def compute_schedule(
     base_lanes = {nid: list(lv) for nid, lv in lanes.items()}
     base_result = {tid: sl.model_copy(deep=True) for tid, sl in result.items()}
 
-    def _simulate(forced_nodes: dict[str, str] | None) -> tuple[float, float, dict[str, ScheduledSlot]]:
-        sim_lanes = {nid: list(lv) for nid, lv in base_lanes.items()}
+    def _earliest_insertion_slot(
+        busy: list[tuple[float, float]], floor_min: float, dep_ready: float, dur: float
+    ) -> tuple[float, float]:
+        """Find the earliest non-overlapping `[start, start + dur]` slot on a lane at or after `max(floor_min, dep_ready)`."""
+        cur = max(floor_min, dep_ready)
+        for b_start, b_end in busy:
+            if b_end <= cur + 1e-9:
+                continue
+            if cur + dur <= b_start + 1e-6:
+                return cur, cur + dur
+            if b_end > cur:
+                cur = b_end
+        return cur, cur + dur
+
+    def _make_pending_slot(t: DagTaskConfig, chosen_node: str, start: float, eft: float, dur: float) -> ScheduledSlot:
+        # Pending (not-yet-started) tasks continuously recalibrate their planned start/end/node directly
+        # to the live forecast (`r_start -> r_end`) so ahead-of-schedule runs pull pending PLAN bars forward
+        # instead of leaving them stranded behind an upstream task's stale locked launch tail.
+        r_start = round(start, 2)
+        r_end = round(eft, 2)
+        return ScheduledSlot(
+            task_id=t.id,
+            name=t.name,
+            role=t.role,
+            workload=t.workload,
+            node_id=chosen_node,
+            start_min=r_start,
+            end_min=r_end,
+            est_min=round(dur, 2),
+            planned_start_min=r_start,
+            planned_end_min=r_end,
+            planned_node_id=chosen_node,
+            progress_pct=0.0,
+            live_delta_min=0.0,
+            status="pending",
+        )
+
+    def _simulate_heft_assign(forced_nodes: dict[str, str] | None) -> dict[str, str]:
+        """Assign pending tasks to nodes via insertion-based HEFT (backfilling earlier lane gaps)."""
+        sim_busy: dict[str, list[list[tuple[float, float]]]] = {
+            nid: [[] for _ in lv] for nid, lv in base_lanes.items()
+        }
         sim_res = {tid: sl.model_copy(deep=True) for tid, sl in base_result.items()}
+        assign: dict[str, str] = {}
         rem = set(pending_ids)
         while rem:
             ready = [tid for tid in rem if all(dep in sim_res for dep in tasks[tid].depends_on)]
@@ -665,47 +706,80 @@ def compute_schedule(
             elif (not optimize or not t.movable) and t.preferred_node and t.preferred_node in {n.id for n in cands}:
                 cands = [nodes[t.preferred_node]]
 
-            best_key: tuple[float, float, str] | None = None
+            best_key: tuple[float, float, str, int] | None = None
             best_choice: tuple[float, float, str, int, float] | None = None
             for n in cands:
                 dur = estimate_duration_min(t, n, nodes, speed_scale, history_medians)
-                lane_idx = sim_lanes[n.id].index(min(sim_lanes[n.id]))
-                start = max(dep_ready, sim_lanes[n.id][lane_idx])
-                eft = start + dur
-                pref_tie = 0.0 if n.id == t.preferred_node else 1e-4
-                cand_key = (eft + pref_tie, start, n.id)
-                if best_key is None or cand_key < best_key:
-                    best_key = cand_key
-                    best_choice = (eft, start, n.id, lane_idx, dur)
+                for lane_idx, floor_min in enumerate(base_lanes[n.id]):
+                    start, eft = _earliest_insertion_slot(sim_busy[n.id][lane_idx], floor_min, dep_ready, dur)
+                    pref_tie = 0.0 if n.id == t.preferred_node else 1e-4
+                    cand_key = (eft + pref_tie, start, n.id, lane_idx)
+                    if best_key is None or cand_key < best_key:
+                        best_key = cand_key
+                        best_choice = (eft, start, n.id, lane_idx, dur)
 
             assert best_choice is not None
             eft, start, chosen_node, lane_idx, dur = best_choice
+            lane_iv = sim_busy[chosen_node][lane_idx]
+            lane_iv.append((start, eft))
+            lane_iv.sort()
+            assign[tid] = chosen_node
+            sim_res[tid] = _make_pending_slot(t, chosen_node, start, eft, dur)
+        return assign
+
+    def _simulate_work_conserving(assign: dict[str, str]) -> tuple[float, float, dict[str, ScheduledSlot]]:
+        """Simulate a fixed node placement with work-conserving event-driven dispatch matching `run()`.
+
+        Whenever any node frees up and has at least one dependency-ready task assigned to it, that node
+        immediately dispatches the highest-rank ready task instead of sitting idle for a higher-rank task
+        whose cross-node dependency has not finished yet.
+        """
+        sim_lanes = {nid: list(lv) for nid, lv in base_lanes.items()}
+        sim_res = {tid: sl.model_copy(deep=True) for tid, sl in base_result.items()}
+        rem = set(pending_ids)
+        while rem:
+            ready = [tid for tid in rem if all(dep in sim_res for dep in tasks[tid].depends_on)]
+            if not ready:
+                raise ValueError("Unable to resolve DAG dependencies during scheduling.")
+            best_tid: str | None = None
+            best_key: tuple[float, float, int, str] | None = None
+            best_info: tuple[str, int, float, float, float] | None = None
+            for tid in ready:
+                t = tasks[tid]
+                chosen_node = assign[tid]
+                n = nodes[chosen_node]
+                dur = estimate_duration_min(t, n, nodes, speed_scale, history_medians)
+                dep_ready = max((sim_res[d].end_min for d in t.depends_on), default=now_min)
+                lane_idx = sim_lanes[chosen_node].index(min(sim_lanes[chosen_node]))
+                start = max(dep_ready, sim_lanes[chosen_node][lane_idx])
+                eft = start + dur
+                # Advance to the earliest moment any node can start any ready task; break ties by upward rank.
+                cand_key = (round(start, 4), -ranks[tid], -t.priority, tid)
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    best_tid = tid
+                    best_info = (chosen_node, lane_idx, start, eft, dur)
+
+            assert best_tid is not None and best_info is not None
+            rem.remove(best_tid)
+            t = tasks[best_tid]
+            chosen_node, lane_idx, start, eft, dur = best_info
             sim_lanes[chosen_node][lane_idx] = eft
-            # Pending (not-yet-started) tasks continuously recalibrate their planned start/end/node directly
-            # to the live forecast (`r_start -> r_end`) so ahead-of-schedule runs pull pending PLAN bars forward
-            # instead of leaving them stranded behind an upstream task's stale locked launch tail.
-            r_start = round(start, 2)
-            r_end = round(eft, 2)
-            sim_res[tid] = ScheduledSlot(
-                task_id=t.id,
-                name=t.name,
-                role=t.role,
-                workload=t.workload,
-                node_id=chosen_node,
-                start_min=r_start,
-                end_min=r_end,
-                est_min=round(dur, 2),
-                planned_start_min=r_start,
-                planned_end_min=r_end,
-                planned_node_id=chosen_node,
-                progress_pct=0.0,
-                live_delta_min=0.0,
-                status="pending",
-            )
+            sim_res[best_tid] = _make_pending_slot(t, chosen_node, start, eft, dur)
+
         ms_val = round(max((s.end_min for s in sim_res.values()), default=0.0), 2)
         node_ends = [max(v) for v in sim_lanes.values() if v]
         skew_val = round((max(node_ends) - min(node_ends)) if len(node_ends) > 1 else 0.0, 2)
         return ms_val, skew_val, sim_res
+
+    def _simulate(forced_nodes: dict[str, str] | None) -> tuple[float, float, dict[str, ScheduledSlot]]:
+        if forced_nodes is not None and all(
+            tid in forced_nodes and forced_nodes[tid] in {n.id for n in eligible_nodes(tasks[tid], nodes)}
+            for tid in pending_ids
+        ):
+            return _simulate_work_conserving(forced_nodes)
+        chosen_assign = _simulate_heft_assign(forced_nodes)
+        return _simulate_work_conserving(chosen_assign)
 
     pinned_pending: dict[str, str] | None = None
     if preserve_pending_nodes and fixed_slots:

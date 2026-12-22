@@ -1065,6 +1065,121 @@ def test_fetch_train_metrics_series_run_override_falls_back_to_remote_ssh(monkey
     assert res["points"][-1]["loss"] == pytest.approx(0.49)
 
 
+def test_work_conserving_backfills_ready_tasks_without_phantom_idle_gap() -> None:
+    """When a high-rank task is blocked on a cross-node dependency (`eval-meme`), a node with already-ready
+    tasks must immediately backfill them instead of leaving a phantom idle gap in PLAN/LIVE."""
+    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
+    base_slots, _ = compute_schedule(cfg, optimize=True)
+    by_id = {s.task_id: s.model_copy(deep=True) for s in base_slots}
+
+    # Simulate exact live r4a2 mid-run snapshot: eval-pfgen-b finishes at 107.30 on rtx5090 while eval-meme
+    # finishes at 112.74 on spark, blocking teacher-meme-a until 112.74 even though 8+ evals are ready since 77.68.
+    done_windows = {
+        "data-verify": ("spark", 0.0, 0.13),
+        "train-s1": ("spark", 0.13, 73.16),
+        "diag-loop-64k": ("spark", 73.17, 102.85),
+        "gate-agentic": ("rtx5090", 73.17, 77.68),
+        "eval-core-s0": ("rtx5090", 77.67, 99.69),
+        "eval-pfgen-a": ("rtx5090", 99.69, 103.32),
+    }
+    fixed: dict[str, object] = {}
+    for tid, (nid, st, en) in done_windows.items():
+        sl = by_id[tid]
+        sl.node_id = sl.planned_node_id = nid
+        sl.status = "done"
+        sl.start_min = sl.planned_start_min = st
+        sl.end_min = sl.planned_end_min = en
+        sl.actual_min = round(en - st, 2)
+        sl.progress_pct = 100.0
+        fixed[tid] = sl
+
+    for tid, nid, st, en in (("eval-pfgen-b", "rtx5090", 103.32, 107.30), ("eval-meme", "spark", 102.95, 112.74)):
+        sl = by_id[tid]
+        sl.node_id = sl.planned_node_id = nid
+        sl.status = "running"
+        sl.start_min = sl.planned_start_min = st
+        sl.end_min = en
+        sl.planned_end_min = round(st + 8.5, 2)
+        sl.est_min = round(en - st, 2)
+        fixed[tid] = sl
+
+    # Include pending slots with pinned nodes to verify preserve_pending_nodes=True as well.
+    full_fixed = dict(by_id)
+    full_fixed.update(fixed)  # type: ignore[arg-type]
+
+    for preserve in (False, True):
+        slots, _ = compute_schedule(
+            cfg,
+            optimize=not preserve,
+            fixed_slots=full_fixed,  # type: ignore[arg-type]
+            now_min=104.8,
+            preserve_pending_nodes=preserve,
+        )
+        rtx_pending = sorted(
+            (s for s in slots if s.node_id == "rtx5090" and s.status == "pending"),
+            key=lambda x: (x.start_min, x.task_id),
+        )
+        assert rtx_pending, f"expected pending tasks on rtx5090 (preserve={preserve})"
+        # First pending task on rtx5090 MUST start immediately at 107.30 (zero 5.4m phantom hole before 112.74!)
+        assert rtx_pending[0].start_min == pytest.approx(107.30, abs=0.05)
+        assert rtx_pending[0].planned_start_min == pytest.approx(107.30, abs=0.05)
+        # All non-barrier eval/teacher tasks on rtx5090 must pack contiguously with zero phantom gaps!
+        non_final = [s for s in rtx_pending if s.task_id != "score-summary"]
+        for prev_s, next_s in itertools.pairwise(non_final):
+            assert next_s.start_min - prev_s.end_min <= 0.05, (
+                f"phantom gap between {prev_s.task_id} ({prev_s.end_min}) and {next_s.task_id} ({next_s.start_min})"
+            )
+
+
+def test_overlay_running_task_preserves_one_time_startup_overhead() -> None:
+    """When a running eval has pre-row startup overhead (`el > ev_el`), its ETA must add remaining row time
+    once (`el + (ev_proj - ev_el)`) instead of multiplying startup overhead by `100 / progress_pct`."""
+    from datetime import datetime, timedelta
+
+    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
+    base_slots, base_ms = compute_schedule(cfg, optimize=True)
+    now = datetime.utcnow()
+    run_start = (now - timedelta(minutes=109.85)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    task_start = (now - timedelta(minutes=2.73)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    for s in base_slots:
+        if s.task_id in ("data-verify", "train-s1", "diag-loop-64k", "gate-agentic", "eval-core-s0", "eval-pfgen-a", "eval-pfgen-b"):
+            s.status = "done"
+            s.progress_pct = 100.0
+            if s.task_id == "eval-pfgen-b":
+                s.start_min = 103.32
+                s.end_min = 107.12
+                s.actual_min = 3.8
+        elif s.task_id == "eval-extra-stress":
+            s.node_id = s.planned_node_id = "rtx5090"
+            s.status = "running"
+            s.start_min = s.planned_start_min = 107.12
+            s.planned_end_min = 111.25
+            s.est_min = 4.13
+            s.end_min = 111.25
+            s.started_at = task_start
+
+    ev_prog = {
+        "eval-extra-stress": {
+            "status": "running",
+            "progress_pct": 10.6,
+            "done": 39,
+            "total": 252,
+            "elapsed_min": 0.8,
+            "projected_min": 7.7,
+        }
+    }
+    over_slots, _, _, now_min, _ = overlay_live_telemetry_on_schedule(
+        cfg, base_slots, base_ms, [], eval_progress=ev_prog, run_started_utc=run_start
+    )
+    es = next(s for s in over_slots if s["task_id"] == "eval-extra-stress")
+    assert now_min is not None
+    # True ETA is ~8-10m (2.73m elapsed + ~5.3..6.9m remaining), NEVER 25.75m (2.73 / 0.106)!
+    assert 5.0 <= es["est_min"] <= 11.5, f"startup overhead got amplified: est_min={es['est_min']}"
+    assert es["live_delta_min"] < 8.0
+
+
+
 
 
 

@@ -2315,20 +2315,37 @@ def overlay_live_telemetry_on_schedule(
                             s.start_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
                             el = round(max(0.1, live_now_min - s.start_min), 2)
                             s.actual_min = round(el, 1)
-                            raw_pct = float(s.progress_pct or 0.0)
-                            if raw_pct >= 5.0 and el >= 1.0:
-                                est_from_pct = el / (raw_pct / 100.0)
-                                s.est_min = round(max(s.est_min, est_from_pct, el + 0.5), 2)
-                            else:
-                                s.est_min = round(max(s.est_min, el + 0.5), 2)
-                            s.end_min = round(s.start_min + s.est_min, 2)
-                            # Keep green elapsed bar aligned cleanly to global NOW cursor on every node.
-                            s.progress_pct = round(max(1.0, min(99.5, 100.0 * el / s.est_min)), 1)
                             plan_dur_s = (
                                 s.planned_end_min - s.planned_start_min
                                 if s.planned_end_min is not None and s.planned_start_min is not None
                                 else s.est_min
                             )
+                            raw_pct = float(s.progress_pct or 0.0)
+                            ev_proj_s = ev_s.get("projected_min")
+                            ev_el_s = ev_s.get("elapsed_min")
+                            if ev_proj_s is not None and float(ev_proj_s) > 0:
+                                # Count one-time pre-row startup/warmup overhead (`el - ev_el_s`) ONCE instead of
+                                # scaling total wall-clock `el` by `100 / raw_pct`.
+                                ev_el_f = max(0.0, float(ev_el_s)) if ev_el_s is not None else 0.0
+                                rem_obs = max(0.5, float(ev_proj_s) - ev_el_f)
+                                if raw_pct < 15.0 and ev_el_f < 2.0:
+                                    w = max(0.0, min(1.0, raw_pct / 15.0))
+                                    rem_plan = max(0.5, max(0.5, plan_dur_s) - el)
+                                    rem_est = w * rem_obs + (1.0 - w) * rem_plan
+                                else:
+                                    rem_est = rem_obs
+                                s.est_min = round(max(el + 0.5, el + rem_est), 2)
+                            elif raw_pct >= 10.0 and el >= 1.5:
+                                est_from_pct = el / (raw_pct / 100.0)
+                                if raw_pct < 20.0:
+                                    w = max(0.0, min(1.0, (raw_pct - 10.0) / 10.0))
+                                    est_from_pct = w * est_from_pct + (1.0 - w) * max(plan_dur_s, el + 0.5)
+                                s.est_min = round(max(el + 0.5, est_from_pct), 2)
+                            else:
+                                s.est_min = round(max(s.est_min, el + 0.5), 2)
+                            s.end_min = round(s.start_min + s.est_min, 2)
+                            # Keep green elapsed bar aligned cleanly to global NOW cursor on every node.
+                            s.progress_pct = round(max(1.0, min(99.5, 100.0 * el / s.est_min)), 1)
                             s.live_delta_min = round((s.end_min - s.start_min) - max(0.5, plan_dur_s), 1)
                             continue
                         except ValueError:
@@ -3881,6 +3898,11 @@ _WEB_HTML = """<!DOCTYPE html>
                 border: 1.5px dashed var(--muted); background: rgba(148,163,184,0.14); z-index: 1;
                 display: flex; align-items: center; overflow: hidden; white-space: nowrap; box-sizing: border-box; }
   .gantt-plan.clipped { border-right: 2px solid var(--ok); border-top-right-radius: 1px; border-bottom-right-radius: 1px; }
+  .gantt-plan.has-ov { border-right: none; border-top-right-radius: 0; border-bottom-right-radius: 0; }
+  .gantt-plan-ov { position: absolute; top: 2px; bottom: 2px; border-top-right-radius: 4px; border-bottom-right-radius: 4px;
+                   border: 1.5px dashed rgba(220,38,38,0.55); border-left: 2px solid var(--bad);
+                   background: repeating-linear-gradient(45deg, rgba(220,38,38,0.16), rgba(220,38,38,0.16) 4px, rgba(220,38,38,0.04) 4px, rgba(220,38,38,0.04) 8px);
+                   z-index: 1; box-sizing: border-box; }
   .gantt-plan.replan { border-color: var(--accent); color: var(--accent); background: var(--surface); z-index: 2; opacity: 0.92; }
   .gantt-plan .plbl { padding: 0 5px; overflow: hidden; text-overflow: ellipsis; }
   .gantt-slot { position: absolute; top: 3px; bottom: 3px; border-radius: 5px; font-size: 0.75rem; font-weight: 500;
@@ -4539,16 +4561,36 @@ async function refresh() {
         return segs.filter(x => x.seg.node_id === nid);
       });
       const busy = laneItems.reduce((a, x) => a + (x.seg.end_min - x.seg.start_min), 0);
-      const planGhosts = (packedPlansByNode[nid] || []).map(({slot: s, ps, visPe, origPe, pDur, clipped}) => {
+      const planItems = packedPlansByNode[nid] || [];
+      const planGhosts = planItems.map(({slot: s, ps, visPe, origPe, pDur, clipped}, idx) => {
         const left = (ps / span) * 100;
         const wPct = Math.min(Math.max(0, ((visPe - ps) / span) * 100), Math.max(0, 100 - left));
         if (clipped && wPct < 0.15) return '';
         const isPending = s.status === 'pending';
-        const pCls = isPending ? 'gantt-plan replan' : (clipped ? 'gantt-plan clipped' : 'gantt-plan');
+        const nxt = planItems[idx + 1];
+        const sameLaneLiveEnd = (!isPending && (!s.segments || !s.segments.length) && s.node_id === nid) ? s.end_min : null;
+        const ovEnd = (!clipped && sameLaneLiveEnd != null && sameLaneLiveEnd > visPe + 0.25)
+          ? (nxt ? Math.min(sameLaneLiveEnd, nxt.ps) : sameLaneLiveEnd)
+          : null;
+        const hasOv = ovEnd != null && ovEnd > visPe + 0.2;
+        const pCls = isPending
+          ? 'gantt-plan replan'
+          : (clipped ? 'gantt-plan clipped' : (hasOv ? 'gantt-plan has-ov' : 'gantt-plan'));
         const pKind = isPending ? 'Calibrated plan' : 'Locked plan';
-        const wStyle = clipped ? `calc(${wPct.toFixed(3)}% - 2px)` : `max(6px, calc(${wPct.toFixed(3)}% - 2px))`;
+        const wStyle = hasOv
+          ? `max(4px, ${wPct.toFixed(3)}%)`
+          : (clipped ? `calc(${wPct.toFixed(3)}% - 2px)` : `max(6px, calc(${wPct.toFixed(3)}% - 2px))`);
         const clipNote = clipped ? ` · ahead of plan (-${(origPe - visPe).toFixed(1)}m, clipped at ${visPe.toFixed(1)}m)` : '';
-        return `<div class="${pCls}" style="left:${left.toFixed(3)}%;width:${wStyle};" title="${pKind} ${esc(s.task_id)}: ${ps.toFixed(1)}->${origPe.toFixed(1)}m (${pDur.toFixed(1)}m)${clipNote}"><span class="plbl">${esc(s.task_id)}</span></div>`;
+        const ovNote = hasOv ? ` · overrun +${(sameLaneLiveEnd - origPe).toFixed(1)}m (live ends ${sameLaneLiveEnd.toFixed(1)}m)` : '';
+        let ovHtml = '';
+        if (hasOv) {
+          const ovLeft = (visPe / span) * 100;
+          const ovW = Math.min(Math.max(0, ((ovEnd - visPe) / span) * 100), Math.max(0, 100 - ovLeft));
+          if (ovW > 0.12) {
+            ovHtml = `<div class="gantt-plan-ov" style="left:${ovLeft.toFixed(3)}%;width:calc(${ovW.toFixed(3)}% - 2px);" title="${esc(s.task_id)} overrun +${(sameLaneLiveEnd - origPe).toFixed(1)}m (${origPe.toFixed(1)}->${sameLaneLiveEnd.toFixed(1)}m)"></div>`;
+          }
+        }
+        return `<div class="${pCls}" style="left:${left.toFixed(3)}%;width:${wStyle};" title="${pKind} ${esc(s.task_id)}: ${ps.toFixed(1)}->${origPe.toFixed(1)}m (${pDur.toFixed(1)}m)${clipNote}${ovNote}"><span class="plbl">${esc(s.task_id)}</span></div>${ovHtml}`;
       }).join('');
       const bars = laneItems.map(({slot: s, seg, segIdx, segCount}) => {
         const left = (seg.start_min / span) * 100;
