@@ -1,0 +1,85 @@
+# Qwen4-35B-A3B-RefinedML — Stage 1 r4a2 Clean-Slate Rebalanced Thinking-ON + Thinking-OFF KL-Anchored rsLoRA SFT
+# Built directly from Failure 17 empirical diagnosis of `r4a0` + 4/4 independent pre-use auditor sign-off (P0=0, P1=0):
+#   - Clean start from unmodified stock Qwen4-35B-A3B (NO rejected checkpoint reuse, NO static head edit)
+#   - Rebalanced `data_r4/` corpus (2,329 train + 131 byte-identical disjoint val-r4-* rows; 0/0/0 Train/Val/Eval overlap):
+#       * Core Translation (1,293): 612 `effort="high"` (305 stock-high + 307 gemma4-high) / 681 `effort="off"`
+#       * Euro6 Multilingual (176):  71 `effort="high"` (gemma4-high) / 105 `effort="off"`
+#       * Transliteration/SFX (495): 175 `effort="high"` (gemma4-high) / 320 `effort="off"`
+#       * Capability Anchors (177):  43 `effort="high"` native anchors + 134 compact `off` (~11.8% learned tok vs 64.3% in r4a0)
+#       * Multiturn Conversation (52): 24 native-CoT thinking + 28 clean u4
+#       * Agentic Tool Calling (136): 120 baseline + 8 ultra-high-inertia (26-36 Bash) Agent escapes + 8 clean glossary Writes
+#   - Real Spark Qwen4 tokenizer audit: 2,460/2,460 encoded, 0 drops, max_seq_len=15,664, TiTO ok=True
+#   - Learned-token mix: ~76.3% trans+euro6+translit (~60.8% thinking-ON high!), ~11.8% anchors, ~11.9% agentic+MT
+#   - Same proven architecture & regularization as r4a0 (undiluted CE/KL, lr=2.5e-5, kl_anchor=0.10, prose-only answer
+#     script-ban 0.35/0.35, DeltaNet L16..L39 out_proj + shared_expert + L12..L39 Router LoRA r=4, mask_empty_think=true).
+
+[run]
+name = "r4a2"
+description = "Stage 1 r4a2 Clean-Slate Rebalanced Thinking-ON/OFF KL-rsLoRA SFT (data_r4 2,329 rows, 858 high MT, lr=2.5e-5, kl=0.10)"
+
+[paths]
+weights = "weights/Qwen4-35B-A3B"
+train_jsonl = "runs/assembled/train-r4a2.jsonl"
+runs_dir = "runs"
+resume_adapter = ""
+eval_vals = [
+    "data_r4/validation/val-r4-core.jsonl",
+    "data_r4/validation/val-r4-euro6-translit.jsonl",
+    "data_r4/validation/val-r4-multiturn.jsonl",
+    "data_r4/validation/val-r4-agentic.jsonl",
+]
+diag_files = ["data_r4/validation/val-r4-core.jsonl"]
+
+[train]
+epochs = 1
+lr = 2.5e-5
+rank = 16
+alpha = 16
+rslora = true
+no_lm_head = true
+targets = [
+    "self_attn.o_proj",
+    "self_attn.q_proj",
+    "layers\\.(1[6-9]|2[0-9]|3[0-9])\\.linear_attn\\.out_proj",
+    "shared_expert.gate_proj",
+    "shared_expert.up_proj",
+    "shared_expert.down_proj",
+]
+router_lora_rank = 4
+router_lora_alpha = 4.0
+router_lora_layers = "12..39"
+router_lr_mult = 0.25
+accum = 8
+batch = 16
+token_cap = 8192
+max_len = 16384
+bucket = 16
+head_chunk = 512
+focus_weight = 1.0
+experts = "bf16"
+ngram = "file"
+mem_cap = 0.85
+checkpoint = true
+save_every = 60
+
+# Prose-only script-hinge regularization (calibrated for undiluted answer-only `n_ban`):
+script_ban = 0.0
+script_ban_english = 0.0
+script_ban_answer = 0.35
+script_ban_english_answer = 0.35
+script_ban_eps = 3e-4
+exempt_tool_calls = true
+
+# Selective forward-KL anchor at proven 0.10 strength (exempt on focus-edited spans):
+kl_anchor = 0.10
+kl_mode = "forward"
+kl_exempt_focus = true
+
+# Blackwell SM120/SM121 acceleration + empty-think guard:
+optimizer = "adamw_bf16"
+lora_dtype = "bf16"
+blackwell_fuse = true
+triton_grouped_mm = true
+fla_conv1d = true
+mask_empty_think = true
+static_edit = ""

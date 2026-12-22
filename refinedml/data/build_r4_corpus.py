@@ -457,7 +457,7 @@ def _passes_target_hygiene(
                 if tot_l >= 12 and (off_l / tot_l) >= 0.50:
                     return False, f"wrong_lang:{tgt}"
                 if tgt == "ko":
-                    for trap in ("서가", "자아자아", "가산", "그리모와르", "리버넌트", "베르세르커", "키아로스크로로"):
+                    for trap in ("서가", "자아자아", "가산", "그리모와르", "리버넌트", "베르세르커", "키아로스크로", "키아로스크로로"):
                         if trap not in user_all and pae.has_bad_content_trap(trap, ans):
                             return False, f"ko_trap:{trap}"
                 # Raw copied English *SFX* in non-English soundfx rows
@@ -830,7 +830,54 @@ def build_r4_non_agentic(src_data_dir: Path, out_data_dir: Path, *, seed: int = 
     tr_euro, val_euro = _stratified_split_val(euro_pool, 16, rng)
     tr_tl, val_tl = _stratified_split_val(translit_pool, 20, rng)
     tr_mt, val_mt = _stratified_split_val(mt_pool, 10, rng)
-    tr_anc, val_anc = _stratified_split_val(anchor_rows, 24, rng)
+    tr_anc_raw, val_anc = _stratified_split_val(anchor_rows, 24, rng)
+
+    # 6b. Rebalance `tr_anc` AFTER carving `val_anc` (keeps `val-r4-core.jsonl` 100% byte-identical!):
+    # `r4a0` proved 449 verbose `effort="off"` `general-*` essays absorbed 64.3% of all learned tokens,
+    # drowning out translation & causing Sandglass multiline Chinese notes (`0.257`). Keep 100% of
+    # `effort="high"` anchors + compact `anchor-*` (`off`), drop massive `general-{longform,plan}` (`off`),
+    # and cap `general-{everyday,coding,explain,writing}` (`off`) stratified by language.
+    off_gen_caps = {
+        "general-everyday": 64,
+        "general-coding": 16,
+        "general-explain": 16,
+        "general-writing": 16,
+    }
+    tr_anc: list[dict[str, Any]] = []
+    off_gen_buckets: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    for r in tr_anc_raw:
+        grp = str(r.get("group") or "")
+        eff = str(r.get("effort") or "")
+        if eff == "off" and grp in ("general-longform", "general-plan"):
+            stats["anchors"]["rebalance_drop_long_essay"] += 1
+            continue
+        if eff == "off" and grp in off_gen_caps:
+            off_gen_buckets[grp].append(r)
+        else:
+            tr_anc.append(r)
+    for grp, cap in off_gen_caps.items():
+        items = off_gen_buckets.get(grp) or []
+        by_lang: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+        for it in items:
+            by_lang[_infer_tgt_lang(it) or "unk"].append(it)
+        for lg in by_lang:
+            # Prefer crisp, non-bloated answers so thinking-OFF stays concise on Sandglass/InstTrans
+            by_lang[lg].sort(key=lambda x: (len(x["turns"][-1].get("answer") or ""), str(x.get("id"))))
+        picked: list[dict[str, Any]] = []
+        langs_ord = sorted(by_lang)
+        idx = 0
+        while len(picked) < cap:
+            progressed = False
+            for lg in langs_ord:
+                if idx < len(by_lang[lg]) and len(picked) < cap:
+                    picked.append(by_lang[lg][idx])
+                    progressed = True
+            if not progressed:
+                break
+            idx += 1
+        stats["anchors"][f"rebalance_drop_{grp}"] += max(0, len(items) - len(picked))
+        tr_anc.extend(picked)
+    tr_anc.sort(key=lambda x: str(x.get("id") or ""))
 
     # Write clean `data_r4/` directory structure + READMEs (marking `loop_exit_antidotes` intentionally empty)
     for cat in (
