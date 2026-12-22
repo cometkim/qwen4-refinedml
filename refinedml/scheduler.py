@@ -1841,9 +1841,28 @@ def run(
                                 new_cfg = load_multi_topology(topo_path)
                                 if max_hours > 0:
                                     new_cfg.topology.max_hours = max_hours
+                                state_ids = {s.task_id for s in state.slots}
+                                new_tasks = {t.id: t for t in new_cfg.tasks}
+                                missing_state_ids = state_ids - set(new_tasks)
+                                unknown_deps = {
+                                    d
+                                    for s in state.slots
+                                    if s.status == "pending" and s.task_id in new_tasks
+                                    for d in new_tasks[s.task_id].depends_on
+                                    if d not in state_ids
+                                }
+                                if missing_state_ids or unknown_deps:
+                                    last_topo_mtime = cur_mt
+                                    typer.echo(
+                                        f"[topology-reload] Skipping incompatible task-graph edit to {topo_path.name} "
+                                        f"mid-run (missing={sorted(missing_state_ids)[:4]}, "
+                                        f"new_deps={sorted(unknown_deps)[:4]})",
+                                        err=True,
+                                    )
+                                    continue
                                 cfg = new_cfg
                                 nodes = {n.id: n for n in cfg.nodes}
-                                tasks = {t.id: t for t in cfg.tasks}
+                                tasks = new_tasks
                                 last_topo_mtime = cur_mt
                                 if meter_thread is not None:
                                     meter_thread.cfg = cfg

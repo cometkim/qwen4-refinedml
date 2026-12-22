@@ -88,7 +88,7 @@ def post(url, path, body, timeout=3600, tries=3, api_key=None):
 EXTRA = {}
 
 
-def student(messages, effort="high", seed=0, temperature=0.6, max_tokens=16384, tools=None, url=None):
+def student(messages, effort="high", seed=0, temperature=0.6, max_tokens=16384, tools=None, url=None, loop_guard=None):
     """one reply of the student: {"think", "answer", "tool_calls": [{"name", "arguments", "id"}], "finish", "reasoning_tokens"}"""
     eff = os.environ.get("OFF_EFFORT_OVERRIDE", "").strip() if effort in ("off", "none") else ""
     eff = eff or effort
@@ -99,7 +99,25 @@ def student(messages, effort="high", seed=0, temperature=0.6, max_tokens=16384, 
     body.update(EXTRA)                                 # sampling fields a caller sets once for every request (ib_predict.py's --recipe)
     if tools:
         body["tools"] = tools
-    data = post(url or STUDENT_URL, "/v1/chat/completions", body, api_key=os.environ.get("STUDENT_API_KEY") or None)
+    api_key = os.environ.get("STUDENT_API_KEY") or None
+    use_guard = loop_guard
+    if use_guard is None:
+        try:
+            from refinedml.eval.loop_guard import loop_guard_enabled
+            use_guard = loop_guard_enabled()
+        except Exception:
+            use_guard = False
+    if use_guard:
+        from refinedml.eval.loop_guard import post_chat_stream
+        return post_chat_stream(
+            url or STUDENT_URL,
+            body,
+            timeout=3600,
+            tries=3,
+            api_key=api_key,
+            on_abort=lambda why, chars, sec: log(f"  [loop-guard] early abort ({why}) after {chars} chars / {sec:.1f}s"),
+        )
+    data = post(url or STUDENT_URL, "/v1/chat/completions", body, api_key=api_key)
     ch = data["choices"][0]
     msg = ch["message"]
     calls = []

@@ -365,7 +365,7 @@ def run_task(task, tag, seed):
             tc = parse_tool_calls(raw_ans)
             raw_ans = re.sub(r"<tool_call>.*?</tool_call>", "", raw_ans, flags=re.S)
         conv.append({"role": "assistant", "think": reply["think"], "answer": raw_ans.strip(), "tool_calls": tc})
-        if not tc:
+        if finish == "loop_abort" or not tc:
             break
         for c in tc:
             conv.append({"role": "tool", "tool_call_id": c["id"], "content": exec_tool(c)})
@@ -405,7 +405,7 @@ def score_tags(tags):
             n_malf += is_malf
             is_hesit, hits, hsample = hesitation_loop(all_think)
             n_hesit += is_hesit
-            is_rep = max_run(all_think) >= 5
+            is_rep = max_run(all_think) >= 5 or r.get("finish") == "loop_abort"
             n_rep += is_rep
             is_cut = r.get("finish") not in ("stop", "tool_calls")
             n_cut += is_cut
