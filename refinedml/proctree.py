@@ -38,11 +38,14 @@ def kill_tree(proc: subprocess.Popen) -> None:
 
 
 def run_capture(
-    cmd: list[str],
+    cmd: list[str] | str,
     *,
     timeout_s: float,
     text: bool = False,
     check: bool = False,
+    cwd: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
+    shell: bool = False,
 ) -> subprocess.CompletedProcess:
     """`subprocess.run(cmd, capture_output=True, timeout=timeout_s, check=check)` that honours its deadline.
 
@@ -54,6 +57,9 @@ def run_capture(
     if os.name == "nt":
         proc = subprocess.Popen(
             cmd,
+            cwd=cwd,
+            env=env,
+            shell=shell,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -62,6 +68,9 @@ def run_capture(
     else:
         proc = subprocess.Popen(
             cmd,
+            cwd=cwd,
+            env=env,
+            shell=shell,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

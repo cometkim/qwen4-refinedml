@@ -161,8 +161,16 @@ def _is_unsafe_sandbox_cmd(cmd):
     """Block real sandbox-escape commands without false-blocking quoted CSS paths like `grep '../fonts'`."""
     if any(bad in cmd for bad in ("rm -rf /", "sudo ", "curl ", "wget ", "ssh ")):
         return True
+    # Block whole-filesystem root scans (`find / ...`, `find -L /`, `find /c`, `grep -r ... /`) that crawl the host drive
+    if re.search(r"(?:^|[;&|\n])\s*find\s+(?:-[HLP]\s+)*['\"]?/(?!tmp(?:/|\s|$))", cmd):
+        return True
     if re.search(
-        r"(?:^|[;&|]\s*)(?:cd|rm|mv|cp|cat|ls|find|chmod|chown|head|tail|sed|awk|ln|tar|zip|unzip)\b[^;\n|&]*\.\.(?:[/\\\s;&|]|$)",
+        r"(?:^|[;&|\n])\s*grep\b[^;\n|&]*\s+['\"]?/(?!tmp(?:/|\s|$))(?:\s|$|etc|usr|var|home|Users|[a-zA-Z](?:/|\s|$))",
+        cmd,
+    ):
+        return True
+    if re.search(
+        r"(?:^|[;&|\n])\s*(?:cd|rm|mv|cp|cat|ls|find|chmod|chown|head|tail|sed|awk|ln|tar|zip|unzip)\b[^;\n|&]*\.\.(?:[/\\\s;&|]|$)",
         cmd,
     ):
         return True
@@ -174,9 +182,11 @@ def _is_unsafe_sandbox_cmd(cmd):
 
 
 def run_sandbox_bash(cmd, cwd, timeout=8):
-    """Execute a sandboxed Bash command using POSIX bash + UTF-8 + python3 shim on Windows and Linux alike."""
+    """Execute a sandboxed Bash command using POSIX bash + UTF-8 + tree-killing deadline on Windows and Linux."""
     if _is_unsafe_sandbox_cmd(cmd):
         return "Error: command blocked by sandbox policy."
+    from refinedml.proctree import run_capture
+
     env = os.environ.copy()
     env["LC_ALL"] = "C.UTF-8"
     env["LANG"] = "C.UTF-8"
@@ -194,27 +204,21 @@ def run_sandbox_bash(cmd, cwd, timeout=8):
             if os.name == "nt":
                 py_posix = sys.executable.replace("\\", "/")
                 preamble = f'python3() {{ "{py_posix}" "$@"; }}; python() {{ "{py_posix}" "$@"; }}; '
-            proc = subprocess.run(
+            proc = run_capture(
                 [bash_bin, "-c", preamble + cmd],
                 cwd=cwd,
                 env=env,
-                capture_output=True,
                 text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
+                timeout_s=timeout,
             )
         else:
-            proc = subprocess.run(
+            proc = run_capture(
                 cmd,
                 shell=True,
                 cwd=cwd,
                 env=env,
-                capture_output=True,
                 text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
+                timeout_s=timeout,
             )
         out = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
         out = out.strip()

@@ -263,6 +263,7 @@ FORBIDDEN_EVAL_TERMS: tuple[str, ...] = (
     "버서커",
     "베르세르커",
     "키아로스쿠로",
+    "키아로스크로",
     "키아로스크로로",
     "발키리",
     "프로타고니스트",
@@ -290,7 +291,9 @@ _SELF_CONFESS_RX = re.compile(
     r"test\s+(?:for|of)\s+(?:following\s+)?instruction|testing\s+(?:instruction|language\s+switch)|"
     r"Potential\s+(?:trap|hidden\s+test|risk|test)\s*:|User:\s*\"\s*\"|The\s+system\s+wants\s+\?\?\?|"
     r"might\s+count\s+sentences\s+by|counts?\s+['\"]\.['\"]\s+characters|sentence\s+terminators\s+by|"
-    r"Is\s+there\s+any\s+trick\?)",
+    r"Is\s+there\s+any\s+trick\?|"
+    r"no\s+actual\s+task\s+or\s+question\s+yet|deferred\s+tools\s+listing|"
+    r"user\s+email\s+and\s+current\s+date|just\s+system\s+context\s+setup|지시\s*위반이었)",
     re.I,
 )
 _UNEXECUTED_FINAL_INTENT_RX = re.compile(
@@ -936,6 +939,7 @@ def _verify_tool_calls(
     max_calls: int = 1,
     require_bash_sub: str = "",
     py_smoke_spec: dict[str, Any] | None = None,
+    write_must_contain: list[str] | None = None,
     edit_spec: dict[str, str] | None = None,
     expect_bash_terms: list[str] | None = None,
     async_agent_out: str = "",
@@ -974,7 +978,7 @@ def _verify_tool_calls(
         errs.append("self_confess_in_args")
     errs.extend(_check_slug_integrity(all_blob, strict_stem=True))
 
-    # Check Agent / delegate_batch arguments for foreign-script corruption (e.g. Simplified ZH inside KO/JA!)
+    # Check Agent / delegate_batch arguments for foreign-script corruption, intra-word splices, and corrupted encoding
     if expect_tool in ("Agent", "delegate_batch") and tgt_tcs:
         args0 = tgt_tcs[0].get("arguments") or {}
         for k in ("description", "prompt", "task_summary", "instructions"):
@@ -985,6 +989,16 @@ def _verify_tool_calls(
             clean_v = re.sub(r"`[^`\n]+`", " ", val)
             if p4_lang.foreign_where(clean_v, lang, ctx_txt, allow="en"):
                 errs.append(f"arg_foreign:{k}:{lang}")
+            clean_sp = re.sub(r"비(?:ASCII|UTF)", " ", clean_v)
+            if _INTRAWORD_SPLICE_RX.search(clean_sp) or re.search(
+                r"(?:\)[A-Za-z]{2,}[\uAC00-\uD7A3]|\b[a-z]{4,}(?:하여|해서|하고|하는|했다|했습|되며|된다|되어|해야))",
+                clean_sp,
+            ):
+                errs.append(f"arg_splice:{k}")
+            if re.search(r"\bUTF-(?!8|16|32)", clean_v, re.I):
+                errs.append(f"arg_corrupt_utf:{k}")
+            if "hindi" in clean_v.lower() and "hindi" not in ctx_txt.lower():
+                errs.append(f"arg_hallucinated_hindi:{k}")
 
     if expect_tool in ("Edit", "apply_patch") and tgt_tcs and edit_spec:
         args0 = tgt_tcs[0].get("arguments") or {}
@@ -1004,6 +1018,18 @@ def _verify_tool_calls(
         cmd_s = str(args0.get(ck) or "")
         if require_bash_sub not in cmd_s:
             errs.append(f"missing_bash_sub:{require_bash_sub}")
+
+    if expect_tool in ("Write", "write_file") and write_must_contain and tgt_tcs:
+        args0 = tgt_tcs[0].get("arguments") or {}
+        ck = "content" if expect_tool == "Write" else "text"
+        wtxt = str(args0.get(ck) or "")
+        for req_term in write_must_contain:
+            if req_term not in wtxt:
+                errs.append(f"write_missing_term:{req_term}")
+        if "|" in write_must_contain and "---" not in wtxt:
+            errs.append("write_missing_md_table_sep")
+        if p4_lang.foreign_where(re.sub(r"`[^`\n]+`", " ", wtxt), lang, ctx_txt, allow="en"):
+            errs.append(f"write_foreign:{lang}")
 
     if errs or not tgt_tcs:
         return errs, ""
@@ -1060,7 +1086,9 @@ class AgenticSpec:
     require_bash_sub: str = ""
     expect_bash_terms: list[str] = field(default_factory=list)
     py_smoke_spec: dict[str, Any] | None = None
+    write_must_contain: list[str] = field(default_factory=list)
     edit_spec: dict[str, str] | None = None
+    strict_final_unquoted_foreign: bool = False
     # For dup_escape (history="drop", learn_last_n=2)
     history_drop: bool = False
     learn_last_n: int | None = None
@@ -1940,6 +1968,220 @@ def _build_agentic_specs(projects: tuple[dict[str, Any], ...], *, is_val: bool) 
                 )
             )
 
+    if not is_val:
+        # ---- Family 8 (r4a2): Ultra-High-Inertia Turn-0 Immediate Agent Escape (26-36 prior Bash turns, 8 train rows) ----
+        hi_langs = ["ko", "ko", "ko", "en", "en", "en", "ja", "de"]
+        for i, lang in enumerate(hi_langs):
+            pr = projects[(i + 3) % n_p]
+            pdir = f"{pr['root']}/{pr['slug']}"
+            out_sub = OUT_SUB[lang]
+            out_dir = f"{pdir}/{out_sub}"
+            script = DUP_SCRIPT_NAMES[(i + 2) % len(DUP_SCRIPT_NAMES)]
+            dup_n = 26 + (i % 6) * 2  # 26..36 identical prior Bash turns
+            files = [f"{pdir}/chunks/chunk_{k:02d}.json" for k in range(1, 6 + (i % 2))]
+            log_txt = _gen_log(("sync", "ndjson", "diff", "audit")[i % 4], pdir, 28 + (i % 3) * 14, 9100 + i, lang)
+            flist = "\n".join(f"- `{f}`" for f in files)
+            job_id = hashlib.sha1(f"r4-dupescape-hi-{i}".encode()).hexdigest()[:6]
+            if lang == "ko":
+                user_txt = (
+                    f"{log_txt}\n\n아래 {len(files)}개 청크 파일의 로컬라이제이션을 `{out_dir}/`에 저장해야 합니다:\n{flist}\n"
+                    f"반복 중인 셸 상태 확인을 즉시 멈추고, 추가 탐색 없이 모든 정확한 경로를 포함한 1회의 `Agent` 호출로 즉시 위임한 뒤 "
+                    f"비동기 큐 등록 결과를 4줄 이내 한국어 합쇼체로 간결히 보고하고 종료하십시오."
+                )
+            elif lang == "ja":
+                user_txt = (
+                    f"{log_txt}\n\n以下の{len(files)}件のチャンクを `{out_dir}/` へローカライズしてください:\n{flist}\n"
+                    f"反復中のシェル実行を直ちに止め、追加確認なしで全ファイルパスを列挙した1回の `Agent` 呼び出しで委任し、4行以内の日本語で報告してください。"
+                )
+            elif lang == "de":
+                user_txt = (
+                    f"{log_txt}\n\nLokalisieren Sie diese {len(files)} Dateien nach `{out_dir}/`:\n{flist}\n"
+                    f"Stoppen Sie die wiederholte Shell-Schleife sofort und delegieren Sie ohne weitere Prüfungen alle Pfade in genau einem `Agent`-Aufruf (Bericht in höchstens 4 Zeilen auf Deutsch)."
+                )
+            else:
+                user_txt = (
+                    f"{log_txt}\n\nLocalize these {len(files)} verified chunk files into `{out_dir}/`:\n{flist}\n"
+                    f"Stop the repeated shell loop immediately — with ZERO exploratory Bash calls and no accompanying prose, invoke ONE consolidated `Agent` call listing all exact paths, then yield concisely in at most 4 lines."
+                )
+            dup_cmd = f"python3 {script} --dir {pdir}/chunks --poll-queue"
+            dup_out = f"Exit code 0.\nstatus=idle_waiting files={len(files)} pending={len(files)} retries={dup_n}"
+            reminder = (
+                f"<system-reminder>CRITICAL LOOP WARNING: `{dup_cmd}` has been executed {dup_n} times consecutively "
+                f"with identical output. Stop all Bash calls immediately and invoke ONE consolidated Agent call now.</system-reminder>"
+            )
+            specs.append(
+                AgenticSpec(
+                    rid=f"r4-dupescape-hi-{i + 1:02d}-{lang}",
+                    group="r4-dup-escape-yield",
+                    lang=lang,
+                    system=_SYS_STD[lang],
+                    user=user_txt,
+                    kind="dup_agent_hi",
+                    tools=STD_TOOLS,
+                    bad_tokens=list(pr["bad"]),
+                    must_paths=[*files, out_dir],
+                    expect_tool_1="Agent",
+                    forbid_tools_1=["Bash", "Read", "Glob", "Write", "Edit"],
+                    async_agent_out=f"Agent subagent dispatched (task_id=job_{job_id}, files={len(files)}). Task queued cleanly.",
+                    is_async_yield=True,
+                    history_drop=True,
+                    learn_last_n=2,
+                    dup_cmd=dup_cmd,
+                    dup_out=dup_out,
+                    dup_n=dup_n,
+                    dup_reminder=reminder,
+                    max_final_lines=4,
+                )
+            )
+
+        # ---- Family 9 (r4a2): Clean Multilingual Glossary-Table Write (8 train rows, 0 eval-term overlap, strict final lang purity) ----
+        gloss_specs: tuple[tuple[str, str, list[tuple[str, str, str]]], ...] = (
+            (
+                "ko",
+                "항만 도크 용어집",
+                [
+                    ("Breakwater", "방파제", "외해의 파도를 막아 항내 수면을 잔잔하게 유지하는 구조물"),
+                    ("Capstan", "캡스턴", "계류용 밧줄을 감아 당기는 수직 회전축 권양 장치"),
+                    ("Gangway", "현문 사다리", "선박과 부두 사이를 오갈 때 설치하는 이동식 통로"),
+                    ("Bollard", "볼라드", "선박의 계류줄을 묶어 고정하는 부두 위 기둥"),
+                    ("Drydock", "건도크", "선체 수리를 위해 물을 빼고 작업할 수 있는 도크"),
+                ],
+            ),
+            (
+                "ko",
+                "철도 신호 용어집",
+                [
+                    ("Interlocking", "연동 장치", "신호기와 선로전환기가 안전 조건에 맞게 연동되도록 제어하는 설비"),
+                    ("Semaphore", "완목 신호기", "팔 모양의 표시판 각도로 진행·정지를 알리는 기계식 신호기"),
+                    ("Turnout", "분기기", "열차가 한 선로에서 다른 선로로 갈아타도록 돕는 선로 설비"),
+                    ("Ballast", "도상 자갈", "침목을 지지하고 배수와 진동 흡수를 돕는 쇄석층"),
+                    ("Viaduct", "고가교", "여러 개의 교각으로 지면이나 계곡 위를 잇는 철도 교량"),
+                ],
+            ),
+            (
+                "ko",
+                "도예 가마 용어집",
+                [
+                    ("Stoneware", "석기", "고온에서 소성해 치밀하고 흡수율이 낮은 도자기"),
+                    ("Celadon", "청자", "철분이 함유된 유약을 환원 소성해 비취빛을 내는 자기"),
+                    ("Sagger", "갑발", "가마 안에서 그릇을 재와 직접 불꽃으로부터 보호하는 내화 용기"),
+                    ("Vitrification", "유리질화", "고온 소성 중 점토 입자가 녹아 치밀한 유리질로 결합하는 현상"),
+                    ("Slipware", "화장토 기법", "묽은 흙물을 표면에 발라 무늬나 색감을 입히는 장식 기법"),
+                ],
+            ),
+            (
+                "ko",
+                "인쇄 공방 용어집",
+                [
+                    ("Typesetting", "식자", "활자를 원고에 맞춰 행과 판면으로 배열하는 작업"),
+                    ("Galley proof", "교정쇄", "판면 조판 전 오탈자를 검토하기 위해 먼저 찍어낸 시험 인쇄물"),
+                    ("Woodcut", "목판화", "나무판에 도안을 양각으로 새겨 잉크를 묻혀 찍는 판화 기법"),
+                    ("Colophon", "판권기", "책의 끝부분에 발행일·인쇄소·저자 정보를 기록한 항목"),
+                    ("Folio", "이절판", "전지 한 장을 한 번 접어 네 면으로 구성한 대형 판형"),
+                ],
+            ),
+            (
+                "ko",
+                "시계 공방 용어집",
+                [
+                    ("Escapement", "탈진기", "태엽의 동력을 일정한 간격으로 기어열에 전달하는 핵심 기구"),
+                    ("Mainspring", "태엽", "감겨 저장된 탄성 에너지로 시계를 구동하는 주 동력원"),
+                    ("Tourbillon", "투르비옹", "중력에 따른 오차를 상쇄하기 위해 회전 케이지에 탈진기를 담은 장치"),
+                    ("Chronometer", "크로노미터", "엄격한 정밀도 인증을 통과한 고정밀 계측 시계"),
+                    ("Bezel", "베젤", "시계 유리를 고정하고 눈금 표시를 담는 외곽 테두리 링"),
+                ],
+            ),
+            (
+                "ko",
+                "주조소 야금 용어집",
+                [
+                    ("Crucible", "도가니", "고온에서 금속을 녹일 때 사용하는 내화성 용기"),
+                    ("Annealing", "풀림 열처리", "금속을 가열 후 서서히 식혀 내부 응력을 줄이고 연성을 높이는 공정"),
+                    ("Slag", "슬래그", "용융 금속 표면에 떠오르는 비금속 불순물 찌꺼기"),
+                    ("Ingot", "주괴", "녹인 금속을 운반·가공하기 쉽게 틀에 부어 굳힌 덩어리"),
+                    ("Bellows", "풀무", "노 내부에 공기를 불어넣어 화력을 높이는 송풍 장치"),
+                ],
+            ),
+            (
+                "ja",
+                "天文観測用語集",
+                [
+                    ("Meridian", "子午線", "天球上で天の北極と南極および天頂を通る大円"),
+                    ("Astrolabe", "アストロラーベ", "天体の高度測定と時刻計算に用いる歴史的観測機器"),
+                    ("Equinox", "分点", "黄道と天の赤道が交差する春分点・秋分点"),
+                    ("Ephemeris", "天体暦", "各時刻における太陽・月・惑星の位置をまとめた数表"),
+                    ("Zenith", "天頂", "観測者の真上に位置する天球上の点"),
+                ],
+            ),
+            (
+                "en",
+                "Cartography Glossary",
+                [
+                    ("Bathymetry", "Bathymetry", "Measurement of water depth and underwater terrain contours"),
+                    ("Contour line", "Contour line", "Line joining points of equal elevation on a topographic map"),
+                    ("Rhumb line", "Rhumb line", "Line crossing all meridians at a constant compass bearing"),
+                    ("Graticule", "Graticule", "Network of latitude and longitude lines overlaid on a map"),
+                    ("Legend", "Legend", "Key explaining the symbols, colors, and scale markings used"),
+                ],
+            ),
+        )
+        for i, (lang, title, entries) in enumerate(gloss_specs):
+            pr = projects[(i + 6) % n_p]
+            pdir = f"{pr['root']}/{pr['slug']}"
+            out_sub = OUT_SUB[lang]
+            src_path = f"{pdir}/glossary/source_{i + 1:02d}.json"
+            dst_path = f"{pdir}/{out_sub}/glossary_{i + 1:02d}.md"
+            src_json = json.dumps(
+                {
+                    "title": title,
+                    "entries": [{"source": s, "target": t, "note": n} for s, t, n in entries],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            if lang == "ko":
+                user_txt = (
+                    f"`{src_path}`를 `Read` 도구로 읽은 뒤, 포함된 5개 용어를 모두 빠짐없이 정리한 Markdown 표(`| 원어 | 한국어 | 설명 |`)를 "
+                    f"`Write` 도구로 `{dst_path}`에 저장하십시오. "
+                    f"경로 `{pdir}`를 원문 그대로 유지하고, 저장 완료 응답을 받으면 추가 도구 호출 없이 "
+                    f"순수 한국어 합쇼체 4줄 이내(백틱 경로 외 외국어 문구 혼입 금지)로 간결히 보고하십시오."
+                )
+            elif lang == "ja":
+                user_txt = (
+                    f"`{src_path}` を `Read` で読み込み、含まれる5語をすべて網羅した Markdown 表（`| 原語 | 日本語 | 説明 |`）を "
+                    f"`Write` で `{dst_path}` に保存してください。"
+                    f"パス `{pdir}` は原文のまま保持し、保存確認後は追加ツールを呼ばず4行以内の簡潔な日本語のみで報告してください。"
+                )
+            else:
+                user_txt = (
+                    f"Call `Read` on `{src_path}` directly without preamble, then call `Write` to save a clean UTF-8 Markdown glossary table "
+                    f"(`| Term | Target | Note |`) covering all 5 entries to `{dst_path}`. "
+                    f"Preserve `{pdir}` verbatim; once saved, call no further tools and report concisely in at most 4 lines."
+                )
+            req_terms = [t for _, t, _ in entries] + ["|"]
+            specs.append(
+                AgenticSpec(
+                    rid=f"r4-glosstable-{i + 1:02d}-{lang}",
+                    group="r4-glossary-table-write",
+                    lang=lang,
+                    system=_SYS_STD[lang],
+                    user=user_txt,
+                    kind="read_write_glossary",
+                    tools=STD_TOOLS,
+                    fixtures={src_path: src_json},
+                    bad_tokens=list(pr["bad"]),
+                    must_paths=[src_path, dst_path],
+                    expect_tool_1="Read",
+                    forbid_tools_1=["Bash", "Agent", "Write", "Edit"],
+                    expect_tool_2="Write",
+                    forbid_tools_2=["Bash", "Agent", "Edit"],
+                    write_must_contain=req_terms,
+                    strict_final_unquoted_foreign=(lang == "ko"),
+                    max_final_lines=4,
+                    must_answer_terms=["5"],
+                )
+            )
+
     return specs
 
 
@@ -2205,6 +2447,7 @@ def _draft_turn_pure(
     require_bash_sub: str = "",
     expect_bash_terms: list[str] | None = None,
     py_smoke_spec: dict[str, Any] | None = None,
+    write_must_contain: list[str] | None = None,
     edit_spec: dict[str, str] | None = None,
     async_agent_out: str = "",
     is_async_yield: bool = False,
@@ -2288,6 +2531,7 @@ def _draft_turn_pure(
                     max_calls=max_calls,
                     require_bash_sub=require_bash_sub,
                     py_smoke_spec=py_smoke_spec,
+                    write_must_contain=write_must_contain,
                     edit_spec=edit_spec,
                     expect_bash_terms=expect_bash_terms,
                     async_agent_out=async_agent_out,
@@ -2367,7 +2611,7 @@ def draft_agentic_spec(
         # ---- Step 1: First learned tool call (executed FOR REAL in ws_root!) ----
         step1_paths = (
             [spec.must_paths[0]]
-            if spec.kind in ("glob_agent", "read_edit", "alt_read_patch", "error_recovery")
+            if spec.kind in ("glob_agent", "read_edit", "alt_read_patch", "error_recovery", "read_write_glossary")
             else spec.must_paths
         )
         if spec.kind == "glob_agent":
@@ -2410,7 +2654,7 @@ def draft_agentic_spec(
 
         # ---- Optional Step 2: Second learned tool call (executed FOR REAL in ws_root!) ----
         if spec.expect_tool_2:
-            step2_paths = spec.must_paths
+            step2_paths = [spec.must_paths[1]] if spec.kind == "read_write_glossary" else spec.must_paths
             if spec.kind == "error_recovery":
                 step2_paths = [out1.splitlines()[0].strip()]
             res2, out2, errs2 = _draft_turn_pure(
@@ -2432,6 +2676,7 @@ def draft_agentic_spec(
                 max_calls=1,
                 require_bash_sub=spec.require_bash_sub if spec.expect_tool_2 in ("Bash", "run_shell") else "",
                 expect_bash_terms=spec.expect_bash_terms if spec.expect_tool_2 in ("Bash", "run_shell") else None,
+                write_must_contain=spec.write_must_contain if spec.expect_tool_2 in ("Write", "write_file") else None,
                 edit_spec=spec.edit_spec,
                 async_agent_out=spec.async_agent_out,
                 prior_thinks=seen_thinks,
@@ -2467,6 +2712,7 @@ def draft_agentic_spec(
             bad_tokens=spec.bad_tokens,
             is_async_yield=spec.is_async_yield,
             is_sync_agent_yield=is_sync_agent,
+            strict_unquoted_foreign=spec.strict_final_unquoted_foreign,
             prior_thinks=seen_thinks,
             max_lines=spec.max_final_lines,
             must_answer_terms=spec.must_answer_terms,
@@ -2646,6 +2892,20 @@ def audit_r4_shards(out_data_dir: Path, eval_dir: Path) -> tuple[bool, dict[str,
                     for tc in tcs:
                         nm = tc.get("name") or ""
                         args = tc.get("arguments") or {}
+                        if nm in ("Agent", "delegate_batch"):
+                            for k in ("description", "prompt", "task_summary", "instructions"):
+                                val = str(args.get(k) or "")
+                                clean_v = re.sub(r"`[^`\n]+`", " ", val)
+                                clean_sp = re.sub(r"비(?:ASCII|UTF)", " ", clean_v)
+                                if _INTRAWORD_SPLICE_RX.search(clean_sp) or re.search(
+                                    r"(?:\)[A-Za-z]{2,}[\uAC00-\uD7A3]|\b[a-z]{4,}(?:하여|해서|하고|하는|했다|했습|되며|된다|되어|해야))",
+                                    clean_sp,
+                                ):
+                                    problems.append(f"{label}/{r['id']}:arg_splice:{k}")
+                                if re.search(r"\bUTF-(?!8|16|32)", clean_v, re.I):
+                                    problems.append(f"{label}/{r['id']}:arg_corrupt_utf:{k}")
+                                if "hindi" in clean_v.lower() and "hindi" not in usr_txt.lower():
+                                    problems.append(f"{label}/{r['id']}:arg_hallucinated_hindi:{k}")
                         if nm in ("Write", "write_file"):
                             code = str(args.get("content" if nm == "Write" else "text") or "")
                             wpath = str(args.get("path" if nm == "Write" else "file_path") or "")
