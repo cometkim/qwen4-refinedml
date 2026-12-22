@@ -2541,6 +2541,69 @@ def _latest_local_train_run() -> tuple[str, str] | None:
 
 
 _REMOTE_TRAIN_CACHE: dict[str, Any] = {"at": 0.0, "res": None}
+_REMOTE_RUN_CACHE: dict[str, tuple[float, tuple[str, str, list[str], str] | None]] = {}
+
+
+def _fetch_remote_train_run(
+    cfg: MultiNodeTopologyConfig, run_name: str, limit: int, timeout_s: float
+) -> tuple[str, str, list[str], str] | None:
+    """Fetch a specific run's `log.jsonl` + `eval-diag.log` from an SSH peer (cached 30s per run_name)."""
+    if not run_name or not re.fullmatch(r"[A-Za-z0-9._-]+", run_name):
+        return None
+    now = time.time()
+    cached = _REMOTE_RUN_CACHE.get(run_name)
+    if cached is not None and (now - cached[0]) < 30.0:
+        return cached[1]
+    res: tuple[str, str, list[str], str] | None = None
+    # Prefer nodes with the `train` capability first so we hit the training host on the first SSH call.
+    ordered_nodes = sorted(
+        (n for n in cfg.nodes if n.enabled),
+        key=lambda n: (0 if "train" in (n.capabilities or []) else 1, n.id),
+    )
+    rdir = f"runs/train/{run_name}"
+    for node in ordered_nodes:
+        mode, detail, _ = resolve_node_transport(node)
+        if mode != "ssh" or not detail:
+            continue
+        workdir = node.remote_workdir or "."
+        remote = (
+            f"cd {workdir} 2>/dev/null && "
+            f'if [ -f "{rdir}/log.jsonl" ]; then '
+            'echo "___HAS_LOG___"; '
+            f'tail -n {int(limit)} "{rdir}/log.jsonl"; '
+            'echo "___EVAL_DIAG___"; '
+            f'if [ -f "{rdir}/eval-diag.log" ]; then tail -n 120 "{rdir}/eval-diag.log"; fi; '
+            'echo "___FINAL___"; '
+            f'if [ -f "{rdir}/final/adapter_model.safetensors" ]; then echo yes; else echo no; fi; '
+            "fi"
+        )
+        try:
+            out = run_capture(
+                [
+                    resolve_ssh_bin(),
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    f"ConnectTimeout={int(max(2, timeout_s - 1))}",
+                    detail,
+                    remote,
+                ],
+                timeout_s=timeout_s + 2.0,
+                text=True,
+                check=True,
+            ).stdout
+        except Exception:
+            continue
+        if "___HAS_LOG___" not in out:
+            continue
+        _, _, rest = out.partition("___HAS_LOG___\n")
+        log_part, _, tail = rest.partition("___EVAL_DIAG___")
+        eval_text, _, fin = tail.partition("___FINAL___")
+        state = "completed" if fin.strip().startswith("yes") else "paused"
+        res = (node.id, state, log_part.splitlines(), eval_text)
+        break
+    _REMOTE_RUN_CACHE[run_name] = (now, res)
+    return res
 
 
 def _latest_remote_train_run(
@@ -2617,7 +2680,7 @@ def fetch_train_metrics_series(
     the live fallback cache. Never blanks out charts after training ends or on transient SSH timeouts.
     """
     if run_override:
-        # Check if `run_override` is actively running on a live node first; else read local archive!
+        # Check if `run_override` is actively running on a live node first; else read local archive or SSH training peer!
         live_match = next(
             (t for t in tels if t.online and t.active_train_run == run_override and t.active_train_state == "running"),
             None,
@@ -2625,10 +2688,22 @@ def fetch_train_metrics_series(
         if live_match is None:
             raw_lines, eval_text = _read_local_train_run(run_override, limit)
             pts = parse_train_series_lines(raw_lines)
-            ev = _parse_eval_diag_text(eval_text) if eval_text.strip() else {"vals": {}, "diag": {}}
+            node_id = "archive"
             rdir = resolve_path(f"runs/train/{run_override}")
             st = "completed" if (rdir / "final" / "adapter_model.safetensors").is_file() else "paused"
-            return {"run_name": run_override, "node_id": "archive", "state": st, "points": pts, "eval": ev}
+            if not pts:
+                # A run trained on a remote SSH node (e.g. Spark) keeps `log.jsonl` there until `sync-results`.
+                remote_run = _fetch_remote_train_run(cfg, run_override, limit, timeout_s)
+                if remote_run is not None:
+                    r_node_id, r_state, r_lines, r_eval = remote_run
+                    r_pts = parse_train_series_lines(r_lines)
+                    if r_pts:
+                        pts = r_pts
+                        eval_text = r_eval or eval_text
+                        node_id = r_node_id
+                        st = r_state
+            ev = _parse_eval_diag_text(eval_text) if eval_text.strip() else {"vals": {}, "diag": {}}
+            return {"run_name": run_override, "node_id": node_id, "state": st, "points": pts, "eval": ev}
         picked_tel: NodeTelemetry | None = live_match
     else:
         # Prefer a running non-scratch train run, else paused/completed non-scratch train run

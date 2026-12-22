@@ -1040,6 +1040,32 @@ def test_running_task_without_eval_progress_reports_nonzero_wall_progress() -> N
     assert 10.0 <= diag["progress_pct"] <= 99.0
 
 
+def test_fetch_train_metrics_series_run_override_falls_back_to_remote_ssh(monkeypatch) -> None:
+    """When train-s1 just finished on an SSH peer (e.g. Spark) and log.jsonl isn't synced locally yet,
+    fetch_train_metrics_series(run_override=...) must fetch the step history from the remote peer."""
+    import refinedml.dashboard as dash
+
+    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
+    monkeypatch.setattr(dash, "_read_local_train_run", lambda _run, _lim: ([], ""))
+    sample_lines = [
+        '{"step": 5, "of": 292, "loss": 1.12, "lr": 2.5e-5, "tok_per_s": 465, "kl": 0.14}',
+        '{"step": 290, "of": 292, "loss": 0.49, "lr": 2.5e-6, "tok_per_s": 471, "kl": 0.15}',
+    ]
+    monkeypatch.setattr(
+        dash,
+        "_fetch_remote_train_run",
+        lambda _cfg, run_name, _lim, _to: ("spark", "completed", sample_lines, "val loss 0.4675 on 64\n"),
+    )
+    res = dash.fetch_train_metrics_series(cfg, [], limit=160, run_override="r4a2")
+    assert res["run_name"] == "r4a2"
+    assert res["node_id"] == "spark"
+    assert res["state"] == "completed"
+    assert len(res["points"]) == 2
+    assert res["points"][-1]["step"] == 290
+    assert res["points"][-1]["loss"] == pytest.approx(0.49)
+
+
+
 
 
 
