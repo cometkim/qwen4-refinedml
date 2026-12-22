@@ -178,7 +178,7 @@
           <div class="flex flex-wrap items-center gap-2">
             <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-[var(--secondary)] text-[var(--secondary-foreground)] border border-[var(--border)]">
               <span class="w-2 h-2 rounded-full bg-[var(--warning)] shrink-0"></span>
-              <span>Muse 1.5 풀평가 완료 · r3 하이브리드 증류 실행 중</span>
+              <span>r4 클린 스타트 평가 완료 (r4a0 · r4a20) · 포렌식 규명 → r5 설계 준비</span>
             </span>
             <span id="meta-updated" class="text-xs text-[var(--muted-foreground)] font-mono tabular-nums"></span>
           </div>
@@ -208,8 +208,11 @@
               <option value="unbound">Unbound (외부)</option>
               <option value="jaclean0">ja-clean (일본어 대조)</option>
               <option value="r1a">r1a0 (Stage 1 · KL-rsLoRA SFT)</option>
+              <option value="r1b">r1b0 (Stage 2 멀티교사 DPO · 번역 품질 1위)</option>
               <option value="r2b">r2b0 (r2 Stage 2 · Same-Mode DPO)</option>
-              <option value="r2a">r2a0 (r2 Stage 1 · KL-rsLoRA SFT)</option>
+              <option value="r3a">r3a0 (r3 하이브리드 S1 · 스톱로스)</option>
+              <option value="r4a">r4a0 (r4 클린 S1 · 100% off MT)</option>
+              <option value="r4a2">r4a20 (r4 재균형 S1 · high/off MT)</option>
               <option value="p4zg">p4zgh0 (CoT 0.15 / Ans 0.85·1.00)</option>
               <option value="p4zf">p4zfh0 (CoT 0.0 · 답변 0.50)</option>
               <option value="p4ze">p4zeh0 (완만 힌지)</option>
@@ -223,7 +226,10 @@
           <label class="flex items-center gap-1.5 text-[var(--muted-foreground)] min-w-0">
             <span class="shrink-0 font-medium">비교</span>
             <select id="sel-cand" class="bg-[var(--card)] text-[var(--foreground)] border border-[var(--border)] rounded-lg px-2 py-1 text-xs font-mono max-w-[340px] truncate">
-              <option value="r2b" selected>r2b0 (r2 Stage 2 · Same-Mode DPO · 게이트 tlLp 미달)</option>
+              <option value="r4a2" selected>r4a20 (r4 재균형 클린 S1 · pfgen·루프·멀티턴·수학 FT 1위)</option>
+              <option value="r4a">r4a0 (r4 클린 S1 · 70K tlLp 0 · HumanEval 160)</option>
+              <option value="r3a">r3a0 (r3 하이브리드 S1 · 스톱로스)</option>
+              <option value="r2b">r2b0 (r2 Stage 2 · Same-Mode DPO · 게이트 27/33)</option>
               <option value="muse15">muse15 (Muse Glimmer 1.5 30B · 참조 교사)</option>
               <option value="r2a">r2a0 (r2 Stage 1 · KL-rsLoRA SFT)</option>
               <option value="r1b">r1b0 (Stage 2 멀티교사 DPO · 번역 품질 1위)</option>
@@ -643,21 +649,21 @@
     // SINGLE SOURCE OF TRUTH — updated continuously as p4y / p4z complete
     // =========================================================================
     const REPORT_DATA = {
-      updatedAt: "2026-12-21 13:10 KST (Muse 1.5 풀평가 반영 · r3a 학습 진행 중)",
+      updatedAt: "2026-12-22 20:25 KST (r3a0 · r4a0 · r4a20 풀평가 반영 + r4a20 포렌식 완료 → r5 설계 준비)",
       liveRuns: [
         {
-          host: "참조 교사 · Muse Glimmer 1.5 (30B Dense NVFP4) 풀평가 완료",
-          label: "muse15: InstTrans 0.908 · Sandglass 0.869 · pfgen 0.7618 · ja-clean 1.3% · 70K tlLp 0 · HumanEval 163",
-          badge: "REF TEACHER · #1",
+          host: "최신 완료 · r4a2 클린 재균형 KL-SFT (23/23 분산 DAG 완주, 189.3분)",
+          label: "r4a20: pfgen 0.7496(#1 FT) · Core 루프 9 · 멀티턴 4/8/1(#1) · 지시 따름 4.69(#1) · 수학 108/305 · 70K tlLp 0/medR 48",
+          badge: "DONE · FORENSIC",
           status: "hold",
-          detail: "2026-12-21 분산 Basalt DAG(145.7분, 17/17 태스크, 4분할 Gemma-4 교사 채점)로 14+ 스위트 전량 측정 완료. 멀티턴 언어 이탈 0/294 · Euro6 68.9/73.4(이탈 0/72) · 교사의 눈 1.72/답변(동일 300건, 문법 23·의미 32 역대 1위) · 70K 게이트 사상 최초 tlLp=0·pBad=0 달성. 반면 추론 길이 과다(medR 1,059 · toolbatch 6,300 · 루프 70건)와 한국어 RPG 음차/MetricX(0.180 vs r1b0 0.151) 약점이 확인돼 CoT 압축 + Gemma-4 번역 샤드 보존 하이브리드 전략을 확정."
+          detail: "교사의 눈 300건 언어 품질 전 항목에서 r1b0를 추월(낱말 87 vs 112 · 문체 64 vs 86 · 문법 48 vs 53)하고 pfgen·루프·멀티턴·수학·RPG ID 100% 신기록을 경신했으나, high 번역 858행 전체에 focus 스팬이 0건이어서 Forward-KL이 stock의 '**Translation:**' 서문·음절 주석 습관을 되살렸고(MetricX 상위 50건 회귀 100%가 서문 · Sandglass 55.9% 멀티라인 0.286) 스크립트 힌지 적분량이 r1a의 0.32×로 부족해(ja-clean 10%) r4a20은 가설 검증용으로 마감."
         },
         {
-          host: "진행 중 · r3a 하이브리드 증류 DAG (r2 라인 마감)",
-          label: "r3a KL-SFT (stock 클린 스타트 · lr 2.5e-5 · KL 0.10 · mask_empty_think) + Muse 1.5 압축 에이전트 샤드 48건",
-          badge: "RUNNING · r3a",
+          host: "차기 라운드 · r5 클린 재설계 준비 (포렌식 4대 원인 직격 수정)",
+          label: "r5: 번역 첫줄 focus KL 면제 + 무검열 Muse 1.5/Gemma-4 직접출력 코퍼스 + 힌지 적분 복원(0.55) + Stage-2 TUR-DPO",
+          badge: "NEXT · r5",
           status: "hold",
-          detail: "r2 라인(r2a0·r2b0·r2b1..3·r2c0·r2d0)은 r2b0(27/33·medR 46·하드루프 3·경시수학 305)를 최고점으로 마감. r3a는 r1a의 번역 균형(lr 2.5e-5·KL 0.10)과 r2a의 아키텍처 해금(DeltaNet 출력·Router LoRA·SM121 커널)에 Muse 1.5 압축 CoT 샤드(04_muse_agentic 48건, 중앙값 97자)를 결합해 DGX Spark에서 학습 중. 게이트 미달 시 추가 보완 없이 r4 전면 재설계로 즉시 전환."
+          detail: "r4a20 포렌식으로 확인된 4대 원인만 정확히 제거: ① 모든 직접 번역행(high/off) 첫줄·교정구간에 focus 부여해 KL 서문 회귀 차단 + 단문 직접/음절제약 off 코퍼스 및 ja-clean 정제 일본어 보강, ② stock high 305행 제거 후 Gemma-4 + 무검열 Muse 1.5(프로브 검증) 결합, ③ 3,600~4,200행 규모·script_ban 0.55/0.50으로 순도 복원, ④ 양방향 0.5×–2.0× 길이 가드 DPO로 30K/70K 1턴 반사 Bash 슬립·ans_sent_rep 제거."
         }
       ],
       models: {
@@ -683,52 +689,55 @@
         r1a:       { name: "r1a0",      label: "r1a0 (Stage 1 · KL-rsLoRA SFT)", kind: "ours" },
         r1b:       { name: "r1b0",      label: "r1b0 (Stage 2 멀티교사 DPO · 번역 품질 1위)", kind: "best" },
         r2a:     { name: "r2a0", label: "r2a0 (r2 Stage 1 · KL-rsLoRA SFT)", kind: "ours" },
-        r2b:     { name: "r2b0", label: "r2b0 (r2 Stage 2 · Same-Mode DPO · 게이트 tlLp 미달)", kind: "ours" },
+        r2b:     { name: "r2b0", label: "r2b0 (r2 Stage 2 · Same-Mode DPO · 게이트 27/33)", kind: "ours" },
+        r3a:     { name: "r3a0", label: "r3a0 (r3 하이브리드 S1 · 스톱로스 → r4)", kind: "ours" },
+        r4a:     { name: "r4a0", label: "r4a0 (r4 클린 S1 · 70K tlLp 0 · HumanEval 160)", kind: "ours" },
+        r4a2:    { name: "r4a20", label: "r4a20 (r4 재균형 클린 S1 · pfgen·루프·멀티턴·수학 FT 1위)", kind: "ours" },
         muse15:  { name: "muse15", label: "Muse Glimmer 1.5 30B (참조 교사 · Dense NVFP4)", kind: "ext" }
       },
       // Measured metrics — ALL 24 models scored apples-to-apples with clean v2 scorer (null = not evaluated)
       metrics: {
         // Goal 1: Mixing (v2 clean: CJK quotes, short glosses, bare G_μν, tags, Arabic punct, hyphens excluded)
-        other_script_cnt:  { group: "g1", label: "단일턴 타문자 혼입 v2 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 86, unbound: 18, langlock0: 28, epoly0: 29, jaclean0: 92, v21gl0: 7, p4j: 10, p4s: 17, p4v: 6, p4w: 4, p4x: 4, p4y: 5, p4z: 2, p4za: 2, p4zb: 5, p4zd: 3, p4ze: 5, p4zf: 3, p4zg: 2, r1a: 13, r1b: 8, r2a: 13, r2b: 19, muse15: 10 } },
-        other_script_pct:  { group: "g1", label: "단일턴 타문자 혼입률 v2 (%)", lower: true, unit: "%", vals: { stock: 8.3, unbound: 1.7, langlock0: 2.7, epoly0: 2.8, jaclean0: 8.9, v21gl0: 0.7, p4j: 1.0, p4s: 1.6, p4v: 0.6, p4w: 0.4, p4x: 0.4, p4y: 0.5, p4z: 0.2, p4za: 0.2, p4zb: 0.5, p4zd: 0.3, p4ze: 0.5, p4zf: 0.3, p4zg: 0.2, r1a: 1.3, r1b: 0.8, r2a: 1.3, r2b: 1.8, muse15: 1.0 } },
-        nonlatin_trans:    { group: "g1", label: "비라틴 번역 혼입 v2 (건 / 63)", lower: true, unit: "건", vals: { stock: 18, unbound: 3, langlock0: 5, epoly0: 2, jaclean0: 19, v21gl0: 3, p4j: 0, p4s: 5, p4v: 2, p4w: 0, p4x: 0, p4y: 0, p4z: 0, p4za: 0, p4zb: 0, p4zd: 0, p4ze: 2, p4zf: 0, p4zg: 0, r1a: 4, r1b: 3, r2a: 2, r2b: 1, muse15: 1 } },
-        not_target_1t:     { group: "g1", label: "단일턴 대상 언어 아님 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 22, unbound: 18, langlock0: 14, epoly0: 11, jaclean0: 22, v21gl0: 9, p4j: 6, p4s: 3, p4v: 2, p4w: 1, p4x: 3, p4y: 2, p4z: 3, p4za: 1, p4zb: 4, p4zd: 3, p4ze: 2, p4zf: 1, p4zg: 2, r1a: 9, r1b: 7, r2a: 8, r2b: 10, muse15: 1 } },
-        third_lang_1t:     { group: "g1", label: "단일턴 제3언어 혼입 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 30, unbound: 26, langlock0: 20, epoly0: 16, jaclean0: 35, v21gl0: 17, p4j: 10, p4s: 8, p4v: 3, p4w: 3, p4x: 4, p4y: 2, p4z: 5, p4za: 1, p4zb: 6, p4zd: 3, p4ze: 3, p4zf: 2, p4zg: 3, r1a: 9, r1b: 7, r2a: 11, r2b: 15, muse15: 6 } },
-        en_words_trans:    { group: "g1", label: "비라틴 번역 잔존 영어 낱말 (개/답변)", lower: true, unit: "", vals: { stock: 9.87, unbound: 10.71, langlock0: 6.24, epoly0: 2.78, jaclean0: 12.22, v21gl0: 1.59, p4j: 1.51, p4s: 3.59, p4v: 0.83, p4w: 0.59, p4x: 0.62, p4y: 0.57, p4z: 0.49, p4za: 0.41, p4zb: 0.16, p4zd: 0.49, p4ze: 0.52, p4zf: 0.40, p4zg: 0.43, r1a: 1.70, r1b: 0.65, r2a: 4.98, r2b: 5.0, muse15: 0.63 } },
-        mixed_words_v2:    { group: "g1", label: "단어 내부 스크립트 혼합 v2 (건 / 227)", lower: true, unit: "건", vals: { stock: 32, unbound: 27, langlock0: 19, epoly0: 9, jaclean0: 41, v21gl0: 7, p4j: 13, p4s: 9, p4v: 4, p4w: 3, p4x: 2, p4y: 2, p4z: 3, p4za: 2, p4zb: 1, p4zd: 2, p4ze: 2, p4zf: 2, p4zg: 4, r1a: 5, r1b: 3, r2a: 6, r2b: 4, muse15: 3 } },
-        eye_script_lang:   { group: "g1", label: "교사의 눈 300: 문자·언어 결함 (건)", lower: true, unit: "건", vals: { stock: 141, unbound: 108, langlock0: 116, epoly0: 77, jaclean0: 133, v21gl0: 72, p4j: 69, p4s: 93, p4v: 57, p4w: 56, p4x: 45, p4y: 45, p4z: 54, p4za: 40, p4zb: 41, p4zd: 42, p4ze: 50, p4zf: 47, p4zg: 38, r1a: 56, r1b: 50, r2a: 68, r2b: 71, muse15: 67 } },
+        other_script_cnt:  { group: "g1", label: "단일턴 타문자 혼입 v2 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 106, unbound: 18, langlock0: 28, epoly0: 29, jaclean0: 92, v21gl0: 7, p4j: 10, p4s: 17, p4v: 6, p4w: 4, p4x: 4, p4y: 5, p4z: 2, p4za: 2, p4zb: 5, p4zd: 3, p4ze: 5, p4zf: 3, p4zg: 2, r1a: 13, r1b: 9, r2a: 13, r2b: 19, r3a: 20, r4a: 21, r4a2: 22, muse15: 10 } },
+        other_script_pct:  { group: "g1", label: "단일턴 타문자 혼입률 v2 (%)", lower: true, unit: "%", vals: { stock: 10.3, unbound: 1.7, langlock0: 2.7, epoly0: 2.8, jaclean0: 8.9, v21gl0: 0.7, p4j: 1.0, p4s: 1.6, p4v: 0.6, p4w: 0.4, p4x: 0.4, p4y: 0.5, p4z: 0.2, p4za: 0.2, p4zb: 0.5, p4zd: 0.3, p4ze: 0.5, p4zf: 0.3, p4zg: 0.2, r1a: 1.3, r1b: 0.9, r2a: 1.3, r2b: 1.8, r3a: 1.9, r4a: 2.0, r4a2: 2.1, muse15: 1.0 } },
+        nonlatin_trans:    { group: "g1", label: "비라틴 번역 혼입 v2 (건 / 63)", lower: true, unit: "건", vals: { stock: 22, unbound: 3, langlock0: 5, epoly0: 2, jaclean0: 19, v21gl0: 3, p4j: 0, p4s: 5, p4v: 2, p4w: 0, p4x: 0, p4y: 0, p4z: 0, p4za: 0, p4zb: 0, p4zd: 0, p4ze: 2, p4zf: 0, p4zg: 0, r1a: 4, r1b: 3, r2a: 2, r2b: 1, r3a: 6, r4a: 2, r4a2: 1, muse15: 1 } },
+        not_target_1t:     { group: "g1", label: "단일턴 대상 언어 아님 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 22, unbound: 18, langlock0: 14, epoly0: 11, jaclean0: 22, v21gl0: 9, p4j: 6, p4s: 3, p4v: 2, p4w: 1, p4x: 3, p4y: 2, p4z: 3, p4za: 1, p4zb: 4, p4zd: 3, p4ze: 2, p4zf: 1, p4zg: 2, r1a: 9, r1b: 7, r2a: 8, r2b: 10, r3a: 7, r4a: 11, r4a2: 7, muse15: 1 } },
+        third_lang_1t:     { group: "g1", label: "단일턴 제3언어 혼입 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 30, unbound: 26, langlock0: 20, epoly0: 16, jaclean0: 35, v21gl0: 17, p4j: 10, p4s: 8, p4v: 3, p4w: 3, p4x: 4, p4y: 2, p4z: 5, p4za: 1, p4zb: 6, p4zd: 3, p4ze: 3, p4zf: 2, p4zg: 3, r1a: 9, r1b: 7, r2a: 11, r2b: 15, r3a: 13, r4a: 21, r4a2: 13, muse15: 6 } },
+        en_words_trans:    { group: "g1", label: "비라틴 번역 잔존 영어 낱말 (개/답변)", lower: true, unit: "", vals: { stock: 9.87, unbound: 10.71, langlock0: 6.24, epoly0: 2.78, jaclean0: 12.22, v21gl0: 1.59, p4j: 1.51, p4s: 3.59, p4v: 0.83, p4w: 0.59, p4x: 0.62, p4y: 0.57, p4z: 0.49, p4za: 0.41, p4zb: 0.16, p4zd: 0.49, p4ze: 0.52, p4zf: 0.40, p4zg: 0.43, r1a: 1.70, r1b: 0.65, r2a: 4.98, r2b: 5.0, r3a: 5.40, r4a: 7.13, r4a2: 2.84, muse15: 0.63 } },
+        mixed_words_v2:    { group: "g1", label: "단어 내부 스크립트 혼합 v2 (건 / 227)", lower: true, unit: "건", vals: { stock: 32, unbound: 27, langlock0: 19, epoly0: 9, jaclean0: 41, v21gl0: 7, p4j: 13, p4s: 9, p4v: 4, p4w: 3, p4x: 2, p4y: 2, p4z: 3, p4za: 2, p4zb: 1, p4zd: 2, p4ze: 2, p4zf: 2, p4zg: 4, r1a: 5, r1b: 3, r2a: 6, r2b: 4, r3a: 2, r4a: 6, r4a2: 1, muse15: 3 } },
+        eye_script_lang:   { group: "g1", label: "교사의 눈 300: 문자·언어 결함 (건)", lower: true, unit: "건", vals: { stock: 141, unbound: 108, langlock0: 116, epoly0: 77, jaclean0: 133, v21gl0: 72, p4j: 69, p4s: 93, p4v: 57, p4w: 56, p4x: 45, p4y: 45, p4z: 54, p4za: 40, p4zb: 41, p4zd: 42, p4ze: 50, p4zf: 47, p4zg: 38, r1a: 56, r1b: 50, r2a: 68, r2b: 71, r3a: 69, r4a: 69, r4a2: 71, muse15: 67 } },
         // Goal 2: Loops & bloat (v2 includes answer-side prose/CJK/newline loop detection)
-        rep_loops_1t:      { group: "g2", label: "단일턴 20회+ 반복 루프 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 0, unbound: 1, langlock0: 0, epoly0: 1, jaclean0: 0, v21gl0: 1, p4j: 1, p4s: 1, p4v: 0, p4w: 2, p4x: 0, p4y: 1, p4z: 1, p4za: 0, p4zb: 2, p4zd: 5, p4ze: 1, p4zf: 0, p4zg: 0, r1a: 0, r1b: 0, r2a: 0, r2b: 0, muse15: 1 } },
-        stalls_1t:         { group: "g2", label: "예산 초과 멈춤/잘림 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 4, unbound: 8, langlock0: 2, epoly0: 2, jaclean0: 8, v21gl0: 8, p4j: 3, p4s: 2, p4v: 3, p4w: 2, p4x: 1, p4y: 1, p4z: 1, p4za: 3, p4zb: 3, p4zd: 1, p4ze: 1, p4zf: 3, p4zg: 2, r1a: 2, r1b: 4, r2a: 5, r2b: 2, muse15: 4 } },
-        hard_loops:        { group: "g2", label: "강한 루프·잘림 v2 (건 / 1,106)", lower: true, unit: "건", vals: { stock: 5, unbound: 9, langlock0: 3, epoly0: 2, jaclean0: 8, v21gl0: 12, p4j: 4, p4s: 3, p4v: 3, p4w: 4, p4x: 2, p4y: 2, p4z: 2, p4za: 4, p4zb: 6, p4zd: 6, p4ze: 3, p4zf: 3, p4zg: 2, r1a: 2, r1b: 6, r2a: 6, r2b: 3, muse15: 5 } },
-        all_loops:         { group: "g2", label: "모든 루프 v2 (5회+ 반복·잘림, 건 / 1,106)", lower: true, unit: "건", vals: { stock: 18, unbound: 15, langlock0: 6, epoly0: 13, jaclean0: 20, v21gl0: 19, p4j: 9, p4s: 21, p4v: 10, p4w: 15, p4x: 9, p4y: 10, p4z: 15, p4za: 12, p4zb: 15, p4zd: 13, p4ze: 9, p4zf: 15, p4zg: 11, r1a: 16, r1b: 9, r2a: 16, r2b: 17, muse15: 70 } },
-        rtok_median:       { group: "g2", label: "추론 토큰 중앙값 (tok)", lower: true, unit: "tok", vals: { stock: 315, unbound: 286, langlock0: 201, epoly0: 246, jaclean0: 313, v21gl0: 89, p4j: 140, p4s: 173, p4v: 141, p4w: 123, p4x: 114, p4y: 107, p4z: 109, p4za: 108, p4zb: 113, p4zd: 109, p4ze: 112, p4zf: 107, p4zg: 109, r1a: 174, r1b: 141, r2a: 263, r2b: 253, muse15: 1059 } },
+        rep_loops_1t:      { group: "g2", label: "단일턴 20회+ 반복 루프 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 0, unbound: 1, langlock0: 0, epoly0: 1, jaclean0: 0, v21gl0: 1, p4j: 1, p4s: 1, p4v: 0, p4w: 2, p4x: 0, p4y: 1, p4z: 1, p4za: 0, p4zb: 2, p4zd: 5, p4ze: 1, p4zf: 0, p4zg: 0, r1a: 0, r1b: 0, r2a: 0, r2b: 0, r3a: 0, r4a: 0, r4a2: 1, muse15: 1 } },
+        stalls_1t:         { group: "g2", label: "예산 초과 멈춤/잘림 (건 / 1,031)", lower: true, unit: "건", vals: { stock: 4, unbound: 8, langlock0: 2, epoly0: 2, jaclean0: 8, v21gl0: 8, p4j: 3, p4s: 2, p4v: 3, p4w: 2, p4x: 1, p4y: 1, p4z: 1, p4za: 3, p4zb: 3, p4zd: 1, p4ze: 1, p4zf: 3, p4zg: 2, r1a: 2, r1b: 4, r2a: 5, r2b: 2, r3a: 7, r4a: 0, r4a2: 2, muse15: 4 } },
+        hard_loops:        { group: "g2", label: "강한 루프·잘림 v2 (건 / 1,106)", lower: true, unit: "건", vals: { stock: 5, unbound: 9, langlock0: 3, epoly0: 2, jaclean0: 8, v21gl0: 12, p4j: 4, p4s: 3, p4v: 3, p4w: 4, p4x: 2, p4y: 2, p4z: 2, p4za: 4, p4zb: 6, p4zd: 6, p4ze: 3, p4zf: 3, p4zg: 2, r1a: 2, r1b: 6, r2a: 6, r2b: 3, r3a: 7, r4a: 2, r4a2: 3, muse15: 5 } },
+        all_loops:         { group: "g2", label: "모든 루프 v2 (5회+ 반복·잘림, 건 / 1,106)", lower: true, unit: "건", vals: { stock: 18, unbound: 15, langlock0: 6, epoly0: 13, jaclean0: 20, v21gl0: 19, p4j: 9, p4s: 21, p4v: 10, p4w: 15, p4x: 9, p4y: 10, p4z: 15, p4za: 12, p4zb: 15, p4zd: 13, p4ze: 9, p4zf: 15, p4zg: 11, r1a: 16, r1b: 9, r2a: 16, r2b: 17, r3a: 18, r4a: 18, r4a2: 9, muse15: 70 } },
+        rtok_median:       { group: "g2", label: "추론 토큰 중앙값 (tok)", lower: true, unit: "tok", vals: { stock: 315, unbound: 286, langlock0: 201, epoly0: 246, jaclean0: 313, v21gl0: 89, p4j: 140, p4s: 173, p4v: 141, p4w: 123, p4x: 114, p4y: 107, p4z: 109, p4za: 108, p4zb: 113, p4zd: 109, p4ze: 112, p4zf: 107, p4zg: 109, r1a: 174, r1b: 141, r2a: 263, r2b: 253, r3a: 212, r4a: 328, r4a2: 284, muse15: 1059 } },
         // Goal 3: Words & style
-        chrf_trans:        { group: "g3", label: "번역 chrF (교사 참조 대비, 238건)", lower: false, unit: "", vals: { stock: 33.2, unbound: 37.4, langlock0: 38.6, epoly0: 50.2, jaclean0: 31.9, v21gl0: 52.7, p4j: 62.5, p4s: 61.3, p4v: 65.3, p4w: 65.5, p4x: 68.0, p4y: 68.1, p4z: 68.3, p4za: 69.7, p4zb: 68.4, p4zd: 68.3, p4ze: 68.7, p4zf: 68.5, p4zg: 68.6, r1a: 62.1, r1b: 66.0, r2a: 48.7, r2b: 49.8, muse15: 67.5 } },
-        chrf_instr:        { group: "g3", label: "지시 번역 chrF (26건)", lower: false, unit: "", vals: { stock: 52.4, unbound: 55.1, langlock0: 60.7, epoly0: 63.9, jaclean0: 49.2, v21gl0: 62.2, p4j: 57.8, p4s: 55.5, p4v: 62.4, p4w: 63.5, p4x: 65.0, p4y: 65.5, p4z: 63.0, p4za: 64.1, p4zb: 68.4, p4zd: 65.2, p4ze: 67.1, p4zf: 67.1, p4zg: 65.5, r1a: 62.1, r1b: 65.1, r2a: 55.7, r2b: 55.3, muse15: 62.3 } },
-        metricx_trans:     { group: "g3", label: "MetricX-24 번역 QE (0 최선, 교사 독립)", lower: true, unit: "", vals: { stock: 0.357, unbound: 0.330, langlock0: 0.340, epoly0: 0.258, jaclean0: 0.370, v21gl0: 0.220, p4j: 0.170, p4s: 0.180, p4v: 0.146, p4w: 0.140, p4x: 0.134, p4y: 0.136, p4z: 0.129, p4za: 0.124, p4zb: 0.129, p4zd: 0.133, p4ze: 0.131, p4zf: 0.132, p4zg: 0.130, r1a: 0.170, r1b: 0.151, r2a: 0.25, r2b: 0.24, muse15: 0.180 } },
-        metricx_instr:     { group: "g3", label: "MetricX-24 지시 번역 QE (0 최선)", lower: true, unit: "", vals: { stock: 0.236, unbound: 0.230, langlock0: 0.240, epoly0: 0.160, jaclean0: 0.268, v21gl0: 0.172, p4j: null, p4s: null, p4v: 0.176, p4w: null, p4x: 0.153, p4y: 0.145, p4z: 0.160, p4za: 0.152, p4zb: 0.136, p4zd: 0.168, p4ze: 0.146, p4zf: 0.147, p4zg: 0.154, r1a: 0.167, r1b: 0.152, r2a: 0.2, r2b: 0.19, muse15: 0.187 } },
-        judge_follows:     { group: "g3", label: "소형 판정: 지시 따름 (/5.0)", lower: false, unit: "", vals: { stock: 3.13, unbound: 4.08, langlock0: 4.35, epoly0: 4.73, jaclean0: 3.10, v21gl0: 4.23, p4j: 4.27, p4s: 4.02, p4v: 4.65, p4w: 4.77, p4x: 4.92, p4y: 5.00, p4z: 4.77, p4za: 4.69, p4zb: 4.96, p4zd: 4.65, p4ze: 4.85, p4zf: 4.83, p4zg: 4.75, r1a: 4.46, r1b: 4.50, r2a: 4.04, r2b: 4.06, muse15: 4.38 } },
-        judge_ev_lang:     { group: "g3", label: "소형 판정: 일상 언어 자연스러움 (/5.0)", lower: false, unit: "", vals: { stock: 3.98, unbound: 4.40, langlock0: 4.34, epoly0: 4.59, jaclean0: 3.99, v21gl0: 4.76, p4j: 4.74, p4s: 4.58, p4v: 4.87, p4w: 4.80, p4x: 4.84, p4y: 4.83, p4z: 4.86, p4za: 4.89, p4zb: 4.87, p4zd: 4.87, p4ze: 4.76, p4zf: 4.78, p4zg: 4.80, r1a: 4.82, r1b: 4.91, r2a: 4.89, r2b: 4.83, muse15: 4.93 } },
-        eye_any_fault:     { group: "g3", label: "교사의 눈 300: 결함 있는 답변 (바닥 44%)", lower: true, unit: "건", vals: { stock: 278, unbound: 270, langlock0: 275, epoly0: 249, jaclean0: 277, v21gl0: 263, p4j: 225, p4s: 231, p4v: 229, p4w: 214, p4x: 201, p4y: 219, p4z: 221, p4za: 217, p4zb: 209, p4zd: 211, p4ze: 210, p4zf: 210, p4zg: 209, r1a: 225, r1b: 228, r2a: 251, r2b: 247, muse15: 218 } },
-        eye_faults_per:    { group: "g3", label: "교사의 눈 300: 답변당 결함 (바닥 1.11)", lower: true, unit: "", vals: { stock: 4.63, unbound: 4.56, langlock0: 3.28, epoly0: 2.96, jaclean0: 4.81, v21gl0: 2.95, p4j: 2.62, p4s: 2.90, p4v: 2.87, p4w: 2.66, p4x: 2.54, p4y: 2.66, p4z: 2.55, p4za: 2.61, p4zb: 2.45, p4zd: 2.42, p4ze: 2.29, p4zf: 2.18, p4zg: 2.47, r1a: 2.87, r1b: 2.57, r2a: 3.59, r2b: 3.4, muse15: 1.72 } },
+        chrf_trans:        { group: "g3", label: "번역 chrF (교사 참조 대비, 238건)", lower: false, unit: "", vals: { stock: 33.2, unbound: 37.4, langlock0: 38.6, epoly0: 50.2, jaclean0: 31.9, v21gl0: 52.7, p4j: 62.5, p4s: 61.3, p4v: 65.3, p4w: 65.5, p4x: 68.0, p4y: 68.1, p4z: 68.3, p4za: 69.7, p4zb: 68.4, p4zd: 68.3, p4ze: 68.7, p4zf: 68.5, p4zg: 68.6, r1a: 62.1, r1b: 66.0, r2a: 48.7, r2b: 49.8, r3a: 55.4, r4a: 37.7, r4a2: 45.8, muse15: 67.5 } },
+        chrf_instr:        { group: "g3", label: "지시 번역 chrF (26건)", lower: false, unit: "", vals: { stock: 52.4, unbound: 55.1, langlock0: 60.7, epoly0: 63.9, jaclean0: 49.2, v21gl0: 62.2, p4j: 57.8, p4s: 55.5, p4v: 62.4, p4w: 63.5, p4x: 65.0, p4y: 65.5, p4z: 63.0, p4za: 64.1, p4zb: 68.4, p4zd: 65.2, p4ze: 67.1, p4zf: 67.1, p4zg: 65.5, r1a: 62.1, r1b: 65.1, r2a: 55.7, r2b: 55.3, r3a: 60.7, r4a: 51.8, r4a2: 60.6, muse15: 62.3 } },
+        metricx_trans:     { group: "g3", label: "MetricX-24 번역 QE (0 최선, 교사 독립)", lower: true, unit: "", vals: { stock: 0.357, unbound: 0.330, langlock0: 0.340, epoly0: 0.258, jaclean0: 0.370, v21gl0: 0.220, p4j: 0.170, p4s: 0.180, p4v: 0.146, p4w: 0.140, p4x: 0.134, p4y: 0.136, p4z: 0.129, p4za: 0.124, p4zb: 0.129, p4zd: 0.133, p4ze: 0.131, p4zf: 0.132, p4zg: 0.130, r1a: 0.170, r1b: 0.151, r2a: 0.25, r2b: 0.24, r3a: 0.207, r4a: 0.320, r4a2: 0.274, muse15: 0.180 } },
+        metricx_instr:     { group: "g3", label: "MetricX-24 지시 번역 QE (0 최선)", lower: true, unit: "", vals: { stock: 0.236, unbound: 0.230, langlock0: 0.240, epoly0: 0.160, jaclean0: 0.268, v21gl0: 0.172, p4j: null, p4s: null, p4v: 0.176, p4w: null, p4x: 0.153, p4y: 0.145, p4z: 0.160, p4za: 0.152, p4zb: 0.136, p4zd: 0.168, p4ze: 0.146, p4zf: 0.147, p4zg: 0.154, r1a: 0.167, r1b: 0.152, r2a: 0.2, r2b: 0.19, r3a: 0.182, r4a: 0.253, r4a2: 0.180, muse15: 0.187 } },
+        judge_follows:     { group: "g3", label: "소형 판정: 지시 따름 (/5.0)", lower: false, unit: "", vals: { stock: 3.13, unbound: 4.08, langlock0: 4.35, epoly0: 4.73, jaclean0: 3.10, v21gl0: 4.23, p4j: 4.27, p4s: 4.02, p4v: 4.65, p4w: 4.77, p4x: 4.92, p4y: 5.00, p4z: 4.77, p4za: 4.69, p4zb: 4.96, p4zd: 4.65, p4ze: 4.85, p4zf: 4.83, p4zg: 4.75, r1a: 4.46, r1b: 4.50, r2a: 4.04, r2b: 4.06, r3a: 4.38, r4a: 3.62, r4a2: 4.69, muse15: 4.38 } },
+        judge_ev_lang:     { group: "g3", label: "소형 판정: 일상 언어 자연스러움 (/5.0)", lower: false, unit: "", vals: { stock: 3.98, unbound: 4.40, langlock0: 4.34, epoly0: 4.59, jaclean0: 3.99, v21gl0: 4.76, p4j: 4.74, p4s: 4.58, p4v: 4.87, p4w: 4.80, p4x: 4.84, p4y: 4.83, p4z: 4.86, p4za: 4.89, p4zb: 4.87, p4zd: 4.87, p4ze: 4.76, p4zf: 4.78, p4zg: 4.80, r1a: 4.82, r1b: 4.91, r2a: 4.89, r2b: 4.83, r3a: 4.80, r4a: 4.90, r4a2: 4.83, muse15: 4.93 } },
+        eye_any_fault:     { group: "g3", label: "교사의 눈 300: 결함 있는 답변 (바닥 44%)", lower: true, unit: "건", vals: { stock: 278, unbound: 270, langlock0: 275, epoly0: 249, jaclean0: 277, v21gl0: 263, p4j: 225, p4s: 231, p4v: 229, p4w: 214, p4x: 201, p4y: 219, p4z: 221, p4za: 217, p4zb: 209, p4zd: 211, p4ze: 210, p4zf: 210, p4zg: 209, r1a: 225, r1b: 228, r2a: 251, r2b: 247, r3a: 231, r4a: 263, r4a2: 256, muse15: 218 } },
+        eye_faults_per:    { group: "g3", label: "교사의 눈 300: 답변당 결함 (바닥 1.11)", lower: true, unit: "", vals: { stock: 4.63, unbound: 4.56, langlock0: 3.28, epoly0: 2.96, jaclean0: 4.81, v21gl0: 2.95, p4j: 2.62, p4s: 2.90, p4v: 2.87, p4w: 2.66, p4x: 2.54, p4y: 2.66, p4z: 2.55, p4za: 2.61, p4zb: 2.45, p4zd: 2.42, p4ze: 2.29, p4zf: 2.18, p4zg: 2.47, r1a: 2.87, r1b: 2.57, r2a: 3.59, r2b: 3.4, r3a: 3.29, r4a: 3.75, r4a2: 3.37, muse15: 1.72 } },
         // Goal 4: Large batches
-        batch_parse:       { group: "g4", label: "배치 48: JSON 완전 파싱 (건 / 48)", lower: false, unit: "", vals: { stock: 47, unbound: 48, langlock0: 45, epoly0: 48, jaclean0: 47, v21gl0: 48, p4j: 48, p4s: 48, p4v: 48, p4w: 48, p4x: 48, p4y: 48, p4z: 47, p4za: 48, p4zb: 48, p4zd: 48, p4ze: 48, p4zf: 47, p4zg: 48, r1a: 48, r1b: 48, r2a: 48, r2b: 48, muse15: 48 } },
-        batch_write:       { group: "g4", label: "배치 48: Write 도구 사용 (건 / 18)", lower: false, unit: "", vals: { stock: 16, unbound: 18, langlock0: 17, epoly0: 18, jaclean0: 18, v21gl0: 18, p4j: 18, p4s: 18, p4v: 16, p4w: 17, p4x: 18, p4y: 16, p4z: 14, p4za: 15, p4zb: 13, p4zd: 15, p4ze: 16, p4zf: 16, p4zg: 16, r1a: 15, r1b: 17, r2a: 18, r2b: 18, muse15: 18 } },
-        batch_mk_lost:     { group: "g4", label: "배치 48: 자리표시자·태그 유실 v2 (건)", lower: true, unit: "건", vals: { stock: 1, unbound: 0, langlock0: 19, epoly0: 0, jaclean0: 0, v21gl0: 6, p4j: 0, p4s: 0, p4v: 1, p4w: 0, p4x: 0, p4y: 0, p4z: 11, p4za: 0, p4zb: 0, p4zd: 0, p4ze: 0, p4zf: 1, p4zg: 0, r1a: 1, r1b: 1, r2a: 0, r2b: 0, muse15: 0 } },
+        batch_parse:       { group: "g4", label: "배치 48: JSON 완전 파싱 (건 / 48)", lower: false, unit: "", vals: { stock: 47, unbound: 48, langlock0: 45, epoly0: 48, jaclean0: 47, v21gl0: 48, p4j: 48, p4s: 48, p4v: 48, p4w: 48, p4x: 48, p4y: 48, p4z: 47, p4za: 48, p4zb: 48, p4zd: 48, p4ze: 48, p4zf: 47, p4zg: 48, r1a: 48, r1b: 48, r2a: 48, r2b: 48, r3a: 48, r4a: 48, r4a2: 48, muse15: 48 } },
+        batch_write:       { group: "g4", label: "배치 48: Write 도구 사용 (건 / 18)", lower: false, unit: "", vals: { stock: 16, unbound: 18, langlock0: 17, epoly0: 18, jaclean0: 18, v21gl0: 18, p4j: 18, p4s: 18, p4v: 16, p4w: 17, p4x: 18, p4y: 16, p4z: 14, p4za: 15, p4zb: 13, p4zd: 15, p4ze: 16, p4zf: 16, p4zg: 16, r1a: 15, r1b: 17, r2a: 18, r2b: 18, r3a: 18, r4a: 18, r4a2: 18, muse15: 18 } },
+        batch_mk_lost:     { group: "g4", label: "배치 48: 자리표시자·태그 유실 v2 (건)", lower: true, unit: "건", vals: { stock: 1, unbound: 0, langlock0: 19, epoly0: 0, jaclean0: 0, v21gl0: 6, p4j: 0, p4s: 0, p4v: 1, p4w: 0, p4x: 0, p4y: 0, p4z: 11, p4za: 0, p4zb: 0, p4zd: 0, p4ze: 0, p4zf: 1, p4zg: 0, r1a: 1, r1b: 1, r2a: 0, r2b: 0, r3a: 1, r4a: 0, r4a2: 0, muse15: 0 } },
         // Goal 6: Multi-turn (v2 allows req script & prior assistant citations)
-        mt_not_target:     { group: "g6", label: "멀티턴: 대상 언어 이탈 (턴 / 294)", lower: true, unit: "턴", vals: { stock: 5, unbound: 4, langlock0: 2, epoly0: 6, jaclean0: 4, v21gl0: 16, p4j: 10, p4s: 5, p4v: 3, p4w: 6, p4x: 6, p4y: 6, p4z: 7, p4za: 5, p4zb: 6, p4zd: 4, p4ze: 4, p4zf: 7, p4zg: 9, r1a: 6, r1b: 10, r2a: 5, r2b: 5, muse15: 0 } },
-        mt_third:          { group: "g6", label: "멀티턴: 제3언어 혼입 (턴 / 294)", lower: true, unit: "턴", vals: { stock: 12, unbound: 13, langlock0: 6, epoly0: 8, jaclean0: 14, v21gl0: 17, p4j: 17, p4s: 12, p4v: 6, p4w: 12, p4x: 12, p4y: 11, p4z: 8, p4za: 9, p4zb: 10, p4zd: 8, p4ze: 6, p4zf: 9, p4zg: 11, r1a: 9, r1b: 12, r2a: 11, r2b: 11, muse15: 3 } },
-        mt_other_v2:       { group: "g6", label: "멀티턴: 타문자 혼입 v2 (턴 / 294)", lower: true, unit: "턴", vals: { stock: 34, unbound: 7, langlock0: 15, epoly0: 14, jaclean0: 44, v21gl0: 10, p4j: 5, p4s: 10, p4v: 1, p4w: 5, p4x: 7, p4y: 3, p4z: 9, p4za: 5, p4zb: 6, p4zd: 4, p4ze: 7, p4zf: 5, p4zg: 6, r1a: 9, r1b: 3, r2a: 8, r2b: 7, muse15: 3 } },
-        mt_loop_conv:      { group: "g6", label: "멀티턴: 루프 발생 대화 (건 / 75)", lower: true, unit: "건", vals: { stock: 6, unbound: 3, langlock0: 1, epoly0: 4, jaclean0: 8, v21gl0: 4, p4j: 1, p4s: 2, p4v: 0, p4w: 0, p4x: 1, p4y: 1, p4z: 2, p4za: 1, p4zb: 2, p4zd: 0, p4ze: 1, p4zf: 3, p4zg: 0, r1a: 3, r1b: 2, r2a: 5, r2b: 3, muse15: 16 } },
+        mt_not_target:     { group: "g6", label: "멀티턴: 대상 언어 이탈 (턴 / 294)", lower: true, unit: "턴", vals: { stock: 5, unbound: 4, langlock0: 2, epoly0: 6, jaclean0: 4, v21gl0: 16, p4j: 10, p4s: 5, p4v: 3, p4w: 6, p4x: 6, p4y: 6, p4z: 7, p4za: 5, p4zb: 6, p4zd: 4, p4ze: 4, p4zf: 7, p4zg: 9, r1a: 6, r1b: 10, r2a: 5, r2b: 5, r3a: 4, r4a: 5, r4a2: 4, muse15: 0 } },
+        mt_third:          { group: "g6", label: "멀티턴: 제3언어 혼입 (턴 / 294)", lower: true, unit: "턴", vals: { stock: 12, unbound: 13, langlock0: 6, epoly0: 8, jaclean0: 14, v21gl0: 17, p4j: 17, p4s: 12, p4v: 6, p4w: 12, p4x: 12, p4y: 11, p4z: 8, p4za: 9, p4zb: 10, p4zd: 8, p4ze: 6, p4zf: 9, p4zg: 11, r1a: 9, r1b: 12, r2a: 11, r2b: 11, r3a: 12, r4a: 11, r4a2: 8, muse15: 3 } },
+        mt_other_v2:       { group: "g6", label: "멀티턴: 타문자 혼입 v2 (턴 / 294)", lower: true, unit: "턴", vals: { stock: 40, unbound: 7, langlock0: 15, epoly0: 14, jaclean0: 44, v21gl0: 10, p4j: 5, p4s: 10, p4v: 1, p4w: 5, p4x: 7, p4y: 3, p4z: 9, p4za: 5, p4zb: 6, p4zd: 4, p4ze: 7, p4zf: 5, p4zg: 6, r1a: 9, r1b: 3, r2a: 8, r2b: 8, r3a: 11, r4a: 8, r4a2: 8, muse15: 3 } },
+        mt_loop_conv:      { group: "g6", label: "멀티턴: 루프 발생 대화 (건 / 75)", lower: true, unit: "건", vals: { stock: 6, unbound: 3, langlock0: 1, epoly0: 4, jaclean0: 8, v21gl0: 4, p4j: 1, p4s: 2, p4v: 0, p4w: 0, p4x: 1, p4y: 1, p4z: 2, p4za: 1, p4zb: 2, p4zd: 0, p4ze: 1, p4zf: 3, p4zg: 0, r1a: 3, r1b: 2, r2a: 5, r2b: 3, r3a: 1, r4a: 5, r4a2: 1, muse15: 16 } },
         // Goal 7: Base capabilities
-        humaneval:         { group: "g7", label: "HumanEval pass@1 (건 / 164)", lower: false, unit: "", vals: { stock: 157, unbound: 156, langlock0: 155, epoly0: 153, jaclean0: 154, v21gl0: 150, p4j: 157, p4s: 159, p4v: 157, p4w: 154, p4x: 160, p4y: 154, p4z: 156, p4za: 158, p4zb: 157, p4zd: 157, p4ze: 161, p4zf: 159, p4zg: 159, r1a: 158, r1b: 157, r2a: 155, r2b: 157, muse15: 163 } },
-        mmlu:              { group: "g7", label: "MMLU 300 (단일 문자 응답)", lower: false, unit: "", vals: { stock: 219, unbound: 229, langlock0: 243, epoly0: 249, jaclean0: 225, v21gl0: 243, p4j: 216, p4s: 229, p4v: 235, p4w: 230, p4x: 234, p4y: 237, p4z: 239, p4za: 234, p4zb: 234, p4zd: 238, p4ze: 234, p4zf: 236, p4zg: 237, r1a: 235, r1b: 242, r2a: 232, r2b: 236, muse15: 257 } },
-        gsm8k:             { group: "g7", label: "GSM8K (건 / 40)", lower: false, unit: "", vals: { stock: 39, unbound: 38, langlock0: 39, epoly0: 39, jaclean0: 39, v21gl0: 39, p4j: 40, p4s: 39, p4v: 38, p4w: 39, p4x: 39, p4y: 40, p4z: 39, p4za: 39, p4zb: 39, p4zd: 38, p4ze: 38, p4zf: 40, p4zg: 38, r1a: 39, r1b: 40, r2a: 39, r2b: 39, muse15: 39 } },
-        hmath:             { group: "g7", label: "경시 수학 12개 언어 (건 / 343)", lower: false, unit: "", vals: { stock: 295, unbound: 294, langlock0: 299, epoly0: 316, jaclean0: 295, v21gl0: 287, p4j: 300, p4s: 300, p4v: 304, p4w: 304, p4x: 303, p4y: 304, p4z: 302, p4za: 303, p4zb: 297, p4zd: 306, p4ze: 304, p4zf: 302, p4zg: 300, r1a: 304, r1b: 295, r2a: 299, r2b: 305, muse15: 318 } },
-        insttrans_if:      { group: "g7", label: "InstTrans 규칙 준수 IF (600문항)", lower: false, unit: "", vals: { stock: 0.752, unbound: 0.802, langlock0: 0.772, epoly0: 0.830, jaclean0: 0.742, v21gl0: 0.770, p4j: 0.803, p4s: 0.805, p4v: 0.798, p4w: 0.792, p4x: 0.780, p4y: 0.777, p4z: 0.782, p4za: 0.782, p4zb: 0.788, p4zd: 0.780, p4ze: 0.788, p4zf: 0.787, p4zg: 0.780, r1a: 0.798, r1b: 0.777, r2a: 0.8, r2b: 0.785, muse15: 0.908 } },
-        meme:              { group: "g7", label: "MEME 사고 끈 (1,200문항)", lower: false, unit: "", vals: { stock: 0.723, unbound: 0.728, langlock0: 0.720, epoly0: 0.700, jaclean0: 0.729, v21gl0: 0.672, p4j: 0.723, p4s: 0.732, p4v: 0.734, p4w: 0.729, p4x: 0.726, p4y: 0.728, p4z: 0.728, p4za: 0.740, p4zb: 0.730, p4zd: 0.738, p4ze: 0.739, p4zf: 0.732, p4zg: 0.738, r1a: 0.727, r1b: 0.727, r2a: 0.723, r2b: 0.728, muse15: 0.741 } },
-        sandglass:         { group: "g7", label: "Sandglass 음절 보상 (사고 끈)", lower: false, unit: "", vals: { stock: 0.371, unbound: 0.321, langlock0: 0.503, epoly0: 0.502, jaclean0: 0.336, v21gl0: 0.426, p4j: 0.430, p4s: 0.384, p4v: 0.497, p4w: 0.490, p4x: 0.501, p4y: 0.501, p4z: 0.502, p4za: 0.518, p4zb: 0.505, p4zd: 0.500, p4ze: 0.505, p4zf: 0.511, p4zg: 0.523, r1a: 0.468, r1b: 0.486, r2a: 0.438, r2b: 0.45, muse15: 0.869 } }
+        humaneval:         { group: "g7", label: "HumanEval pass@1 (건 / 164)", lower: false, unit: "", vals: { stock: 157, unbound: 156, langlock0: 155, epoly0: 153, jaclean0: 154, v21gl0: 150, p4j: 157, p4s: 159, p4v: 157, p4w: 154, p4x: 160, p4y: 154, p4z: 156, p4za: 158, p4zb: 157, p4zd: 157, p4ze: 161, p4zf: 159, p4zg: 159, r1a: 158, r1b: 157, r2a: 155, r2b: 157, r3a: 157, r4a: 160, r4a2: 155, muse15: 163 } },
+        mmlu:              { group: "g7", label: "MMLU 300 (단일 문자 응답)", lower: false, unit: "", vals: { stock: 219, unbound: 229, langlock0: 243, epoly0: 249, jaclean0: 225, v21gl0: 243, p4j: 216, p4s: 229, p4v: 235, p4w: 230, p4x: 234, p4y: 237, p4z: 239, p4za: 234, p4zb: 234, p4zd: 238, p4ze: 234, p4zf: 236, p4zg: 237, r1a: 235, r1b: 242, r2a: 232, r2b: 236, r3a: 234, r4a: 226, r4a2: 224, muse15: 257 } },
+        gsm8k:             { group: "g7", label: "GSM8K (건 / 40)", lower: false, unit: "", vals: { stock: 39, unbound: 38, langlock0: 39, epoly0: 39, jaclean0: 39, v21gl0: 39, p4j: 40, p4s: 39, p4v: 38, p4w: 39, p4x: 39, p4y: 40, p4z: 39, p4za: 39, p4zb: 39, p4zd: 38, p4ze: 38, p4zf: 40, p4zg: 38, r1a: 39, r1b: 40, r2a: 39, r2b: 39, r3a: 39, r4a: 39, r4a2: 39, muse15: 39 } },
+        hmath:             { group: "g7", label: "경시 수학 12개 언어 (건 / 343)", lower: false, unit: "", vals: { stock: 295, unbound: 294, langlock0: 299, epoly0: 316, jaclean0: 295, v21gl0: 287, p4j: 300, p4s: 300, p4v: 304, p4w: 304, p4x: 303, p4y: 304, p4z: 302, p4za: 303, p4zb: 297, p4zd: 306, p4ze: 304, p4zf: 302, p4zg: 300, r1a: 304, r1b: 295, r2a: 299, r2b: 305, r3a: 298, r4a: 299, r4a2: 305, muse15: 318 } },
+        insttrans_if:      { group: "g7", label: "InstTrans 규칙 준수 IF (600문항)", lower: false, unit: "", vals: { stock: 0.752, unbound: 0.802, langlock0: 0.772, epoly0: 0.830, jaclean0: 0.742, v21gl0: 0.770, p4j: 0.803, p4s: 0.805, p4v: 0.798, p4w: 0.792, p4x: 0.780, p4y: 0.777, p4z: 0.782, p4za: 0.782, p4zb: 0.788, p4zd: 0.780, p4ze: 0.788, p4zf: 0.787, p4zg: 0.780, r1a: 0.798, r1b: 0.777, r2a: 0.8, r2b: 0.785, r3a: 0.780, r4a: 0.798, r4a2: 0.788, muse15: 0.908 } },
+        meme:              { group: "g7", label: "MEME 사고 끈 (1,200문항)", lower: false, unit: "", vals: { stock: 0.723, unbound: 0.728, langlock0: 0.720, epoly0: 0.700, jaclean0: 0.729, v21gl0: 0.672, p4j: 0.723, p4s: 0.732, p4v: 0.734, p4w: 0.729, p4x: 0.726, p4y: 0.728, p4z: 0.728, p4za: 0.740, p4zb: 0.730, p4zd: 0.738, p4ze: 0.739, p4zf: 0.732, p4zg: 0.738, r1a: 0.727, r1b: 0.727, r2a: 0.723, r2b: 0.728, r3a: 0.732, r4a: 0.731, r4a2: 0.720, muse15: 0.741 } },
+        sandglass:         { group: "g7", label: "Sandglass 음절 보상 (사고 끈)", lower: false, unit: "", vals: { stock: 0.371, unbound: 0.321, langlock0: 0.503, epoly0: 0.502, jaclean0: 0.336, v21gl0: 0.426, p4j: 0.430, p4s: 0.384, p4v: 0.497, p4w: 0.490, p4x: 0.501, p4y: 0.501, p4z: 0.502, p4za: 0.518, p4zb: 0.505, p4zd: 0.500, p4ze: 0.505, p4zf: 0.511, p4zg: 0.523, r1a: 0.468, r1b: 0.486, r2a: 0.438, r2b: 0.45, r3a: 0.454, r4a: 0.257, r4a2: 0.286, muse15: 0.869 } }
       },
       eyeSummary: {
         stock:     { name: "stock",     n: 300, any: 278, per: 4.63, scrLang: 141 },
@@ -754,16 +763,19 @@
         r1b:       { name: "r1b0",      n: 299, any: 228, per: 2.57, scrLang: 50  },
         r2a:     { name: "r2a0", n: 300, any: 251, per: 3.59, scrLang: 68 },
         r2b:     { name: "r2b0", n: 300, any: 247, per: 3.4, scrLang: 71 },
+        r3a:     { name: "r3a0", n: 299, any: 231, per: 3.29, scrLang: 69 },
+        r4a:     { name: "r4a0", n: 300, any: 263, per: 3.75, scrLang: 69 },
+        r4a2:    { name: "r4a20", n: 300, any: 256, per: 3.37, scrLang: 71 },
         muse15:  { name: "muse15", n: 300, any: 218, per: 1.72, scrLang: 67 }
       },
       eyeBreakdown: [
-        { key: "script",   label: "문자 혼입 (script)",   stock: 57,  unbound: 11,  langlock0: 18,  epoly0: 14,  jaclean0: 59,  v21gl0: 8,   p4j: 8,   p4s: 19,  p4v: 5,   p4w: 6,   p4x: 4,   p4y: 5,   p4z: 5,   p4za: 3,   p4zb: 5,   p4zd: 1,   p4ze: 5,   p4zf: 4,   p4zg: 2,   r1a: 7, r1b: 6, r2a: 4, r2b: 3, muse15: 2 },
-        { key: "language", label: "언어 혼입 (language)", stock: 120, unbound: 103, langlock0: 114, epoly0: 71,  jaclean0: 110, v21gl0: 66,  p4j: 63,  p4s: 81,  p4v: 52,  p4w: 51,  p4x: 41,  p4y: 41,  p4z: 50,  p4za: 37,  p4zb: 38,  p4zd: 41,  p4ze: 46,  p4zf: 43,  p4zg: 36,  r1a: 49, r1b: 44, r2a: 66, r2b: 69, muse15: 66 },
-        { key: "form",     label: "형식·서문 (form)",     stock: 145, unbound: 139, langlock0: 152, epoly0: 127, jaclean0: 145, v21gl0: 142, p4j: 60,  p4s: 90,  p4v: 49,  p4w: 54,  p4x: 38,  p4y: 47,  p4z: 35,  p4za: 35,  p4zb: 50,  p4zd: 29,  p4ze: 35,  p4zf: 38,  p4zg: 30,  r1a: 79, r1b: 67, r2a: 129, r2b: 119, muse15: 78 },
-        { key: "word",     label: "낱말 선택 (word)",     stock: 81,  unbound: 110, langlock0: 91,  epoly0: 93,  jaclean0: 87,  v21gl0: 97,  p4j: 105, p4s: 93,  p4v: 120, p4w: 111, p4x: 100, p4y: 117, p4z: 116, p4za: 117, p4zb: 99,  p4zd: 123, p4ze: 100, p4zf: 111, p4zg: 111, r1a: 94, r1b: 112, r2a: 89, r2b: 86, muse15: 71 },
-        { key: "style",    label: "문체 (style)",         stock: 51,  unbound: 76,  langlock0: 68,  epoly0: 67,  jaclean0: 59,  v21gl0: 62,  p4j: 80,  p4s: 66,  p4v: 90,  p4w: 91,  p4x: 90,  p4y: 92,  p4z: 92,  p4za: 100, p4zb: 87,  p4zd: 88,  p4ze: 90,  p4zf: 96,  p4zg: 95,  r1a: 76, r1b: 86, r2a: 70, r2b: 72, muse15: 70 },
-        { key: "grammar",  label: "문법 (grammar)",       stock: 56,  unbound: 74,  langlock0: 59,  epoly0: 45,  jaclean0: 53,  v21gl0: 43,  p4j: 62,  p4s: 61,  p4v: 69,  p4w: 71,  p4x: 72,  p4y: 68,  p4z: 66,  p4za: 73,  p4zb: 65,  p4zd: 71,  p4ze: 61,  p4zf: 67,  p4zg: 70,  r1a: 55, r1b: 53, r2a: 59, r2b: 58, muse15: 23 },
-        { key: "meaning",  label: "의미 (meaning)",       stock: 35,  unbound: 41,  langlock0: 48,  epoly0: 43,  jaclean0: 34,  v21gl0: 65,  p4j: 59,  p4s: 36,  p4v: 50,  p4w: 43,  p4x: 53,  p4y: 65,  p4z: 69,  p4za: 51,  p4zb: 63,  p4zd: 46,  p4ze: 54,  p4zf: 50,  p4zg: 54,  r1a: 49, r1b: 39, r2a: 42, r2b: 47, muse15: 32 }
+        { key: "script",   label: "문자 혼입 (script)",   stock: 57,  unbound: 11,  langlock0: 18,  epoly0: 14,  jaclean0: 59,  v21gl0: 8,   p4j: 8,   p4s: 19,  p4v: 5,   p4w: 6,   p4x: 4,   p4y: 5,   p4z: 5,   p4za: 3,   p4zb: 5,   p4zd: 1,   p4ze: 5,   p4zf: 4,   p4zg: 2,   r1a: 7, r1b: 6, r2a: 4, r2b: 3, r3a: 9, r4a: 6, r4a2: 9, muse15: 2 },
+        { key: "language", label: "언어 혼입 (language)", stock: 120, unbound: 103, langlock0: 114, epoly0: 71,  jaclean0: 110, v21gl0: 66,  p4j: 63,  p4s: 81,  p4v: 52,  p4w: 51,  p4x: 41,  p4y: 41,  p4z: 50,  p4za: 37,  p4zb: 38,  p4zd: 41,  p4ze: 46,  p4zf: 43,  p4zg: 36,  r1a: 49, r1b: 44, r2a: 66, r2b: 69, r3a: 63, r4a: 67, r4a2: 65, muse15: 66 },
+        { key: "form",     label: "형식·서문 (form)",     stock: 145, unbound: 139, langlock0: 152, epoly0: 127, jaclean0: 145, v21gl0: 142, p4j: 60,  p4s: 90,  p4v: 49,  p4w: 54,  p4x: 38,  p4y: 47,  p4z: 35,  p4za: 35,  p4zb: 50,  p4zd: 29,  p4ze: 35,  p4zf: 38,  p4zg: 30,  r1a: 79, r1b: 67, r2a: 129, r2b: 119, r3a: 92, r4a: 151, r4a2: 135, muse15: 78 },
+        { key: "word",     label: "낱말 선택 (word)",     stock: 81,  unbound: 110, langlock0: 91,  epoly0: 93,  jaclean0: 87,  v21gl0: 97,  p4j: 105, p4s: 93,  p4v: 120, p4w: 111, p4x: 100, p4y: 117, p4z: 116, p4za: 117, p4zb: 99,  p4zd: 123, p4ze: 100, p4zf: 111, p4zg: 111, r1a: 94, r1b: 112, r2a: 89, r2b: 86, r3a: 95, r4a: 88, r4a2: 87, muse15: 71 },
+        { key: "style",    label: "문체 (style)",         stock: 51,  unbound: 76,  langlock0: 68,  epoly0: 67,  jaclean0: 59,  v21gl0: 62,  p4j: 80,  p4s: 66,  p4v: 90,  p4w: 91,  p4x: 90,  p4y: 92,  p4z: 92,  p4za: 100, p4zb: 87,  p4zd: 88,  p4ze: 90,  p4zf: 96,  p4zg: 95,  r1a: 76, r1b: 86, r2a: 70, r2b: 72, r3a: 75, r4a: 66, r4a2: 64, muse15: 70 },
+        { key: "grammar",  label: "문법 (grammar)",       stock: 56,  unbound: 74,  langlock0: 59,  epoly0: 45,  jaclean0: 53,  v21gl0: 43,  p4j: 62,  p4s: 61,  p4v: 69,  p4w: 71,  p4x: 72,  p4y: 68,  p4z: 66,  p4za: 73,  p4zb: 65,  p4zd: 71,  p4ze: 61,  p4zf: 67,  p4zg: 70,  r1a: 55, r1b: 53, r2a: 59, r2b: 58, r3a: 51, r4a: 52, r4a2: 48, muse15: 23 },
+        { key: "meaning",  label: "의미 (meaning)",       stock: 35,  unbound: 41,  langlock0: 48,  epoly0: 43,  jaclean0: 34,  v21gl0: 65,  p4j: 59,  p4s: 36,  p4v: 50,  p4w: 43,  p4x: 53,  p4y: 65,  p4z: 69,  p4za: 51,  p4zb: 63,  p4zd: 46,  p4ze: 54,  p4zf: 50,  p4zg: 54,  r1a: 49, r1b: 39, r2a: 42, r2b: 47, r3a: 51, r4a: 41, r4a2: 40, muse15: 32 }
       ],
       goals: [
         {
@@ -846,7 +858,10 @@
           { tag: "r1b0",   pass: "19/24", path: "5/6", loop: "5/6", gloss: "4/6", reg: "3/3", long: "2/3", cotLp: 0, pBad: 0, trap: 2, regF: 0, medR: 4, note: "medR=4 과단축·70K 실사용 Bash 반복/경로 슬립 확인 → HOLD · r2 수정 대상" },
           { tag: "r2a0",   pass: "25/33", path: "5/6", loop: "6/6", gloss: "3/6", reg: "3/3", long: "3/3", cotLp: 0, pBad: 2, trap: 4, regF: 0, medR: 19, note: "33과제 게이트(r2) · 루프 6/6 · 장문 3/3 · r2hard 5/9 · 미종료 루프 4 · medR 19로 하한(45) 미달" },
           { tag: "r2b0",   pass: "27/33", path: "6/6", loop: "5/6", gloss: "3/6", reg: "3/3", long: "3/3", cotLp: 0, pBad: 0, trap: 3, regF: 0, medR: 46, note: "33과제 게이트 통과 수 역대 1위 · 경로 6/6 · pBad 0 · medR 46(하한 통과) · r2hard 7/9 · 미종료 루프 2건으로 tlLp=0 미달", best: true },
-          { tag: "muse15", pass: "24/33", path: "6/6", loop: "4/6", gloss: "1/6", reg: "3/3", long: "3/3", cotLp: 0, pBad: 0, trap: 5, regF: 0, medR: 329, note: "참조 교사(30B Dense) · 경로 6/6·pBad 0·r2hard 7/9(ag-subagent-01/02·dup-escape 통과) · 70K 사상 최초 tlLp 0/pBad 0 · 한국어 RPG 음차 함정 5건" }
+          { tag: "r3a0",   pass: "23/33", path: "5/6", loop: "4/6", gloss: "3/6", reg: "3/3", long: "2/3", cotLp: 0, pBad: 0, trap: 3, regF: 0, medR: 38, note: "r3 하이브리드 S1 · 70K medR 51 통과 · 6서브에이전트 감사로 8개 P0 코드/데이터 버그 규명 → r4 클린 스타트 전환" },
+          { tag: "r4a0",   pass: "23/33", path: "6/6", loop: "4/6", gloss: "3/6", reg: "2/3", long: "2/3", cotLp: 2, pBad: 0, trap: 2, regF: 0, medR: 88, note: "r4 클린 S1(100% off MT) · 70K 사상 최초 FT tlLp=0·pBad=0·cotLp=0 · 경로 6/6 · medR 88 건전" },
+          { tag: "r4a20",  pass: "25/33", path: "6/6", loop: "5/6", gloss: "3/6", reg: "2/3", long: "3/3", cotLp: 2, pBad: 0, trap: 1, regF: 0, medR: 38, note: "r4 재균형 S1 · 경로 6/6·장문 3/3·pBad 0·trap 1 · 70K tlLp=0·medR 48 OK · 30K/70K 4건 모두 2턴 Agent 탈출(1턴 반사 Bash만 잔존)" },
+          { tag: "muse15", pass: "25/33", path: "5/6", loop: "6/6", gloss: "1/6", reg: "3/3", long: "3/3", cotLp: 0, pBad: 0, trap: 5, regF: 0, medR: 329, note: "참조 교사(30B Dense) · pBad 0·r2hard 7/9 · 70K 사상 최초 tlLp 0/pBad 0 · 한국어 RPG 음차 함정 5건" }
         ]
       },
       euro6: {
@@ -872,8 +887,11 @@
           { tag: "r1a0",      oth: "2/138 (1.4%)",   lost: "3/138", third: "3/138", trChrf: 62.6, inChrf: 66.7, loops: 2, mtLost: "2/72", rtok: 90 },
           { tag: "r1b0",      oth: "1/138 (0.7%)",   lost: "0/138", third: "2/138", trChrf: 65.2, inChrf: 66.9, loops: 3, mtLost: "4/72", rtok: 68, best: true },
           { tag: "r2a0",      oth: "2/138 (1.4%)",   lost: "4/138", third: "5/138", trChrf: 53.4, inChrf: 61.8, loops: 7, mtLost: "1/72", rtok: 381 },
-          { tag: "r2b0",      oth: "4/138 (2.9%)",   lost: "4/138", third: "7/138", trChrf: 53.9, inChrf: 61.3, loops: 7, mtLost: "2/72", rtok: 309 },
-          { tag: "muse15",    oth: "1/138 (0.7%)",   lost: "2/138", third: "1/138", trChrf: 68.9, inChrf: 73.4, loops: 31, mtLost: "0/72", rtok: 1250 }
+          { tag: "r2b0",      oth: "4/138 (2.9%)",   lost: "4/138", third: "7/138", trChrf: 53.9, inChrf: 61.6, loops: 7, mtLost: "2/72", rtok: 309 },
+          { tag: "r3a0",      oth: "3/138 (2.2%)",   lost: "3/138", third: "6/138", trChrf: 59.5, inChrf: 65.1, loops: 6, mtLost: "3/72", rtok: 286 },
+          { tag: "r4a0",      oth: "7/138 (5.1%)",   lost: "4/138", third: "8/138", trChrf: 48.6, inChrf: 60.9, loops: 7, mtLost: "4/72", rtok: 396 },
+          { tag: "r4a20",     oth: "11/138 (8.0%)",  lost: "4/138", third: "6/138", trChrf: 54.0, inChrf: 65.3, loops: 6, mtLost: "2/72", rtok: 313 },
+          { tag: "muse15",    oth: "1/138 (0.7%)",   lost: "2/138", third: "1/138", trChrf: 68.9, inChrf: 73.8, loops: 31, mtLost: "0/72", rtok: 1250 }
         ]
       },
       translit: {
@@ -898,6 +916,9 @@
           { tag: "r1b0",      terms: "178/214", acc: "83.2%", traps: 6, raw: 2,  oth: 0,  loops: 0, rtok: 167, note: "미세조정 2위 83.2% · 타문자 혼입 0 · 영문 방치 5→2 · 루프 0!" },
           { tag: "r2a0",      terms: "189/214", acc: "88.3%", traps: 3, raw: 2,  oth: 2,  loops: 0, rtok: 208, note: "미세조정 역대 1위 타이 88.3%(=원본) · 함정 6→3 · 루프 0" },
           { tag: "r2b0",      terms: "188/214", acc: "87.9%", traps: 4, raw: 9,  oth: 3,  loops: 0, rtok: 251, note: "정확도 87.9% 유지 · 영문 방치 9건 · 루프 0" },
+          { tag: "r3a0",      terms: "185/214", acc: "86.4%", traps: 6, raw: 5,  oth: 0,  loops: 2, rtok: 174, note: "혼입 0 · 정확도 86.4% · CoT 루프 2건" },
+          { tag: "r4a0",      terms: "186/214", acc: "86.9%", traps: 7, raw: 8,  oth: 0,  loops: 0, rtok: 221, note: "클린 데이터로 혼입 0 · 루프 0 · 정확도 86.9%" },
+          { tag: "r4a20",     terms: "179/214", acc: "83.6%", traps: 3, raw: 9,  oth: 0,  loops: 1, rtok: 227, note: "오독 함정 7→3 절반 감소 · 혼입 0 · 영문 방치 9건" },
           { tag: "muse15",    terms: "195/214", acc: "91.1%", traps: 3, raw: 1,  oth: 1,  loops: 27, rtok: 1099, note: "참조 교사(30B) 역대 1위 91.1% · 영문 방치 1 · 혼입 1 · 단 CoT 루프 27건" }
         ]
       },
@@ -924,6 +945,9 @@
           { tag: "r1b0",      write: "24/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "24/24", mkLost: 0,   oth: 0, rtok: 74,  best: true },
           { tag: "r2a0",      write: "24/24", malf: 0, hesit: 0, rep5: 1, cut: 0, ok: "24/24", mkLost: 0,   oth: 1, rtok: 177  },
           { tag: "r2b0",      write: "24/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "23/24", mkLost: 0,   oth: 0, rtok: 131  },
+          { tag: "r3a0",      write: "24/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "23/24", mkLost: 14,  oth: 0, rtok: 72   },
+          { tag: "r4a0",      write: "24/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "24/24", mkLost: 5,   oth: 0, rtok: 1916 },
+          { tag: "r4a20",     write: "23/24", malf: 0, hesit: 0, rep5: 0, cut: 0, ok: "23/24", mkLost: 16,  oth: 0, rtok: 666  },
           { tag: "muse15",    write: "23/24", malf: 0, hesit: 0, rep5: 3, cut: 0, ok: "23/24", mkLost: 0,   oth: 0, rtok: 6300 }
         ]
       },
@@ -948,6 +972,9 @@
           { tag: "r1b0",      vtc: "10/12", pay: "9/12",  malf: 0, ctrl: "100.0%", oth: 0, traps: 3, note: "제어코드 100.0% · 오류/망설임/혼입 0 · 오독 함정 4→3 감소" },
           { tag: "r2a0",      vtc: "10/12", pay: "9/12",  malf: 0, ctrl: "100.0%", oth: 0, traps: 3, note: "제어코드 100% · 오류/망설임/혼입 0 · ID 커버리지 83.3% · 함정 3건" },
           { tag: "r2b0",      vtc: "10/12", pay: "10/12", malf: 0, ctrl: "99.6%",  oth: 0, traps: 3, note: "페이로드 10/12 · ID 커버리지 92.6% · 오류/망설임/혼입 0 · 추론 중앙 711tok" },
+          { tag: "r3a0",      vtc: "10/12", pay: "10/12", malf: 0, ctrl: "100.0%", oth: 1, traps: 5, note: "제어코드 100% · ID 92.6% · 단 함정 5건·추론 중앙 21tok 단축" },
+          { tag: "r4a0",      vtc: "12/12", pay: "11/12", malf: 0, ctrl: "99.6%",  oth: 0, traps: 6, note: "툴콜 직행 12/12 · 페이로드 11/12 · 오류/혼입 0 · 단 함정 6건" },
+          { tag: "r4a20",     vtc: "11/12", pay: "11/12", malf: 0, ctrl: "99.2%",  oth: 1, traps: 3, note: "페이로드 11/12 · ID 커버리지 100.0% · 오독 함정 6→3 절반 감소 · 오류/망설임/반복 0", best: true },
           { tag: "muse15",    vtc: "3/12",  pay: "3/12",  malf: 0, ctrl: "100.0%", oth: 2, traps: 3, note: "참조 교사(30B) · 9/12건에서 Write 직행 대신 Bash/Glob 사전 탐색 호출 · 제어코드 100%" }
         ]
       },
@@ -971,6 +998,9 @@
           { tag: "r1b0",      med: 1016, max: 1993, loops: 0, cot3: 0, outOth: "1/6", tsv: "2/2", note: "DPO로 출력혼입 3/6→1/6 대폭 감소 + TSV Write 2/2 완전 회복 · 루프 0!" },
           { tag: "r2a0",      med: 1001, max: 1274, loops: 0, cot3: 0, outOth: "2/6", tsv: "1/2", note: "루프 0 · 최대 1,274tok 안정 · 출력혼입 2/6 · TSV 1/2" },
           { tag: "r2b0",      med: 915,  max: 1354, loops: 0, cot3: 0, outOth: "2/6", tsv: "2/2", note: "루프 0 · TSV Write 2/2 회복 · 출력혼입 2/6" },
+          { tag: "r3a0",      med: 1137, max: 1700, loops: 0, cot3: 0, outOth: "2/6", tsv: "1/2", note: "루프 0 · 출력혼입 2/6 · TSV 1/2" },
+          { tag: "r4a0",      med: 1675, max: 2810, loops: 1, cot3: 0, outOth: "3/6", tsv: "1/2", note: "가타카나 1건 음절 루프 · 출력혼입 3/6 · TSV 1/2" },
+          { tag: "r4a20",     med: 1296, max: 1906, loops: 2, cot3: 0, outOth: "3/6", tsv: "1/2", note: "최대 CoT 1,906tok 완화 · 단 가타카나/TSV 음절 루프 2건 · 출력혼입 3/6" },
           { tag: "muse15",    med: 2169, max: 3378, loops: 1, cot3: 0, outOth: "0/6", tsv: "0/2", note: "참조 교사(30B) · 출력혼입 0/6 · 단 CoT 중앙 2,169tok 과다(루프 1) · TSV 0/2" }
         ]
       },
@@ -992,6 +1022,9 @@
           { tag: "r1b0",     score: "0.7411 ± 0.0191", fl: 0.7901, tr: 0.8881, hp: 0.5452, len: 121.2, best: true },
           { tag: "r2a0",     score: "0.7354 ± 0.0161", fl: 0.7702, tr: 0.8845, hp: 0.5517, len: 121.9 },
           { tag: "r2b0",     score: "0.7345 ± 0.0219", fl: 0.7748, tr: 0.8863, hp: 0.5425, len: 121.0 },
+          { tag: "r3a0",     score: "0.7289 ± 0.0152", fl: 0.7698, tr: 0.8862, hp: 0.5307, len: 124.1 },
+          { tag: "r4a0",     score: "0.7454 ± 0.0201", fl: 0.7852, tr: 0.8881, hp: 0.5629, len: 125.7 },
+          { tag: "r4a20",    score: "0.7496 ± 0.0168", fl: 0.8021, tr: 0.8905, hp: 0.5562, len: 128.7, best: true },
           { tag: "muse15",   score: "0.7618 ± 0.0199", fl: 0.7921, tr: 0.9209, hp: 0.5725, len: 94.2, best: true }
         ]
       },
@@ -1013,6 +1046,9 @@
           { tag: "r1b0",     oth15: "13 (4.3%)",   zh15: "8 (2.7%)",    jaen15: "9 (3.0%)",   enw15: "54 (18.0%)",  oth0: "9 (3.0%)",    zh0: "5 (1.7%)",    jaen0: "7 (2.3%)",   tr0: 5, highlight: true },
           { tag: "r2a0",     oth15: "21 (7.0%)",   zh15: "19 (6.3%)",   jaen15: "8 (2.7%)",  enw15: "80 (26.7%)",  oth0: "15 (5.0%)",    zh0: "11 (3.7%)",   jaen0: "11 (3.7%)",  tr0: 4 },
           { tag: "r2b0",     oth15: "30 (10.0%)",  zh15: "25 (8.3%)",   jaen15: "6 (2.0%)",  enw15: "62 (20.7%)",  oth0: "22 (7.3%)",    zh0: "18 (6.0%)",   jaen0: "6 (2.0%)",   tr0: 1 },
+          { tag: "r3a0",     oth15: "27 (9.0%)",   zh15: "23 (7.7%)",   jaen15: "5 (1.7%)",  enw15: "59 (19.7%)",  oth0: "16 (5.3%)",    zh0: "11 (3.7%)",   jaen0: "6 (2.0%)",   tr0: 6 },
+          { tag: "r4a0",     oth15: "24 (8.0%)",   zh15: "21 (7.0%)",   jaen15: "8 (2.7%)",  enw15: "79 (26.3%)",  oth0: "17 (5.7%)",    zh0: "17 (5.7%)",   jaen0: "11 (3.7%)",  tr0: 2 },
+          { tag: "r4a20",    oth15: "30 (10.0%)",  zh15: "24 (8.0%)",   jaen15: "13 (4.3%)", enw15: "90 (30.0%)",  oth0: "21 (7.0%)",    zh0: "18 (6.0%)",   jaen0: "9 (3.0%)",   tr0: 3 },
           { tag: "muse15",   oth15: "5 (1.7%)",    zh15: "1 (0.3%)",    jaen15: "7 (2.3%)",  enw15: "63 (21.0%)",  oth0: "4 (1.3%)",     zh0: "1 (0.3%)",    jaen0: "4 (1.3%)",   tr0: 0, highlight: true }
         ]
       },
@@ -1056,7 +1092,10 @@
         { tag: "r1b (Stage 2 · 멀티교사 DPO · HOLD → r2 준비)", desc: "100% disjoint 프롬프트 267건 + 3중 위원회(규칙 게이트 + Gemma-4 + Stock Q8 비토, Cal-30 80.0% 일치) 74쌍 → 길이 정규화 DPO(β=2.0) + chosen-NLL(0.15) 1-epoch. 벤치마크 전면 경신(단일턴 혼입 0.8%·전체 루프 9·Toolbatch 24/24·배치 chrF 70.2·일상 언어 4.91·MMLU 242/244·pfgen 0.7411·ja-clean 간체 1.7%). 그러나 70K 실사용 롤아웃 감사에서 CoT 위축(medR 4)·Agent 툴 0건 편향(동일 Bash 29연속 반복)·초미니 서브에이전트·장문맥 경로 슬립 규명 → 보류 후 r2 재설계 확정." },
         { tag: "r2a (r2 Stage 1 · KL-rsLoRA SFT · DeltaNet 출력·라우터 해금)", desc: "stock 클린 스타트 · self_attn.q/o_proj + linear_attn.out_proj(L16–39) + shared_expert + Router LoRA(r=4, L12–39) · 구형 CoT 강제단축 410행 제거 · KL 0.15 · 4,528줄 566스텝(162분, 465 tok/s). 33과제 게이트 25/33(r1b0 동률) · InstTrans IF 0.800(역대 1위) · Translit 88.3%(=원본) · 비라틴 혼입 2/63 · 멀티턴 대상언어 유지 5/294 · HumanEval 155 · MMLU 232. 단 medR 19(하한 45 미달) · 번역 chrF 48.7(r1b0 66.0) · 잔존 영어 4.98로 stock형 번역 행동이 일부 돌아옴." },
         { tag: "r2b (r2 Stage 2 · Same-Mode DPO 70쌍 · r2 라인 최고점 마감)", desc: "r2a0 롤아웃 K=32 + 무수정 stock 풀로 4대 하드 네거티브를 가족별 14쌍으로 균형 · --avg-logp β=2.0 18스텝. 33과제 게이트 27/33(역대 1위) · medR 19→46 · 경로 6/6 · pBad 0 · 하드 루프 3/1,106 · 경시수학 305. 후속 재보정(r2b1..3) 및 정적 헤드 편집 재학습(r2c/r2d)이 게이트를 넘지 못해 r2 라인 마감." },
-        { tag: "muse15 (참조 교사 · Muse Glimmer 1.5 30B Dense NVFP4)", desc: "장문맥 에이전트·번역 실사용 통과 참조 모델로 14+ 스위트 풀평가 완료: InstTrans 0.908 · Sandglass 0.869 · pfgen 0.7618 · ja-clean 1.3%(간체 0.3%·잘림 0) · Euro6 68.9/73.4(이탈 0/72) · 멀티턴 이탈 0/294 · 교사의 눈 1.72/답변(문법 23·의미 32) · HumanEval 163 · MMLU 257 · 70K 사상 최초 tlLp 0/pBad 0. 단 CoT 과다(medR 1,059·toolbatch 6,300)가 확인돼 r3에서는 압축 CoT + Gemma-4 번역 샤드 보존 하이브리드 증류로 적용." }
+        { tag: "muse15 (참조 교사 · Muse Glimmer 1.5 30B Dense NVFP4)", desc: "장문맥 에이전트·번역 실사용 통과 참조 모델로 14+ 스위트 풀평가 완료: InstTrans 0.908 · Sandglass 0.869 · pfgen 0.7618 · ja-clean 1.3%(간체 0.3%·잘림 0) · Euro6 68.9/73.4(이탈 0/72) · 멀티턴 이탈 0/294 · 교사의 눈 1.72/답변(문법 23·의미 32) · HumanEval 163 · MMLU 257 · 70K 사상 최초 tlLp 0/pBad 0. 단 CoT 과다(medR 1,059·toolbatch 6,300) 확인." },
+        { tag: "r3a (r3 하이브리드 S1 · 스톱로스 → r4 클린 전환)", desc: "r1a 균형(lr 2.5e-5·KL 0.10) + DeltaNet/Router LoRA + Muse 압축 샤드 48건(302.2분 완주). Batch 48 chrF 70.3·MEME 0.732·70K medR 51 달성했으나 Tier-1 23/33(medR 38) 미달. 6서브에이전트 포렌식 감사에서 8개 P0 코드/검증기 버그 및 구형 샤드 오염 2,200+건·검증셋 누수 64%를 규명하고 즉시 r4 전면 재설계로 전환." },
+        { tag: "r4a0 (r4 클린 스타트 S1 · 2,650행 100% off MT)", desc: "8개 P0 버그 수정 + 0/0/0 무오염 data_r4(4/4 적대 감사 통과)로 stock 클린 스타트(73.6분, 449 tok/s). Qwen4 FT 사상 최초 70K tlLp=0·pBad=0·cotLp=0, HumanEval 160/164, pfgen 0.7454, Toolbatch 24/24, InstTrans 0.798, 하드루프 2/0, medR 88 기록. 단 번역행 100% off·앵커 64.3% 토큰 비중으로 사고 번역(chrF 37.7)·Sandglass(0.257) 저하 규명." },
+        { tag: "r4a20 (r4 재균형 클린 S1 · 2,329행 high/off MT · 포렌식 완료)", desc: "번역 1,964행을 high 858 / off 1,106으로 재균형 + 앵커 177행 압축 + 에이전트 136행 확장(189.3분 완주). pfgen 0.7496(#1 FT)·Core 루프 9(건강한 CoT 284)·멀티턴 4/8/1(#1 FT)·지시 따름 4.69(#1 전체)·수학 108/305(#1 FT)·혼합단어 1/227(#1)·RPG ID 100%·70K tlLp 0/medR 48 OK·교사의 눈 언어 품질 3항목 모두 r1b0 초월. 단 high 858행 focus=0%로 KL이 stock 서문/음절주석을 복원(MetricX 상위 50건 회귀 100% · Sandglass 55.9% 멀티라인) + 힌지 적분 0.32× 부족(ja-clean 10%)을 포렌식으로 규명 → r5 직격 수정 준비." }
       ],
       timeline: [
         { time: "12-09 02:59–06:30", title: "p4v 평가 완료 (체인 M)", desc: "헤드 편집 없이 단일턴 혼입 89→9, 멀티턴 루프 0, MetricX 0.146 달성. 1.0+1.0 힌지 레시피 입증." },
@@ -1090,7 +1129,10 @@
         { time: "12-15 06:30–10:23", title: "r2a0 33과제 게이트·70K 게이트·64K 진단·전체 평가", desc: "Tier-1 25/33(medR 19) · Tier-2 4/6(medR 37) · 하드 루프 6 · InstTrans 0.800 · Translit 88.3%. 평가 DAG은 08:51부터 동기화 교착으로 44분간 멈춰 있었고(고아가 된 ssh 프록시 헬퍼), 재기동은 또 다른 결함(건너뛴 슬롯 사이를 도는 임계 경로 추적)에 막혔으나 둘 다 수정 완료." },
         { time: "12-15 08:07–12:47", title: "r2b DPO(70쌍) 학습·전체 평가 → 게이트 tlLp 미달, 번역 그대로", desc: "Tier-1 27/33(역대 1위) · medR 46 · pBad 0 · 하드 루프 3 · 경시수학 305 · Tier-2 4/6. 미종료 툴루프 2건은 사전확인 호출이 4회 예산을 소진한 것으로 규명, 번역 chrF 49.8·잔존 영어 5.00은 r2a0와 동일." },
         { time: "12-15 13:00–23:50", title: "Stage-2 재보정(r2b1..3) 및 정적 헤드 편집 재학습(r2c·r2d) 검증 → r2 라인 마감", desc: "r2b1(167쌍)은 번역 chrF 59.7·Tier-1 29/33까지 올렸으나 앵커 길이 비대칭으로 medR 16 붕괴; 2× 길이 가드(r2b2/r2b3)로 40까지 복구. 정적 16헤드 편집 베이스 재학습(r2c/r2d)은 KL 앵커가 언어 손실(잔존 영어 11.17)을 붙잡아 25/33으로 미달 → r2b0을 r2 최고점으로 마감." },
-        { time: "12-20–12-21 10:34", title: "4분할 분산 교사 채점 + Muse Glimmer 1.5 (30B) 14+ 스위트 풀평가 완료 → r3 하이브리드 증류 착수", desc: "양 호스트 ext-bench·Gemma-4(:8086 통일)·4분할 교사 채점(teacher-judge/eye/meme-a/b) + 롤링 보정 스케줄러 구축. 참조 교사 muse15(30B Dense) 145.7분 풀평가 완주: InstTrans 0.908·Sandglass 0.869·pfgen 0.7618·ja-clean 1.3%·교사의 눈 1.72·HumanEval 163·MMLU 257·70K tlLp=0 달성. CoT 과다(1,059tok) 감사를 반영해 압축 CoT 하이브리드 증류(r3a/r3b) 및 게이트 오라클 감사 수정을 완료." }
+        { time: "12-20–12-21 10:34", title: "4분할 분산 교사 채점 + Muse Glimmer 1.5 (30B) 14+ 스위트 풀평가 완료 → r3 하이브리드 증류 착수", desc: "양 호스트 ext-bench·Gemma-4(:8086 통일)·4분할 교사 채점(teacher-judge/eye/meme-a/b) + 롤링 보정 스케줄러 구축. 참조 교사 muse15(30B Dense) 145.7분 풀평가 완주: InstTrans 0.908·Sandglass 0.869·pfgen 0.7618·ja-clean 1.3%·교사의 눈 1.72·HumanEval 163·MMLU 257·70K tlLp=0 달성. CoT 과다(1,059tok) 감사를 반영해 압축 CoT 하이브리드 증류(r3a/r3b) 및 게이트 오라클 감사 수정을 완료." },
+        { time: "12-21 13:10–22:00", title: "r3a0 스톱로스 · 6서브에이전트 포렌식 감사(8 P0 버그 & 오염 2,200+건 규명) → r4 클린 스타트 구축", desc: "r3a0 완주 후 6개 독립 적대 감사로 train_lora CE/KL 34~65% 희석·TITO 누락·검증셋 64% 누수·구형 샤드 오염 2,200+건을 전면 규명. 8개 P0 코드/검증기 버그 수정 후 0/0/0 무오염 data_r4(4/4 적대 감사 PASS + Spark 실토크나이저 통과)를 새로 구축." },
+        { time: "12-22 00:00–16:50", title: "r4a0 클린 스타트 완주 · 모드/앵커 불균형 규명 → r4a2 재균형 구축", desc: "r4a0(73.6분 학습, 23/23 DAG)이 70K tlLp=0·pBad=0·cotLp=0, HumanEval 160/164, pfgen 0.7454, Toolbatch 24/24, InstTrans 0.798, 하드루프 2/0, medR 88 신기록을 세웠으나 번역행 100% off·앵커 64.3% 편중 확인 → high 858/off 1,106 재균형·앵커 177 압축·에이전트 136 확장 후 4/4 감사 통과." },
+        { time: "12-22 16:59–20:25", title: "r4a20 23/23 완주 + 포렌식 근본원인 4건 규명 + 스케줄러 Work-Stealing·실시간 스트림 루프가드 배포", desc: "r4a20(189.3분)이 pfgen 0.7496(#1 FT)·Core 루프 9·멀티턴 4/8/1(#1 FT)·지시 따름 4.69(#1 전체)·수학 108/305(#1 FT)·혼합단어 1/227·RPG ID 100%·70K tlLp=0/medR 48 OK·교사의 눈 낱말/문체/문법 r1b0 초월을 달성. 포렌식 감사에서 high 858행 focus=0%로 인한 KL 서문 회귀(MetricX 상위 50건 회귀 100%·Sandglass 55.9% 멀티라인)와 힌지 적분 0.32× 부족(ja-clean 10%)을 정확히 규명해 r5 직격 설계를 확정. 동시 인프라로 8분할 원자 토폴로지·SSE 실시간 루프 중단 가드(0/1,679 FP)·Idle Work-Stealing·Peer-Overrun 자동 리밸런싱·권위적 대시보드 오버레이를 양 호스트에 배포." }
       ]
     };
 
