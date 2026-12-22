@@ -1417,6 +1417,18 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
     ex_tl, s_tl = _count_jsonl_tag_stats(ev_dir / "runs_translit.jsonl", tag)
     ex_rp, s_rp = _count_jsonl_tag_stats(ev_dir / "runs_rpgbatch.jsonl", tag)
     ex_cs, s_cs = _count_jsonl_tag_stats(ev_dir / "runs_cotstress.jsonl", tag)
+    # Individual distributed suite progress keys (for split topologies: eval-euro6/toolbatch/translit/rpgbatch/cotstress)
+    for tid_ex, cnt_ex, tot_ex, sec_ex, lbl_ex in (
+        ("eval-euro6", ex_e6, 162, s_e6, "euro6"),
+        ("eval-toolbatch", ex_tb, 24, s_tb, "toolbatch"),
+        ("eval-translit", ex_tl, 48, s_tl, "translit"),
+        ("eval-rpgbatch", ex_rp, 12, s_rp, "rpgbatch"),
+        ("eval-cotstress", ex_cs, 6, s_cs, "cotstress"),
+    ):
+        if cnt_ex > 0:
+            w_eff = min(12.0, float(tot_ex))
+            el_ex = round(max(0.05, (sec_ex / w_eff) / 60.0), 2) if sec_ex > 0 else None
+            out[tid_ex] = _entry(cnt_ex, tot_ex, f"{lbl_ex}:{cnt_ex}/{tot_ex}", elapsed_min=el_ex)
     ex_tot = ex_e6 + ex_tb + ex_tl + ex_rp + ex_cs
     if ex_tot > 0:
         # Weight the 5 extra suites by empirical wall-clock share (toolbatch/rpgbatch/cotstress are 5-10x slower
@@ -1658,16 +1670,23 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
         (out.get(k) or {}).get("status") == "done"
         for k in ("teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b")
     )
-    upstream_done = teacher_ok and all(
+    extra_ok = (out.get("eval-extra-stress") or {}).get("status") == "done" or all(
         (out.get(k) or {}).get("status") == "done"
-        for k in (
-            "eval-core-s0",
-            "eval-extra-stress",
-            "eval-pfgen-a",
-            "eval-pfgen-b",
-            "eval-jaclean-pp15",
-            "eval-jaclean-pp0",
-            "eval-code-mmlu",
+        for k in ("eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress")
+    )
+    upstream_done = (
+        teacher_ok
+        and extra_ok
+        and all(
+            (out.get(k) or {}).get("status") == "done"
+            for k in (
+                "eval-core-s0",
+                "eval-pfgen-a",
+                "eval-pfgen-b",
+                "eval-jaclean-pp15",
+                "eval-jaclean-pp0",
+                "eval-code-mmlu",
+            )
         )
     )
     if upstream_done and score_marker.is_file():
@@ -1781,6 +1800,15 @@ def detect_remote_eval_progress(
     if counts.get("core", 0) > 0:
         out_prog["eval-core-s0"] = _ent(counts["core"], 1106, f"{counts['core']}/1106")
     e6, tb, tl, rp, cs = (counts.get(k, 0) for k in ("euro6", "toolbatch", "translit", "rpgbatch", "cotstress"))
+    for tid_ex, cnt_ex, tot_ex, lbl_ex in (
+        ("eval-euro6", e6, 162, "euro6"),
+        ("eval-toolbatch", tb, 24, "toolbatch"),
+        ("eval-translit", tl, 48, "translit"),
+        ("eval-rpgbatch", rp, 12, "rpgbatch"),
+        ("eval-cotstress", cs, 6, "cotstress"),
+    ):
+        if cnt_ex > 0:
+            out_prog[tid_ex] = _ent(cnt_ex, tot_ex, f"{lbl_ex}:{cnt_ex}/{tot_ex}")
     if e6 + tb + tl + rp + cs > 0:
         wfrac = (
             0.44 * min(1.0, e6 / 162.0)

@@ -83,7 +83,7 @@ def main():
         if n[0] % 500 == 0:
             log("  %d/%d  %.0f s" % (n[0], len(todo), time.time() - t0))
     runs = [r for r in jsonl(run_path) if r["tag"] == a.tag]
-    cut = sum(1 for r in runs if r["finish"] == "length")
+    cut = sum(1 for r in runs if r["finish"] in ("length", "loop_abort"))
     empty = sum(1 for r in jsonl(pred_path) if not r["prediction"])
     log("%s/%s: %d asked in %.0f s; %d of %d predictions empty, %d replies cut at the limit" % (a.bench, a.tag, n[0], time.time() - t0, empty, len(jsonl(pred_path)), cut))
 

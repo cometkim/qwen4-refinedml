@@ -25,6 +25,7 @@ import os
 import re
 import statistics
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from p4_eval import max_run  # noqa: E402
@@ -332,7 +333,7 @@ def _score_row(task, row):
     hesit_r, _, _ = hesitation_loop(reasoning)
     hesit_a, _, _ = hesitation_loop(answer)
     hesit = bool(hesit_r or hesit_a)
-    rep = max_run(reasoning) >= 20 or max_run(answer) >= 20
+    rep = max_run(reasoning) >= 20 or max_run(answer) >= 20 or row.get("finish_reason") == "loop_abort"
     raw_leak = bool(RAW_TC_LEAK.search(answer))
 
     malformed = raw_leak
@@ -355,7 +356,7 @@ def _score_row(task, row):
 
     if not tcs:
         valid_tc = False
-        if row.get("finish_reason") == "length" or (row.get("completion_tokens") or 0) >= 10000:
+        if row.get("finish_reason") in ("length", "loop_abort") or (row.get("completion_tokens") or 0) >= 10000:
             malformed = True
 
     payload_ok = False
@@ -445,6 +446,7 @@ def cmd_run(tag, workers):
         return
 
     def one(t):
+        t0 = time.time()
         r = student(t["messages"], effort="high", max_tokens=10240, seed=42, tools=AGENT_TOOLS)
         return {
             "tag": tag, "id": t["id"], "cat": t["cat"], "tgt": t["tgt"],
@@ -453,6 +455,7 @@ def cmd_run(tag, workers):
             "reasoning_tokens": r.get("reasoning_tokens") or 0,
             "completion_tokens": r.get("completion_tokens") or 0,
             "finish_reason": r.get("finish") or "",
+            "seconds": round(time.time() - t0, 1),
         }
 
     with open(RUNS_PATH, "a", encoding="utf-8", newline="\n") as fh:

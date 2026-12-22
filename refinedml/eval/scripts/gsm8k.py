@@ -94,7 +94,7 @@ def main() -> None:
         return {
             "right": grade_gsm8k(out.get("answer"), item["gold"]),
             "error": bool(out.get("error")),
-            "unfinished": out.get("finish") == "length",
+            "unfinished": out.get("finish") in ("length", "loop_abort"),
             "thinking": _thinking_tokens(out),
         }
 
@@ -130,7 +130,7 @@ def main() -> None:
                 "thinking": _thinking_tokens(out),
                 "answer_chars": len(ans),
                 "error": bool(out.get("error")),
-                "unfinished": out.get("finish") == "length",
+                "unfinished": out.get("finish") in ("length", "loop_abort"),
             }
 
         with ThreadPoolExecutor(max_workers=a.workers) as pool:

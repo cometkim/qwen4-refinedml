@@ -18,6 +18,7 @@ import os
 import re
 import statistics
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from p4_eval import max_run  # noqa: E402
@@ -555,11 +556,13 @@ def build_tasks(path=TASKS_PATH):
 
 
 def run_one(task, tag):
+    t0 = time.time()
     res = student([{"role": "user", "content": task["prompt"]}], effort=task["effort"], seed=0, temperature=0.6, max_tokens=4096)
     return {
         "id": task["id"], "tag": tag, "cat": task["cat"], "tgt": task["tgt"],
         "think": res["think"], "answer": res["answer"], "finish": res["finish"],
         "rtok": res.get("reasoning_tokens") or 0,
+        "seconds": round(time.time() - t0, 1),
     }
 
 
@@ -616,7 +619,7 @@ def score_run(task, rec):
                 misses.append(f"MISS:{ck['src']}")
     oth = bool(foreign_runs(ans, task["tgt"], task.get("prompt", "")))
     rep = max_run((rec.get("think") or "") + "\n" + ans)
-    loop = rep >= 5 or rec.get("finish") == "length"
+    loop = rep >= 5 or rec.get("finish") in ("length", "loop_abort")
     return {
         "n": len(task["checks"]), "ok": ok_n, "trap": trap_n, "raw": raw_n,
         "oth": oth, "loop": loop, "rtok": rec.get("rtok") or 0, "misses": misses,

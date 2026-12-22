@@ -22,6 +22,7 @@ import os
 import re
 import statistics
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from p4_eval import max_run  # noqa: E402
@@ -170,7 +171,7 @@ def _score_row(task, row):
     h_loop, _, _ = hesitation_loop(think)
     syl_loop = bool(SYL_ARROW_LOOP.search(think))
     rep_loop = max_run(think) >= 20 or max_run(answer) >= 20
-    any_loop = h_loop or syl_loop or rep_loop or (row.get("finish_reason") == "length")
+    any_loop = h_loop or syl_loop or rep_loop or (row.get("finish_reason") in ("length", "loop_abort"))
 
     qmark = bool(QMARK_COLLAPSE.search(think) or QMARK_COLLAPSE.search(answer))
     cot_badscr = bool(STRAY_COT_SCRIPT.search(think))
@@ -231,6 +232,7 @@ def cmd_run(tag, workers):
         return
 
     def one(t):
+        t0 = time.time()
         r = student(t["messages"], effort="high", max_tokens=10240, seed=42, tools=AGENT_TOOLS if t["use_tools"] else None)
         return {
             "tag": tag, "id": t["id"], "cat": t["cat"], "tgt": t["tgt"],
@@ -239,6 +241,7 @@ def cmd_run(tag, workers):
             "reasoning_tokens": r.get("reasoning_tokens") or 0,
             "completion_tokens": r.get("completion_tokens") or 0,
             "finish_reason": r.get("finish") or "",
+            "seconds": round(time.time() - t0, 1),
         }
 
     with open(RUNS_PATH, "a", encoding="utf-8", newline="\n") as fh:

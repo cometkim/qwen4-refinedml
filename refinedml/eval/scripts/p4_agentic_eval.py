@@ -1864,7 +1864,7 @@ def run_task(task, tag, seed, preserve_thinking=True):
         turn_obj = {"role": "assistant", "think": reply["think"], "answer": raw_ans.strip(), "tool_calls": tc}
         conv.append(turn_obj)
         new_turns.append(turn_obj)
-        if not tc:
+        if finish == "loop_abort" or not tc:
             break
         for c in tc:
             tool_out = exec_tool(c)

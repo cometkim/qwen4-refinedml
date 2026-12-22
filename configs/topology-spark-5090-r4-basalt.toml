@@ -132,15 +132,59 @@ priority = 90
 cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites core --tag {tag} --seed 0 --workers {student_workers} --student-api {student_api}"
 
 [[tasks]]
-id = "eval-extra-stress"
-name = "Extra 5 Suites (Euro6/Tool/RPG)"
+id = "eval-euro6"
+name = "Euro6 6-Language Held-Out Suite (162)"
 role = "eval"
 workload = "memory_heavy"
-work_units = 28.0
+work_units = 13.5
 depends_on = ["gate-agentic"]
 requires = ["eval-long"]
 priority = 85
-cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites euro6,toolbatch,translit,rpgbatch,cotstress --tag {tag} --workers {student_workers} --student-api {student_api}"
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites euro6 --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-toolbatch"
+name = "Large-Batch & Multi-Tool Stress (24)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 6.0
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 84
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites toolbatch --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-rpgbatch"
+name = "RPG-Maker Batch & Control-Code Stress (12)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 4.0
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 81
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites rpgbatch --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-translit"
+name = "Transliteration & 20-Lang SFX (48)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 2.5
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 74
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites translit --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-cotstress"
+name = "CoT-Collapse & Rare-Vocab Stress (6)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 2.0
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 74
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites cotstress --tag {tag} --workers {student_workers} --student-api {student_api}"
 
 [[tasks]]
 id = "eval-meme"
@@ -306,7 +350,7 @@ name = "Stop Spark Basalt Server"
 role = "score"
 workload = "io_cpu"
 work_units = 0.2
-depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b"]
+depends_on = ["eval-core-s0", "eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b"]
 requires = ["long-ctx"]
 movable = false
 allow_fail = true
@@ -319,7 +363,7 @@ name = "CPU Unified Scorecard"
 role = "score"
 workload = "io_cpu"
 work_units = 1.5
-depends_on = ["eval-core-s0", "eval-extra-stress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b", "stop-spark-basalt"]
+depends_on = ["eval-core-s0", "eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-code-mmlu", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b", "stop-spark-basalt"]
 requires = ["cpu"]
 preferred_node = "rtx5090"
 movable = false

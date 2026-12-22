@@ -43,6 +43,25 @@ def chat(
     if not url.endswith("/v1"):
         url += "/v1"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        from refinedml.eval.loop_guard import loop_guard_enabled, post_chat_stream
+
+        use_guard = loop_guard_enabled()
+    except Exception:
+        use_guard = False
+        post_chat_stream = None  # type: ignore[assignment]
+    if use_guard and post_chat_stream is not None:
+        try:
+            r = post_chat_stream(url, body, timeout=600.0, tries=3, api_key=api_key, opener=opener)
+            return {
+                "answer": (r.get("answer") or "").strip(),
+                "reasoning": (r.get("think") or "").strip(),
+                "finish": r.get("finish") or "",
+                "completion_tokens": int(r.get("completion_tokens") or 0),
+                "reasoning_tokens": int(r.get("reasoning_tokens") or 0),
+            }
+        except Exception as exc:
+            return {"answer": "", "reasoning": "", "finish": "error", "completion_tokens": 0, "reasoning_tokens": 0, "error": str(exc)}
     last_err = ""
     for _ in range(3):
         try:

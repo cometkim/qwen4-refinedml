@@ -45,6 +45,7 @@ def ask_task(task, tag, seed):
     tools = [WRITE] if task.get("tools") else None
     effort = task["effort"]
     conv, calls, rt, ct, finish = [], 0, 0, 0, None
+    aborted = False
     user_turns = [t for t in task["turns"] if t["role"] == "user"]
     for k, u in enumerate(user_turns):
         conv.append(dict(u))
@@ -59,10 +60,15 @@ def ask_task(task, tag, seed):
                 tc = parse_tool_calls(reply["answer"])
                 reply["answer"] = re.sub(r"<tool_call>.*?</tool_call>", "", reply["answer"], flags=re.S)
             conv.append({"role": "assistant", "think": reply["think"], "answer": reply["answer"].strip(), "tool_calls": tc})
+            if finish == "loop_abort":
+                aborted = True
+                break
             if not tc:
                 break
             for c in tc:
                 conv.append({"role": "tool", "tool_call_id": c["id"], "content": do_write(c) if c["name"] == "Write" else "Unknown tool: %s" % c["name"]})
+        if aborted:
+            break
     return {"id": task["id"], "tag": tag, "kind": task["kind"], "split": task.get("split"), "effort": effort, "turns": conv, "calls": calls,
             "seconds": round(time.time() - t0, 1), "reasoning_tokens": rt, "completion_tokens": ct, "finish": finish, "ok": True}
 
@@ -78,8 +84,18 @@ def main():
     ap.add_argument("--limit", type=int)
     ap.add_argument("--seed-base", type=int, default=0, help="added to every task's seed: another sample of the same tasks under another tag")
     a = ap.parse_args()
+    global SANDBOX
+    stem = os.path.splitext(os.path.basename(a.out))[0]
+    SANDBOX = os.path.join(P4, f"sandbox_{stem}_{os.getpid()}")
     if os.path.isdir(SANDBOX):
         shutil.rmtree(SANDBOX)
+    try:
+        _run_main(a)
+    finally:
+        shutil.rmtree(SANDBOX, ignore_errors=True)
+
+
+def _run_main(a):
     rows = jsonl(a.tasks)
     by = {r["id"]: r for r in rows}
 
