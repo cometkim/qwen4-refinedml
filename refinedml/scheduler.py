@@ -567,6 +567,23 @@ def _upward_ranks(
     return ranks
 
 
+def _child_max_ranks(
+    tasks: dict[str, DagTaskConfig],
+    ranks: dict[str, float],
+) -> dict[str, float]:
+    """Return the maximum upward rank among direct downstream dependents of each task."""
+    children: dict[str, list[str]] = defaultdict(list)
+    for t in tasks.values():
+        for d in t.depends_on:
+            children[d].append(t.id)
+    return {tid: max((ranks[c] for c in children[tid]), default=0.0) for tid in tasks}
+
+
+def _is_node_exclusive(task: DagTaskConfig, nodes: dict[str, NodeProfile]) -> bool:
+    """True when `task` can only run on one active node (or is marked non-movable)."""
+    return (not task.movable) or len(eligible_nodes(task, nodes)) <= 1
+
+
 def compute_schedule(
     cfg: MultiNodeTopologyConfig,
     *,
@@ -587,6 +604,8 @@ def compute_schedule(
     nodes = {n.id: n for n in cfg.nodes}
     tasks = {t.id: t for t in cfg.tasks}
     ranks = _upward_ranks(tasks, nodes, speed_scale, history_medians)
+    child_max = _child_max_ranks(tasks, ranks)
+    node_exclusive = {tid: _is_node_exclusive(tasks[tid], nodes) for tid in tasks}
 
     # Track per-node concurrency lanes only for enabled nodes (historical detached nodes handled safely)
     lanes: dict[str, list[float]] = {n.id: [now_min] * n.max_concurrent for n in cfg.nodes if n.enabled}
@@ -742,7 +761,7 @@ def compute_schedule(
             if not ready:
                 raise ValueError("Unable to resolve DAG dependencies during scheduling.")
             best_tid: str | None = None
-            best_key: tuple[float, float, int, str] | None = None
+            best_key: tuple[float, int, int, float, int, str] | None = None
             best_info: tuple[str, int, float, float, float] | None = None
             for tid in ready:
                 t = tasks[tid]
@@ -753,8 +772,18 @@ def compute_schedule(
                 lane_idx = sim_lanes[chosen_node].index(min(sim_lanes[chosen_node]))
                 start = max(dep_ready, sim_lanes[chosen_node][lane_idx])
                 eft = start + dur
-                # Advance to the earliest moment any node can start any ready task; break ties by upward rank.
-                cand_key = (round(start, 4), -ranks[tid], -t.priority, tid)
+                # Advance to the earliest moment any node can start any ready task. Among tasks ready at the
+                # same timestamp, prioritize deeper downstream fan-out chains first, then node-exclusive tasks
+                # ahead of movable multi-node tasks (keeping movable tasks available for work-stealing by faster
+                # peers), then highest upward rank.
+                cand_key = (
+                    round(start, 4),
+                    -int(child_max[tid] // 1.0),
+                    0 if node_exclusive[tid] else 1,
+                    -ranks[tid],
+                    -t.priority,
+                    tid,
+                )
                 if best_key is None or cand_key < best_key:
                     best_key = cand_key
                     best_tid = tid
@@ -805,17 +834,28 @@ def compute_schedule(
                 return (ms_v, sk_v, non_pref)
 
             best_score = _obj(best_ms, best_skew, best_assign)
-            # Also seed with preferred_node placement when all preferred nodes are eligible
+            # Also seed with preferred_node placement and existing fixed_slots pending placement so
+            # local search is guaranteed never to regress makespan vs keeping the prior placement.
+            extra_seeds: list[dict[str, str]] = []
             pref_seed: dict[str, str] = {}
             for tid in pending_ids:
                 pref_n = tasks[tid].preferred_node
                 elig_ids = {n.id for n in eligible_nodes(tasks[tid], nodes)}
                 pref_seed[tid] = pref_n if (pref_n is not None and pref_n in elig_ids) else best_assign[tid]
-            if pref_seed != best_assign:
-                p_ms, p_sk, p_res = _simulate(pref_seed)
-                p_sc = _obj(p_ms, p_sk, pref_seed)
-                if p_sc < best_score:
-                    best_ms, best_skew, result, best_assign, best_score = p_ms, p_sk, p_res, pref_seed, p_sc
+            extra_seeds.append(pref_seed)
+            if fixed_slots:
+                prev_seed: dict[str, str] = {}
+                for tid in pending_ids:
+                    elig_ids = {n.id for n in eligible_nodes(tasks[tid], nodes)}
+                    prev_n = fixed_slots[tid].node_id if tid in fixed_slots else None
+                    prev_seed[tid] = prev_n if (prev_n is not None and prev_n in elig_ids) else best_assign[tid]
+                extra_seeds.append(prev_seed)
+            for seed in extra_seeds:
+                if seed != best_assign:
+                    p_ms, p_sk, p_res = _simulate(seed)
+                    p_sc = _obj(p_ms, p_sk, seed)
+                    if p_sc < best_score:
+                        best_ms, best_skew, result, best_assign, best_score = p_ms, p_sk, p_res, seed, p_sc
 
             for _ in range(3):
                 improved = False
@@ -1149,7 +1189,11 @@ def rebalance_schedule(
         if os_ and os_.status == "pending" and os_.node_id != ns.node_id:
             migrations.append(f"{tid}: {os_.node_id} -> {ns.node_id} (end {os_.end_min:.1f}m -> {ns.end_min:.1f}m)")
 
-    ev_reason = reason if reason in ("drift", "topology_change", "node_offline", "manual") else "manual"
+    ev_reason = (
+        reason
+        if reason in ("drift", "work_steal", "peer_overrun", "topology_change", "node_offline", "manual")
+        else "manual"
+    )
     ev = RebalanceEvent(
         at_utc=_utc_now(),
         trigger_task=ev_trigger,
@@ -1174,6 +1218,176 @@ def rebalance_schedule(
         }
     )
     return updated, ev
+
+
+def maybe_rebalance_after_completion(
+    cfg: MultiNodeTopologyConfig,
+    state: ScheduleRunState,
+    *,
+    trigger_task: str,
+    actual_min: float,
+    now_min: float,
+    history_medians: dict[tuple[str, str], float] | None = None,
+    auto_rebalance: bool = True,
+) -> tuple[ScheduleRunState, RebalanceEvent | None]:
+    """Update EWMA scales after `trigger_task` finishes and rebalance pending tasks whenever beneficial.
+
+    Triggers live HEFT migration on:
+      1. Classic single-task drift (`abs(drift_pct) >= rebalance_drift_pct` and `abs(delta) >= rebalance_min_delta_min`),
+      2. Active peer overrun (`now_min > running_slot.end_min + 0.5`) or cumulative multi-task drift whenever
+         migrating pending tasks strictly reduces makespan by at least `min(1.0, rebalance_min_delta_min)` min.
+    When migration is disabled or does not meaningfully improve makespan, preserves pending node assignments
+    while still rolling pending planned windows forward with updated EWMA scales.
+    """
+    if not any(s.status == "pending" for s in state.slots):
+        return state, None
+
+    slot_map = {s.task_id: s for s in state.slots}
+    sl = slot_map.get(trigger_task)
+    if sl is None:
+        return state, None
+
+    orig_est = max(0.1, sl.est_min)
+    drift_pct = round(100.0 * ((actual_min / orig_est) - 1.0), 1)
+
+    scales = dict(state.node_speed_scale)
+    wl_scales = dict(state.node_workload_scale)
+    _update_ewma_speed_scales(
+        scales,
+        wl_scales,
+        sl.node_id,
+        sl.workload,
+        orig_est,
+        actual_min,
+        role=sl.role,
+    )
+    combined = {**scales, **wl_scales}
+    fixed_map = {s.task_id: s for s in state.slots}
+    keep_slots, keep_ms = compute_schedule(
+        cfg,
+        optimize=False,
+        speed_scale=combined,
+        history_medians=history_medians,
+        fixed_slots=fixed_map,
+        now_min=now_min,
+        preserve_pending_nodes=True,
+    )
+    keep_state = state.model_copy(
+        update={
+            "updated_utc": _utc_now(),
+            "node_speed_scale": scales,
+            "node_workload_scale": wl_scales,
+            "slots": keep_slots,
+            "makespan_min": keep_ms,
+        }
+    )
+    if not auto_rebalance:
+        return keep_state, None
+
+    drift_triggered = (
+        abs(drift_pct) / 100.0 >= cfg.topology.rebalance_drift_pct
+        and abs(actual_min - orig_est) >= cfg.topology.rebalance_min_delta_min
+    )
+    peer_overrun = any(s.status == "running" and now_min > s.end_min + 0.5 for s in state.slots)
+    reason = "drift" if drift_triggered else ("peer_overrun" if peer_overrun else "drift")
+
+    cand_state, cand_ev = rebalance_schedule(
+        cfg,
+        state,
+        trigger_task=trigger_task,
+        actual_min=actual_min,
+        now_min=now_min,
+        history_medians=history_medians,
+        reason=reason,
+    )
+    min_improve = min(1.0, cfg.topology.rebalance_min_delta_min) if cfg.topology.rebalance_min_delta_min > 0 else 0.5
+    saved_vs_keep = keep_ms - cand_ev.new_makespan_min
+    if drift_triggered or (cand_ev.migrations and saved_vs_keep >= min_improve):
+        if not drift_triggered:
+            cand_ev = cand_ev.model_copy(update={"old_makespan_min": keep_ms})
+            cand_state = cand_state.model_copy(
+                update={"rebalance_events": [*cand_state.rebalance_events[:-1], cand_ev]}
+            )
+        return cand_state, cand_ev
+    return keep_state, None
+
+
+def select_work_steal_candidate(
+    cfg: MultiNodeTopologyConfig,
+    state: ScheduleRunState,
+    *,
+    idle_node_id: str,
+    done_ids: set[str],
+    active_by_node: dict[str, int],
+    now_min: float,
+    speed_scale: dict[str, float] | None = None,
+    history_medians: dict[tuple[str, str], float] | None = None,
+    min_gain_min: float = 0.25,
+) -> tuple[ScheduledSlot, float, float, float] | None:
+    """Pick the best movable dependency-ready pending task for an idle node to steal from a busy/offline peer.
+
+    Returns `(slot, est_on_idle, eft_on_idle, eft_on_other)` only when running `slot` right now on `idle_node_id`
+    finishes strictly earlier (by at least `min_gain_min`) than waiting for its currently assigned node.
+    This prevents slow nodes from sabotaging short tasks queued on an almost-free fast GPU while allowing idle
+    fast GPUs (or idle slow GPUs facing a large fast-GPU backlog) to eliminate stranded idle gaps.
+    """
+    nodes = {n.id: n for n in cfg.nodes}
+    if idle_node_id not in nodes or not nodes[idle_node_id].enabled:
+        return None
+    idle_node = nodes[idle_node_id]
+    if active_by_node.get(idle_node_id, 0) >= idle_node.max_concurrent:
+        return None
+
+    tasks = {t.id: t for t in cfg.tasks}
+    ranks = _upward_ranks(tasks, nodes, speed_scale, history_medians)
+    child_max = _child_max_ranks(tasks, ranks)
+
+    best_key: tuple[int, float, float, str] | None = None
+    best_res: tuple[ScheduledSlot, float, float, float] | None = None
+    for sl in state.slots:
+        if sl.status != "pending" or sl.node_id == idle_node_id:
+            continue
+        t = tasks.get(sl.task_id)
+        if t is None or not t.movable:
+            continue
+        if not all(d in done_ids for d in t.depends_on):
+            continue
+        if idle_node_id not in {n.id for n in eligible_nodes(t, nodes)}:
+            continue
+
+        other_nid = sl.node_id
+        other_enabled = other_nid in nodes and nodes[other_nid].enabled
+        if other_enabled and active_by_node.get(other_nid, 0) < nodes[other_nid].max_concurrent:
+            # Peer is also idle right now; only steal if `idle_node_id` itself is strictly faster.
+            other_free_at = now_min
+        elif other_enabled:
+            running_ends = [
+                max(now_min + 0.5, s.end_min)
+                for s in state.slots
+                if s.status == "running" and s.node_id == other_nid
+            ]
+            other_free_at = min(running_ends) if running_ends else (now_min + 0.5)
+        else:
+            other_free_at = float("inf")
+
+        est_idle = estimate_duration_min(t, idle_node, nodes, speed_scale, history_medians)
+        eft_idle = round(now_min + est_idle, 2)
+        if not other_enabled:
+            eft_other = float("inf")
+            gain = float("inf")
+        else:
+            est_other = estimate_duration_min(t, nodes[other_nid], nodes, speed_scale, history_medians)
+            other_start = max(other_free_at, sl.start_min)
+            eft_other = round(other_start + est_other, 2)
+            gain = eft_other - eft_idle
+
+        if gain < min_gain_min:
+            continue
+        cand_key = (-int(child_max[t.id] // 1.0), -gain, -ranks[t.id], t.id)
+        if best_key is None or cand_key < best_key:
+            best_key = cand_key
+            best_res = (sl, est_idle, eft_idle, eft_other)
+    return best_res
 
 
 # ---------------------------------------------------------------------------
@@ -1887,19 +2101,12 @@ def run(
 
                     slot_map = {s.task_id: s for s in state.slots}
                     done_ids = {s.task_id for s in state.slots if s.status in ("done", "skipped")}
-                    pending = [
-                        s for s in sorted(state.slots, key=lambda x: (x.start_min, x.task_id)) if s.status == "pending"
-                    ]
+                    combined_scales = {**state.node_speed_scale, **state.node_workload_scale}
+                    live_ranks = _upward_ranks(tasks, nodes, combined_scales, hist)
+                    live_child_max = _child_max_ranks(tasks, live_ranks)
 
-                    for sl in pending:
-                        t = tasks[sl.task_id]
-                        if not all(d in done_ids for d in t.depends_on):
-                            continue
-                        if sl.node_id not in nodes or not nodes[sl.node_id].enabled:
-                            continue
-                        if active_by_node[sl.node_id] >= nodes[sl.node_id].max_concurrent:
-                            continue
-                        now_start = round(max(0.0, (time.time() - t_wall0) / 60.0), 2)
+                    def _dispatch_slot(sl: ScheduledSlot, target_node: str, now_start: float) -> None:
+                        sl.node_id = target_node
                         sl.status = "running"
                         sl.started_at = _utc_now()
                         sl.start_min = now_start
@@ -1914,6 +2121,101 @@ def run(
                             meter_thread.current_task_id = sl.task_id
                         fut = pool.submit(_exec_worker, sl.task_id, sl.node_id)
                         futures[fut] = sl.task_id
+
+                    # Pass 1: dispatch ready tasks on their assigned nodes, preferring deeper downstream chains
+                    # and running node-exclusive tasks before movable tasks so movable work stays stealable.
+                    pending = sorted(
+                        (s for s in state.slots if s.status == "pending"),
+                        key=lambda x: (
+                            -int(live_child_max[x.task_id] // 1.0),
+                            0 if _is_node_exclusive(tasks[x.task_id], nodes) else 1,
+                            x.start_min,
+                            -live_ranks[x.task_id],
+                            x.task_id,
+                        ),
+                    )
+                    for sl in pending:
+                        t = tasks[sl.task_id]
+                        if not all(d in done_ids for d in t.depends_on):
+                            continue
+                        if sl.node_id not in nodes or not nodes[sl.node_id].enabled:
+                            continue
+                        if active_by_node[sl.node_id] >= nodes[sl.node_id].max_concurrent:
+                            continue
+                        now_start = round(max(0.0, (time.time() - t_wall0) / 60.0), 2)
+                        _dispatch_slot(sl, sl.node_id, now_start)
+
+                    # Pass 2: work-stealing for any enabled node that is STILL idle while another busy/offline
+                    # node holds a movable, dependency-ready pending task that finishes earlier on the idle node.
+                    if auto_rebalance and not dry_run:
+                        while True:
+                            idle_nodes = sorted(
+                                (
+                                    n.id
+                                    for n in cfg.nodes
+                                    if n.enabled and active_by_node[n.id] < n.max_concurrent
+                                ),
+                                key=lambda nid: (-(nodes[nid].compute_speed + nodes[nid].memory_path_speed), nid),
+                            )
+                            stole_any = False
+                            for idle_nid in idle_nodes:
+                                now_start = round(max(0.0, (time.time() - t_wall0) / 60.0), 2)
+                                cand = select_work_steal_candidate(
+                                    cfg,
+                                    state,
+                                    idle_node_id=idle_nid,
+                                    done_ids=done_ids,
+                                    active_by_node=active_by_node,
+                                    now_min=now_start,
+                                    speed_scale=combined_scales,
+                                    history_medians=hist,
+                                )
+                                if cand is None:
+                                    continue
+                                steal_sl, new_est, eft_idle, eft_other = cand
+                                old_node = steal_sl.node_id
+                                old_est = max(0.1, steal_sl.est_min)
+                                old_ms = state.makespan_min
+                                steal_sl.est_min = new_est
+                                _dispatch_slot(steal_sl, idle_nid, now_start)
+                                # Roll remaining pending slots forward so makespan & dashboard stay in sync.
+                                if any(x.status == "pending" for x in state.slots):
+                                    fixed_after = {s.task_id: s for s in state.slots}
+                                    new_slots, new_ms = compute_schedule(
+                                        cfg,
+                                        optimize=False,
+                                        speed_scale=combined_scales,
+                                        history_medians=hist,
+                                        fixed_slots=fixed_after,
+                                        now_min=now_start,
+                                        preserve_pending_nodes=True,
+                                    )
+                                    state.slots = new_slots
+                                    state.makespan_min = new_ms
+                                else:
+                                    new_ms = round(max((s.end_min for s in state.slots), default=old_ms), 2)
+                                    state.makespan_min = new_ms
+                                other_lbl = "offline" if eft_other == float("inf") else f"{eft_other:.1f}m"
+                                mig = f"{steal_sl.task_id}: {old_node} -> {idle_nid} (end {other_lbl} -> {eft_idle:.1f}m)"
+                                state.rebalance_events.append(
+                                    RebalanceEvent(
+                                        at_utc=_utc_now(),
+                                        trigger_task=steal_sl.task_id,
+                                        reason="work_steal",
+                                        est_min=round(old_est, 2),
+                                        actual_min=round(new_est, 2),
+                                        drift_pct=round(100.0 * ((new_est / old_est) - 1.0), 1),
+                                        migrations=[mig],
+                                        old_makespan_min=old_ms,
+                                        new_makespan_min=state.makespan_min,
+                                    )
+                                )
+                                typer.echo(
+                                    f"[work-steal] Makespan {old_ms:.1f}m -> {state.makespan_min:.1f}m | MOVED: {mig}"
+                                )
+                                stole_any = True
+                            if not stole_any:
+                                break
 
                     sp.write_text(state.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
 
@@ -1976,54 +2278,24 @@ def run(
                             )
                             now_elapsed = (time.time() - t_wall0) / 60.0
                             hist = _load_history_medians(topology_name=cfg.topology.name)
-                            need_rebal = (
-                                auto_rebalance
-                                and not dry_run
-                                and (
-                                    abs(drift_pct) / 100.0 >= cfg.topology.rebalance_drift_pct
-                                    and abs(actual_min - est_min) >= cfg.topology.rebalance_min_delta_min
-                                )
-                            )
-                            if need_rebal and any(x.status == "pending" for x in state.slots):
-                                state, ev = rebalance_schedule(
+                            if not dry_run and any(x.status == "pending" for x in state.slots):
+                                state, ev = maybe_rebalance_after_completion(
                                     cfg,
                                     state,
                                     trigger_task=tid,
                                     actual_min=actual_min,
                                     now_min=now_elapsed,
                                     history_medians=hist,
+                                    auto_rebalance=auto_rebalance,
                                 )
-                                typer.echo(
-                                    f"[auto-rebalance] Makespan {ev.old_makespan_min:.1f}m -> {ev.new_makespan_min:.1f}m | "
-                                    f"migrations={len(ev.migrations)}"
-                                )
-                                for m in ev.migrations:
-                                    typer.echo(f"  MOVED: {m}")
-                            elif not dry_run and any(x.status == "pending" for x in state.slots):
-                                # Even when drift is below migration threshold, continuously recalibrate empirical
-                                # node/workload speed scales and roll pending tasks' planned windows forward in-place.
-                                _update_ewma_speed_scales(
-                                    state.node_speed_scale,
-                                    state.node_workload_scale,
-                                    sl.node_id,
-                                    sl.workload,
-                                    est_min,
-                                    actual_min,
-                                    role=sl.role,
-                                )
-                                combined = {**state.node_speed_scale, **state.node_workload_scale}
-                                fixed_map = {s.task_id: s for s in state.slots}
-                                new_slots, new_ms = compute_schedule(
-                                    cfg,
-                                    optimize=False,
-                                    speed_scale=combined,
-                                    history_medians=hist,
-                                    fixed_slots=fixed_map,
-                                    now_min=now_elapsed,
-                                    preserve_pending_nodes=True,
-                                )
-                                state.slots = new_slots
-                                state.makespan_min = new_ms
+                                if ev is not None:
+                                    typer.echo(
+                                        f"[auto-rebalance:{ev.reason}] Makespan "
+                                        f"{ev.old_makespan_min:.1f}m -> {ev.new_makespan_min:.1f}m | "
+                                        f"migrations={len(ev.migrations)}"
+                                    )
+                                    for m in ev.migrations:
+                                        typer.echo(f"  MOVED: {m}")
                         state.updated_utc = _utc_now()
                         sp.write_text(state.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
                     # Lossless result collection: whenever a remote SSH eval/gate/teacher task completes (including

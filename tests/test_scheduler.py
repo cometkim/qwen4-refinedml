@@ -1179,6 +1179,325 @@ def test_overlay_running_task_preserves_one_time_startup_overhead() -> None:
     assert es["live_delta_min"] < 8.0
 
 
+def test_rebalance_schedule_never_spins_with_skipped_zero_and_overrun_tasks() -> None:
+    """`rebalance_schedule` must terminate quickly without spinning even with multiple skipped/0m/overrunning slots."""
+    import time
+
+    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4-basalt.toml")
+    slots, ms = compute_schedule(cfg, optimize=True)
+    state = ScheduleRunState(
+        run_name="r4-nospin",
+        topology_name=cfg.topology.name,
+        tag="r4nospin",
+        created_utc="2026-12-22T08:00:00Z",
+        updated_utc="2026-12-22T09:00:00Z",
+        node_speed_scale={"spark": 1.0, "rtx5090": 1.0},
+        slots=slots,
+        makespan_min=ms,
+        initial_makespan_min=ms,
+        status="running",
+    )
+    apply_skip_tasks(state, ["data-verify", "train-s1", "diag-loop-64k"])
+    for s in state.slots:
+        if s.task_id == "gate-agentic":
+            s.status = "done"
+            s.start_min = 0.0
+            s.end_min = 4.0
+            s.actual_min = 4.0
+        elif s.task_id == "eval-core-s0":
+            s.status = "running"
+            s.node_id = "rtx5090"
+            s.start_min = 4.0
+            s.end_min = 20.0
+        elif s.task_id == "eval-meme":
+            s.status = "running"
+            s.node_id = "spark"
+            s.start_min = 4.0
+            s.end_min = 14.0
+    t0 = time.monotonic()
+    updated, ev = rebalance_schedule(
+        cfg, state, trigger_task="eval-core-s0", actual_min=35.0, now_min=39.0
+    )
+    elapsed_s = time.monotonic() - t0
+    assert elapsed_s < 2.0, f"rebalance_schedule took too long: {elapsed_s:.2f}s"
+    assert updated.makespan_min > 0.0
+    assert ev.trigger_task == "eval-core-s0"
+
+
+def test_node_exclusive_task_dispatched_before_movable_leaf_on_same_node() -> None:
+    """Once fan-out parents (`eval-meme`, `diag-loop-64k`) finish on Spark, Spark-exclusive `gate-agentic-70k`
+    must schedule ahead of movable leaf evals on Spark so fast peers can steal movable leaf evals."""
+    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4-basalt.toml")
+    slots, _ = compute_schedule(cfg, optimize=True)
+    spark_slots = sorted((s for s in slots if s.node_id == "spark"), key=lambda x: x.start_min)
+    g70 = next(s for s in spark_slots if s.task_id == "gate-agentic-70k")
+    diag = next(s for s in spark_slots if s.task_id == "diag-loop-64k")
+    # Pin a movable leaf (`eval-insttrans-b`) alongside `gate-agentic-70k` on Spark after `diag-loop-64k` finishes.
+    fixed = {
+        s.task_id: s.model_copy(
+            update={"status": "done", "start_min": 0.0, "end_min": min(s.end_min, 100.0)}
+        )
+        for s in slots
+        if s.task_id in ("data-verify", "train-s1", "gate-agentic", "diag-loop-64k", "eval-core-s0", "eval-meme")
+    }
+    forced_slots, _ = compute_schedule(cfg, optimize=False, fixed_slots=fixed, now_min=100.0)
+    # Also verify in the real HEFT schedule that `gate-agentic-70k` runs ahead of any movable leaf eval
+    # dispatched on Spark after `diag-loop-64k` completes.
+    tasks_by_id = {t.id: t for t in cfg.tasks}
+    spark_leaves_after_diag = [
+        s
+        for s in spark_slots
+        if s.task_id not in ("gate-agentic-70k", "stop-spark-basalt", "eval-meme", "eval-core-s0", "gate-agentic")
+        and tasks_by_id[s.task_id].movable
+        and s.start_min >= diag.end_min - 0.05
+    ]
+    for ml in spark_leaves_after_diag:
+        assert ml.start_min >= g70.end_min - 0.05, (
+            f"movable leaf `{ml.task_id}` ({ml.start_min}) ran ahead of Spark-exclusive `gate-agentic-70k` ({g70.start_min}->{g70.end_min})"
+        )
+    # In `forced_slots` (where Spark receives multiple ready leaf evals at t=100), `gate-agentic-70k` MUST run first on Spark!
+    spark_pending = sorted((s for s in forced_slots if s.node_id == "spark" and s.status == "pending"), key=lambda x: x.start_min)
+    assert spark_pending and spark_pending[0].task_id == "gate-agentic-70k"
+
+
+def test_idle_work_steal_moves_task_to_fast_idle_node_and_blocks_bad_slow_steal() -> None:
+    """Idle fast node steals movable ready task from busy slow node; idle slow node refuses to sabotage a short fast-node task."""
+    from refinedml.scheduler import select_work_steal_candidate
+
+    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
+    slots, ms = compute_schedule(cfg, optimize=True)
+    done_ids = {
+        "data-verify", "train-s1", "gate-agentic", "diag-loop-64k", "eval-core-s0",
+        "eval-pfgen-a", "eval-pfgen-b", "eval-meme", "eval-extra-stress", "teacher-meme-a",
+        "eval-sandglass", "eval-code-mmlu", "eval-insttrans-a", "eval-jaclean-pp15",
+        "teacher-eye", "eval-jaclean-pp0", "teacher-judge", "eval-qe",
+    }
+    for s in slots:
+        if s.task_id in done_ids:
+            s.status = "done"
+        elif s.task_id == "teacher-meme-b":
+            s.status = "running"
+            s.node_id = "spark"
+            s.start_min = 112.9
+            s.end_min = 161.1
+        elif s.task_id == "eval-insttrans-b":
+            s.status = "pending"
+            s.node_id = "spark"
+            s.start_min = 161.1
+            s.end_min = 179.9
+        elif s.task_id == "gate-agentic-70k":
+            s.status = "pending"
+            s.node_id = "spark"
+            s.start_min = 179.9
+            s.end_min = 185.0
+    state = ScheduleRunState(
+        run_name="r4a2-steal",
+        topology_name=cfg.topology.name,
+        tag="r4a20",
+        created_utc="2026-12-22T08:00:00Z",
+        updated_utc="2026-12-22T10:35:00Z",
+        node_speed_scale={"spark": 1.0, "rtx5090": 1.0},
+        slots=slots,
+        makespan_min=ms,
+        status="running",
+    )
+
+    # Case A: Fast rtx5090 is idle while spark is busy -> MUST steal eval-insttrans-b (5m vs 19m+)!
+    cand = select_work_steal_candidate(
+        cfg, state, idle_node_id="rtx5090", done_ids=done_ids, active_by_node={"spark": 1, "rtx5090": 0}, now_min=158.0
+    )
+    assert cand is not None
+    steal_sl, _est_idle, eft_idle, eft_other = cand
+    assert steal_sl.task_id == "eval-insttrans-b"
+    assert eft_idle < eft_other - 10.0
+
+    # Case B: Once eval-insttrans-b is done, Spark-only gate-agentic-70k MUST NEVER be stolen by rtx5090!
+    steal_sl.status = "done"
+    done_ids_b = done_ids | {"eval-insttrans-b"}
+    cand_b = select_work_steal_candidate(
+        cfg, state, idle_node_id="rtx5090", done_ids=done_ids_b, active_by_node={"spark": 1, "rtx5090": 0}, now_min=158.0
+    )
+    assert cand_b is None
+
+    # Case C: Anti-sabotage — slow spark is idle while rtx5090 has only 2m left before running eval-insttrans-b (5m):
+    # spark (18.8m) MUST NOT steal a task that rtx5090 finishes in 2m + 5m = 7m!
+    for s in state.slots:
+        if s.task_id == "teacher-meme-b":
+            s.status = "done"
+        elif s.task_id == "teacher-judge":
+            s.status = "running"
+            s.node_id = "rtx5090"
+            s.start_min = 160.0
+            s.end_min = 162.0
+        elif s.task_id == "eval-insttrans-b":
+            s.status = "pending"
+            s.node_id = "rtx5090"
+            s.start_min = 162.0
+            s.end_min = 167.0
+    done_ids_c = (done_ids - {"teacher-judge"}) | {"teacher-meme-b"}
+    cand_c = select_work_steal_candidate(
+        cfg, state, idle_node_id="spark", done_ids=done_ids_c, active_by_node={"spark": 0, "rtx5090": 1}, now_min=160.0
+    )
+    assert cand_c is None
+
+
+def test_maybe_rebalance_after_completion_triggers_on_peer_overrun_without_local_drift() -> None:
+    """Even when the just-finished 5090 task has small drift (<2m), an overrunning peer (`teacher-meme-b` on spark)
+    must trigger `peer_overrun` rebalancing to move pending `eval-insttrans-b` from spark to rtx5090."""
+    from refinedml.scheduler import maybe_rebalance_after_completion
+
+    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
+    slots, _ms = compute_schedule(cfg, optimize=True)
+    done_ids = {
+        "data-verify", "train-s1", "gate-agentic", "diag-loop-64k", "eval-core-s0",
+        "eval-pfgen-a", "eval-pfgen-b", "eval-meme", "eval-extra-stress", "teacher-meme-a",
+        "eval-sandglass", "eval-code-mmlu", "eval-insttrans-a", "eval-jaclean-pp15", "teacher-eye",
+    }
+    for s in slots:
+        if s.task_id in done_ids:
+            s.status = "done"
+            s.end_min = min(s.end_min, 157.80)
+            s.start_min = min(s.start_min, s.end_min)
+        elif s.task_id == "teacher-meme-b":
+            s.status = "running"
+            s.node_id = "spark"
+            s.start_min = 112.86
+            s.est_min = 38.59
+            s.end_min = 151.45  # Actively overrunning by >11 min at now=162.66!
+        elif s.task_id == "eval-jaclean-pp0":
+            s.status = "done"
+            s.node_id = "rtx5090"
+            s.start_min = 157.80
+            s.est_min = 4.00
+            s.actual_min = 4.86  # Delta 0.86m < 2.0m rebalance_min_delta_min!
+            s.end_min = 162.66
+        elif s.task_id == "eval-insttrans-b":
+            s.status = "pending"
+            s.node_id = "spark"
+            s.start_min = 162.66
+            s.end_min = 181.42
+        elif s.task_id == "gate-agentic-70k":
+            s.status = "pending"
+            s.node_id = "spark"
+            s.start_min = 181.42
+            s.end_min = 186.57
+        elif s.task_id == "teacher-judge":
+            s.status = "pending"
+            s.node_id = "rtx5090"
+            s.start_min = 162.66
+            s.end_min = 164.86
+        elif s.task_id == "eval-qe":
+            s.status = "pending"
+            s.node_id = "rtx5090"
+            s.start_min = 164.86
+            s.end_min = 167.86
+
+    state = ScheduleRunState(
+        run_name="r4a2-overrun",
+        topology_name=cfg.topology.name,
+        tag="r4a20",
+        created_utc="2026-12-22T08:00:00Z",
+        updated_utc="2026-12-22T10:42:00Z",
+        node_speed_scale={"spark": 1.0, "rtx5090": 1.0},
+        slots=slots,
+        makespan_min=188.0,
+        status="running",
+    )
+    updated, ev = maybe_rebalance_after_completion(
+        cfg,
+        state,
+        trigger_task="eval-jaclean-pp0",
+        actual_min=4.86,
+        now_min=162.66,
+        auto_rebalance=True,
+    )
+    assert ev is not None
+    assert ev.reason == "peer_overrun"
+    assert any("eval-insttrans-b: spark -> rtx5090" in m for m in ev.migrations)
+    assert ev.new_makespan_min < ev.old_makespan_min - 8.0
+    ib = next(s for s in updated.slots if s.task_id == "eval-insttrans-b")
+    assert ib.node_id == "rtx5090"
+
+
+def test_overlay_never_fakes_pending_score_summary_or_ancestors_done_in_live_scheduler_run() -> None:
+    """In a scheduler-managed live run, a stale `scorecard-<tag>.done` artifact must NEVER mark pending
+    `score-summary`, `gate-agentic-70k`, or `stop-spark-basalt` as `done`, nor yank NOW into the future."""
+    from datetime import datetime, timedelta
+
+    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
+    base_slots, base_ms = compute_schedule(cfg, optimize=True)
+    now = datetime.utcnow()
+    run_start = (now - timedelta(minutes=170.5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ib_start = (now - timedelta(minutes=9.16)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    done_ids = {
+        "data-verify", "train-s1", "gate-agentic", "diag-loop-64k", "eval-core-s0",
+        "eval-pfgen-a", "eval-pfgen-b", "eval-meme", "eval-extra-stress", "teacher-meme-a",
+        "teacher-meme-b", "eval-sandglass", "eval-code-mmlu", "eval-insttrans-a",
+        "eval-jaclean-pp15", "teacher-eye", "eval-jaclean-pp0", "teacher-judge", "eval-qe",
+    }
+    for s in base_slots:
+        if s.task_id in done_ids:
+            s.status = "done"
+            s.progress_pct = 100.0
+            s.started_at = run_start
+            s.end_min = min(s.end_min, 167.46)
+        elif s.task_id == "eval-insttrans-b":
+            s.status = "running"
+            s.node_id = s.planned_node_id = "spark"
+            s.start_min = s.planned_start_min = 161.34
+            s.est_min = 18.76
+            s.end_min = s.planned_end_min = 180.10
+            s.started_at = ib_start
+        else:
+            s.status = "pending"
+
+    ev_prog = {
+        "eval-insttrans-b": {"status": "running", "progress_pct": 33.0, "done": 99, "total": 300},
+        "score-summary": {"status": "done", "progress_pct": 100.0, "done": 1, "total": 1, "elapsed_min": 1.4},
+    }
+    over_slots, _, _, now_min, eff_status = overlay_live_telemetry_on_schedule(
+        cfg, base_slots, base_ms, [], eval_progress=ev_prog, run_started_utc=run_start
+    )
+    by_id = {s["task_id"]: s for s in over_slots}
+    assert eff_status == "running"
+    assert by_id["eval-insttrans-b"]["status"] == "running"
+    assert by_id["gate-agentic-70k"]["status"] == "pending"
+    assert by_id["stop-spark-basalt"]["status"] == "pending"
+    assert by_id["score-summary"]["status"] == "pending"
+    # NOW must stay anchored to true wall-clock (~170.5m), NEVER yanked to fake score-summary end (186.8m)!
+    assert now_min is not None and 169.0 <= now_min <= 172.0
+    # Running eval-insttrans-b (9.16m / 33% ~= 27.8m) must project well past now_min with zero overlap on gate-agentic-70k!
+    assert by_id["eval-insttrans-b"]["end_min"] > 184.0
+    assert by_id["gate-agentic-70k"]["start_min"] >= by_id["eval-insttrans-b"]["end_min"] - 0.1
+    assert by_id["score-summary"]["start_min"] >= by_id["gate-agentic-70k"]["end_min"] - 0.1
+
+
+def test_detect_eval_progress_reads_insttrans_shards_and_gates_score_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`detect_eval_progress` must track `pred.<tag>-nd.s1of2/s2of2.jsonl` shards and refuse to emit `score-summary`
+    as done while `eval-insttrans-b` is still partial even when `scorecard-<tag>.done` exists."""
+    from refinedml.dashboard import detect_eval_progress
+
+    runs_dir = tmp_path / "runs"
+    ev_dir = runs_dir / "eval"
+    ib_it = runs_dir / "ibench" / "insttrans"
+    ib_it.mkdir(parents=True)
+    ev_dir.mkdir(parents=True)
+    tag = "tsh0"
+    (ib_it / f"pred.{tag}-nd.s1of2.jsonl").write_text("\n".join("{}" for _ in range(300)) + "\n", encoding="utf-8")
+    (ib_it / f"pred.{tag}-nd.s2of2.jsonl").write_text("\n".join("{}" for _ in range(99)) + "\n", encoding="utf-8")
+    (ev_dir / f"scorecard-{tag}.done").write_text("ok\n", encoding="utf-8")
+
+    monkeypatch.setattr("refinedml.dashboard.resolve_path", lambda p: tmp_path / p)
+    prog = detect_eval_progress(tag)
+    assert prog["eval-insttrans-a"]["status"] == "done"
+    assert prog["eval-insttrans-a"]["done"] == 300
+    assert prog["eval-insttrans-b"]["status"] == "running"
+    assert prog["eval-insttrans-b"]["done"] == 99
+    assert prog["eval-insttrans-b"]["progress_pct"] == pytest.approx(33.0, abs=0.2)
+    assert "score-summary" not in prog
+
+
+
 
 
 

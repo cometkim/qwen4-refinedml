@@ -1577,31 +1577,38 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
     ib_counts = []
     ib_tot = 0
     ib_n: dict[str, int] = {}
+
+    def _count_nonempty_lines(path: Path, cap: int) -> int:
+        if not path.is_file():
+            return 0
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                return min(cap, sum(1 for ln in fh if ln.strip()))
+        except OSError:
+            return 0
+
     for bname, target_n in (("insttrans", 600), ("meme", 1200), ("sandglass", 3600)):
-        pf = ib_dir / bname / f"pred.{nd_tag}.jsonl"
-        cnt = 0
-        if pf.is_file():
-            try:
-                with pf.open("r", encoding="utf-8", errors="replace") as fh:
-                    cnt = min(target_n, sum(1 for ln in fh if ln.strip()))
-            except OSError:
-                cnt = 0
+        cnt = _count_nonempty_lines(ib_dir / bname / f"pred.{nd_tag}.jsonl", target_n)
         ib_n[bname] = cnt
-        ib_tot += cnt
-        ib_counts.append(f"{bname[:2]}:{cnt}")
+    it_s1 = _count_nonempty_lines(ib_dir / "insttrans" / f"pred.{nd_tag}.s1of2.jsonl", 300)
+    it_s2 = _count_nonempty_lines(ib_dir / "insttrans" / f"pred.{nd_tag}.s2of2.jsonl", 300)
+    ia_cnt = max(min(ib_n["insttrans"], 300), it_s1)
+    ib_cnt = max(max(0, min(300, ib_n["insttrans"] - 300)), it_s2)
+    ib_n["insttrans"] = max(ib_n["insttrans"], ia_cnt + ib_cnt)
+    for bname in ("insttrans", "meme", "sandglass"):
+        ib_tot += ib_n[bname]
+        ib_counts.append(f"{bname[:2]}:{ib_n[bname]}")
     if ib_tot > 0:
         out["eval-ibench"] = _entry(ib_tot, 5400, " ".join(ib_counts))
-        # the r2 topology splits the bench into per-task steps (eval-meme, eval-sandglass, eval-insttrans-a/b)
+        # the r2+ topologies split the bench into per-task steps (eval-meme, eval-sandglass, eval-insttrans-a/b)
         if ib_n.get("meme", 0) > 0:
             out["eval-meme"] = _entry(ib_n["meme"], 1200, f"meme:{ib_n['meme']}/1200")
         if ib_n.get("sandglass", 0) > 0:
             out["eval-sandglass"] = _entry(ib_n["sandglass"], 3600, f"sandglass:{ib_n['sandglass']}/3600")
-        if ib_n.get("insttrans", 0) > 0:
-            ia = min(ib_n["insttrans"], 300)
-            ib = max(0, min(300, ib_n["insttrans"] - 300))
-            out["eval-insttrans-a"] = _entry(ia, 300, f"insttrans-a:{ia}/300")
-            if ib > 0:
-                out["eval-insttrans-b"] = _entry(ib, 300, f"insttrans-b:{ib}/300")
+        if ia_cnt > 0:
+            out["eval-insttrans-a"] = _entry(ia_cnt, 300, f"insttrans-a:{ia_cnt}/300")
+        if ib_cnt > 0:
+            out["eval-insttrans-b"] = _entry(ib_cnt, 300, f"insttrans-b:{ib_cnt}/300")
 
     qe_n = _count_jsonl_tag(ev_dir / "qe.jsonl", tag)
     if qe_n > 0:
@@ -1684,10 +1691,15 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
     code_ok = (out.get("eval-code-mmlu") or {}).get("status") == "done" or all(
         (out.get(k) or {}).get("status") == "done" for k in ("eval-humaneval", "eval-mmlu", "eval-gsm8k")
     )
+    ibench_ok = (out.get("eval-ibench") or {}).get("status") == "done" or all(
+        (out.get(k) or {}).get("status") == "done"
+        for k in ("eval-meme", "eval-sandglass", "eval-insttrans-a", "eval-insttrans-b")
+    )
     upstream_done = (
         teacher_ok
         and extra_ok
         and code_ok
+        and ibench_ok
         and all(
             (out.get(k) or {}).get("status") == "done"
             for k in (
@@ -1696,6 +1708,7 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
                 "eval-pfgen-b",
                 "eval-jaclean-pp15",
                 "eval-jaclean-pp0",
+                "eval-qe",
             )
         )
     )
@@ -1747,6 +1760,8 @@ def detect_remote_eval_progress(
             f"echo meme_ja_done $([ -f runs/ibench/meme/judge.{nd}/_s1of2/eval_summary.json ] && echo 1 || echo 0); "
             f"echo meme_jb_done $([ -f runs/ibench/meme/judge.{nd}/_s2of2/eval_summary.json ] && echo 1 || echo 0); "
             f"echo ib_insttrans $(wc -l < runs/ibench/insttrans/pred.{nd}.jsonl 2>/dev/null || echo 0); "
+            f"echo ib_insttrans_a $(wc -l < runs/ibench/insttrans/pred.{nd}.s1of2.jsonl 2>/dev/null || echo 0); "
+            f"echo ib_insttrans_b $(wc -l < runs/ibench/insttrans/pred.{nd}.s2of2.jsonl 2>/dev/null || echo 0); "
             f"echo ib_meme $(wc -l < runs/ibench/meme/pred.{nd}.jsonl 2>/dev/null || echo 0); "
             f"echo ib_sandglass $(wc -l < runs/ibench/sandglass/pred.{nd}.jsonl 2>/dev/null || echo 0); "
             f"echo rec_mmlu $([ -f runs/records/mmlu2-{tag}.json ] && echo 1 || echo 0); "
@@ -1859,19 +1874,21 @@ def detect_remote_eval_progress(
     mm_ok = r_mm + r_he
     if mm_ok > 0:
         out_prog["eval-code-mmlu"] = _ent(mm_ok, 2, f"mmlu:{r_mm}/1 he:{r_he}/1")
-    it, me, sg = min(counts.get("ib_insttrans", 0), 600), min(counts.get("ib_meme", 0), 1200), min(counts.get("ib_sandglass", 0), 3600)
+    it_raw = min(counts.get("ib_insttrans", 0), 600)
+    ia = max(min(it_raw, 300), min(counts.get("ib_insttrans_a", 0), 300))
+    ib = max(max(0, min(300, it_raw - 300)), min(counts.get("ib_insttrans_b", 0), 300))
+    it = max(it_raw, ia + ib)
+    me, sg = min(counts.get("ib_meme", 0), 1200), min(counts.get("ib_sandglass", 0), 3600)
     if it + me + sg > 0:
         out_prog["eval-ibench"] = _ent(it + me + sg, 5400, f"in:{it} me:{me} sa:{sg}")
         if me > 0:
             out_prog["eval-meme"] = _ent(me, 1200, f"meme:{me}/1200")
         if sg > 0:
             out_prog["eval-sandglass"] = _ent(sg, 3600, f"sandglass:{sg}/3600")
-        if it > 0:
-            ia = min(it, 300)
-            ib = max(0, min(300, it - 300))
+        if ia > 0:
             out_prog["eval-insttrans-a"] = _ent(ia, 300, f"insttrans-a:{ia}/300")
-            if ib > 0:
-                out_prog["eval-insttrans-b"] = _ent(ib, 300, f"insttrans-b:{ib}/300")
+        if ib > 0:
+            out_prog["eval-insttrans-b"] = _ent(ib, 300, f"insttrans-b:{ib}/300")
     # Measure true live throughput from observed delta `(done - base_done) / dt_min` so resumed remote tasks with
     # pre-existing cached rows never project a bogus 1-minute duration or fake "saved early" strip.
     for tid, ent in out_prog.items():
@@ -2104,6 +2121,22 @@ def overlay_live_telemetry_on_schedule(
             tslot.live_delta_min = round((tslot.end_min - tslot.start_min) - plan_dur, 1)
         any_overlaid = True
 
+    # When `refinedml-schedule run` is actively writing `<run_name>.state.json`, that file is the authoritative
+    # lifecycle source for every slot's status (`pending` / `running` / `done` / `failed` / `skipped`).
+    # Disk artifact counters (`eval_progress`) must NEVER promote a scheduler-managed `pending` slot to `done`
+    # or `running` (e.g. from a stale `scorecard-<tag>.done` marker) or rewrite authoritative `done` windows.
+    has_scheduler_lifecycle = bool(run_started_utc) and any(
+        s.started_at is not None or s.status in ("running", "done", "failed", "skipped") for s in slots
+    )
+    wall_now_min: float | None = None
+    if has_scheduler_lifecycle and run_started_utc and any(s.status == "running" for s in slots):
+        try:
+            t_run_w = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
+            wall_now_min = round(max(0.0, (datetime.utcnow() - t_run_w).total_seconds() / 60.0), 2)
+            live_now_min = wall_now_min if live_now_min is None else max(live_now_min, wall_now_min)
+        except ValueError:
+            wall_now_min = None
+
     # Overlay live merge/gate/eval/teacher artifact progress using EACH STEP's own elapsed/projected duration
     if eval_progress:
         eff_live_nodes = live_eval_nodes or {}
@@ -2111,11 +2144,13 @@ def overlay_live_telemetry_on_schedule(
         eff_cursor = live_now_min if live_now_min is not None else 0.0
         node_free: dict[str, float] = defaultdict(float)
         for s in slots:
-            # A done slot that eval_progress describes is re-timed in the loop below; only done slots without
-            # progress keep their saved window as the node's floor.
+            # A done slot that eval_progress describes is re-timed in the loop below (legacy planned mode only);
+            # scheduler-managed done slots always keep their authoritative saved window as the node's floor.
             ev_s = eval_progress.get(s.task_id) or {}
-            if s.status == "done" and str(ev_s.get("status") or "") != "done":
+            if s.status == "done" and (has_scheduler_lifecycle or str(ev_s.get("status") or "") != "done"):
                 node_free[s.node_id] = max(node_free[s.node_id], s.end_min)
+                if has_scheduler_lifecycle and wall_now_min is None:
+                    eff_cursor = max(eff_cursor, s.end_min)
         # Always place completed (`done`) tasks before currently `running` tasks so resumed segments never push earlier finished work backward!
         def _ev_order(x: ScheduledSlot) -> tuple[int, float, str]:
             st_x = str((eval_progress.get(x.task_id) or {}).get("status") or "")
@@ -2125,9 +2160,14 @@ def overlay_live_telemetry_on_schedule(
             ev = eval_progress.get(s.task_id)
             if not ev:
                 continue
-            if s.status == "failed":
-                # a step the scheduler marked failed (an aborted run) keeps its saved window; leftover artifacts
+            if s.status in ("failed", "skipped"):
+                # a step the scheduler marked failed/skipped keeps its saved window; leftover artifacts
                 # must not revive it as running
+                continue
+            if has_scheduler_lifecycle and s.status in ("pending", "done"):
+                # In scheduler-managed runs, `state.json` is authoritative for pending/done lifecycle transitions:
+                # stale markers or cached files must never fake a pending task (or its ancestors) as done/running,
+                # nor rewrite an already-finished task's measured wall-clock window.
                 continue
             st_ev = str(ev.get("status") or "pending")
             pct_ev = float(ev.get("progress_pct") or 0.0)
@@ -2135,26 +2175,15 @@ def overlay_live_telemetry_on_schedule(
                 continue
             # Never flip an actively running scheduler-managed slot to `done` prematurely from file counts alone
             # (e.g., duplicate rows from retries or post-eval teardown/scoring still executing on the GPU).
-            if s.status == "running" and s.started_at and run_started_utc and st_ev == "done":
+            if has_scheduler_lifecycle and s.status == "running" and st_ev == "done":
                 st_ev = "running"
                 pct_ev = min(99.5, pct_ev)
-            if (
-                s.status == "pending"
-                and st_ev == "running"
-                and run_started_utc
-                and any(
-                    o.task_id != s.task_id and o.node_id == s.node_id and o.status == "running" and o.started_at
-                    for o in slots
-                )
-            ):
-                # Leftover partial artifacts from an earlier failed/retried attempt must not mark a pending slot
-                # as running while the live scheduler is actively running a different task on the same node.
-                continue
-            for anc in _ancestor_ids(cfg, s.task_id):
-                if anc in slot_map and slot_map[anc].status == "pending":
-                    slot_map[anc].status = "done"
-                    slot_map[anc].progress_pct = 100.0
-                    slot_map[anc].actual_min = slot_map[anc].est_min
+            if not has_scheduler_lifecycle:
+                for anc in _ancestor_ids(cfg, s.task_id):
+                    if anc in slot_map and slot_map[anc].status == "pending":
+                        slot_map[anc].status = "done"
+                        slot_map[anc].progress_pct = 100.0
+                        slot_map[anc].actual_min = slot_map[anc].est_min
             dep_end = max((slot_map[d].end_min for d in _ancestor_ids(cfg, s.task_id) if d in slot_map), default=0.0)
             plan_dur = (
                 round(s.planned_end_min - s.planned_start_min, 2)
@@ -2381,10 +2410,13 @@ def overlay_live_telemetry_on_schedule(
                                 else:
                                     rem_est = rem_obs
                                 s.est_min = round(max(el + 0.5, el + rem_est), 2)
-                            elif raw_pct >= 10.0 and el >= 1.5:
-                                est_from_pct = el / (raw_pct / 100.0)
-                                if raw_pct < 20.0:
-                                    w = max(0.0, min(1.0, (raw_pct - 10.0) / 10.0))
+                            elif raw_pct >= 5.0 and el >= 1.5 and ev_s:
+                                # Only extrapolate from `raw_pct` when `eval_progress` actually supplied an observed
+                                # row/item completion ratio for this task (never from stale previous-pass wall pct).
+                                obs_pct = float(ev_s.get("progress_pct") or raw_pct)
+                                est_from_pct = el / max(0.01, obs_pct / 100.0)
+                                if obs_pct < 20.0:
+                                    w = max(0.0, min(1.0, (obs_pct - 5.0) / 15.0))
                                     est_from_pct = w * est_from_pct + (1.0 - w) * max(plan_dur_s, el + 0.5)
                                 s.est_min = round(max(el + 0.5, est_from_pct), 2)
                             else:

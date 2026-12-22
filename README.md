@@ -291,16 +291,17 @@ uv run refinedml-schedule plan --topology configs/topology-spark-5090-r4-basalt.
 uv run refinedml-schedule rebalance --topology configs/topology-spark-5090-r4-basalt.toml --run-name r4a --probe-live
 uv run refinedml-schedule rebalance --topology configs/topology-spark-5090-r4-basalt.toml --run-name r4a --drop-node rtx5090
 
-# Execute full DAG unattended (auto-prepares Basalt packs, pushes/pulls cross-host artifacts via result_sync, tracks energy)
-uv run refinedml-schedule run --topology configs/topology-spark-5090-r4-basalt.toml --run-name r4a --tag r4a0 --no-auto-rebalance
+# Execute full DAG unattended (auto-rebalance + idle work-stealing + node-exclusive-first dispatch ON by default;
+# auto-prepares Basalt packs, pushes/pulls cross-host artifacts via result_sync, tracks energy)
+uv run refinedml-schedule run --topology configs/topology-spark-5090-r4-basalt.toml --run-name r4a --tag r4a0
 
-# Evaluate any standalone prebuilt `.basalt` pack across all 14+ suites (5-way split extra-stress + 4-way Teacher):
+# Evaluate any standalone prebuilt `.basalt` pack across all 14+ suites (atomic single-suite tasks + 4-way Teacher):
 uv run refinedml-schedule run --topology configs/topology-spark-5090-eval-pack-basalt.toml --run-name ref --tag ref0
 
 # Reuse the exact same evaluation DAG for Stage 2 DPO by pinning skipped tasks at t=0 and recomputing HEFT:
 uv run refinedml-schedule run --topology configs/topology-spark-5090-r4-basalt.toml \
   --run-name r4b --tag r4b0 \
-  --skip-tasks data-verify --skip-tasks train-s1 --no-auto-rebalance
+  --skip-tasks data-verify --skip-tasks train-s1
 
 # Fast DAG/command smoke check (`--dry-run` returns rc=0 with no sleep so all START lines print in the same second;
 # read the header table's Makespan for the real HEFT ETA):
@@ -330,7 +331,7 @@ uv run refinedml-schedule dashboard --web --host 0.0.0.0 --port 8765 --kwh-rate 
 **Dashboard Features:**
 - **Spacious 2-Row (`Plan` + `Live`) Horizontally-Scrollable Gantt**:
   - Dedicated `PLAN` (top ghost baseline, clipped green edge on early finish, red-hatched `.gantt-plan-ov` extension on overruns) and `LIVE` (bottom progress/elapsed/overrun) tracks per node with sticky opaque node headers, work-conserving HEFT backfill (zero phantom idle holes), time-axis ruler, segmented **`Zoom: Fit | 1x | 2x`** controls, distinct red **`● Jump to NOW`** button, and automatic initial scroll focus onto `NOW`.
-  - Honest per-step pace (`live_dur - plan_dur`), one-time startup-overhead ETA preservation, internal overrun hatch stripes inside `.gantt-slot`, true recomputed `CRIT` badges, and `NOW - elapsed` running-bar alignment.
+  - Honest per-step pace (`live_dur - plan_dur`), one-time startup-overhead ETA preservation, internal overrun hatch stripes inside `.gantt-slot`, true recomputed `CRIT` badges, `NOW - elapsed` running-bar alignment, authoritative scheduler lifecycle respect (stale markers never fake pending tasks as `done`), and sharded `insttrans` (`s1of2`/`s2of2`) live row progress tracking.
   - Persistent ground-truth multi-segment tracking (`ExecutionSegment` in `runs/schedule/migrations.json`) when a resumable step migrates mid-run across nodes (`spark [1..18] -> rtx5090 [19..30]`).
 - **Persistent 4-Panel Training Metrics Trend + `eval-diag` + Calibration Strip**: Auto-detects `SFT` (`CE`, `Script-Ban`, `Selective KL`, `tok/s + LR`) vs `DPO` (`Total Loss`, `DPO/NLL`, `Reward Margin`, `Accuracy + LR`), falls back automatically to the SSH training peer (`_fetch_remote_train_run`, 30s cache) when `log.jsonl` has not been synced locally yet, preserves completed runs & prior rounds, and survives transient SSH timeouts via grace fallback.
 - **Continuous Cumulative Power & Energy Metering**: Gap-capped trapezoidal Wh/kWh integration into `$REFINEDML_DATA_DIR/runs/schedule/energy.jsonl` with per-node, per-run, today, session, and electricity cost breakdown:

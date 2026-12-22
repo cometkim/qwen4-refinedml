@@ -304,11 +304,11 @@ class PlacementFinding(BaseModel, extra="forbid"):
 
 
 class RebalanceEvent(BaseModel, extra="forbid"):
-    """Recorded dynamic schedule adjustment when an upstream task finished early/late or topology changed."""
+    """Recorded dynamic schedule adjustment when an upstream task finished early/late, work-stealing fired, or topology changed."""
 
     at_utc: NonEmptyStr
     trigger_task: NonEmptyStr
-    reason: Literal["drift", "topology_change", "node_offline", "manual"] = "drift"
+    reason: Literal["drift", "work_steal", "peer_overrun", "topology_change", "node_offline", "manual"] = "drift"
     est_min: NonNegativeFloat
     actual_min: NonNegativeFloat
     drift_pct: float
