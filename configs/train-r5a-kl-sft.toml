@@ -6,8 +6,8 @@
 #         clean single-line/syllable `off` shard, 0% Muse 1.5, 0% synthetic agentic CE, 0% markdown essay CE)
 #       * Opening + `at_end` (`<|im_end|>`) `focus` pairs on 100% of direct-translation rows (`kl_exempt_focus=true`)
 #       * Restored prose-only answer script-ban (`0.55 / 0.50`, <think>/code/backticks exempt)
-#       * `--think-ce-weight = 0.05` (prevents off-policy CoT CE dominance & protects EN reasoning circuits while
-#         keeping `kl_think = 1.0` anchored to stock)
+#       * `--think-ce-weight = 0.0`, `--think-kl-weight = 0.15` (zero off-policy CoT CE + balanced `<think>` KL
+#         matching `off` answer KL ~0.08 under the unified `n_ce` denominator, preventing target-draft back-pull)
 #   - Axis 2 (Zero-damage preservation of stock coding/math/reasoning/agentic capabilities):
 #       * Strict parameter isolation: ONLY `self_attn.o_proj` (10 full-attn layers) + `mlp.shared_expert` (40 layers)
 #         (`linear_attn.*`, `self_attn.{q,k,v,indexer}`, `PLE`, `hc_*`, `mlp.gate`, `mlp.experts`, `lm_head` 100% frozen)
@@ -17,7 +17,7 @@
 
 [run]
 name = "r5a"
-description = "Stage 1 r5a Clean-Slate Multilingual SFT (o_proj+shared_expert ONLY, think_ce=0.05, stratified on-policy stock kl_only)"
+description = "Stage 1 r5a Clean-Slate Multilingual SFT (o_proj+shared_expert ONLY, think_ce=0.0, think_kl=0.15, script_ban_detach, stratified on-policy stock kl_only)"
 
 [paths]
 weights = "weights/Qwen4-35B-A3B"
@@ -28,6 +28,7 @@ eval_vals = [
     "data_r5/validation/val-r5-core.jsonl",
     "data_r5/validation/val-r5-euro6-translit.jsonl",
     "data_r5/validation/val-r5-multiturn.jsonl",
+    "data_r5/validation/val-r5-preserve.jsonl",
 ]
 diag_files = ["data_r5/validation/val-r5-core.jsonl"]
 
@@ -59,18 +60,23 @@ checkpoint = true
 save_every = 60
 
 # Restored prose-only script-hinge regularization (0.0 inside <think>, code, inline backticks, tool calls, & kl_only):
+# `script_ban_detach = true` guarantees zero upward push on allowed wrong tokens (zero CE reversal).
 script_ban = 0.0
 script_ban_english = 0.0
 script_ban_answer = 0.55
 script_ban_english_answer = 0.50
 script_ban_eps = 3e-4
+script_ban_detach = true
 exempt_tool_calls = true
 
-# Selective forward-KL anchor + decoupled <think> CE + stratified on-policy stock preservation anchors:
+# Selective forward-KL anchor + zero off-policy <think> CE + balanced <think> KL + stratified on-policy stock anchors:
+# Unified `n_ce` denominator keeps per-token answer KL/CE = 0.10 on BOTH high and off answers; `think_kl_weight = 0.15`
+# scales long Gemma-4 <think> KL to ~0.08 (1:1 parity with off-mode KL), eliminating target-draft back-pull.
 kl_anchor = 0.10
 kl_mode = "forward"
 kl_exempt_focus = true
-think_ce_weight = 0.05
+think_ce_weight = 0.0
+think_kl_weight = 0.15
 kl_only_weight = 0.50
 kl_only_per_step = 1
 

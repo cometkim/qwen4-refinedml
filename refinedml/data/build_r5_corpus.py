@@ -393,8 +393,8 @@ def clean_focus_for_direct_answer(
         return []
     spans: list[list[Any]] = []
     seen: set[tuple[int, int]] = set()
-    # 1) Opening anti-preamble anchor
-    k_open = min(n, opening_chars)
+    # 1) Opening anti-preamble anchor (capped at <=1/3 of answer length so short single-line translations stay KL-anchored)
+    k_open = min(n, opening_chars, max(1, n // 3))
     spans.append([0, k_open, weight])
     seen.add((0, k_open))
     # 2) Preserve audited linguistic edit spans (capped at 2.0 so no 3.0 note/format distortion survives)
@@ -663,6 +663,9 @@ def curate_base(
             rid = str(obj.get("id") or "")
             grp = str(obj.get("group") or "")
             eff = str(obj.get("effort") or "off")
+            if str(obj.get("part") or "") == "r4-stock-high":
+                stats["drop_stock_high"] += 1
+                continue
             turns = obj.get("turns") or []
             user_turns = [str(t.get("content") or "") for t in turns if t.get("role") == "user"]
             u0 = user_turns[0] if user_turns else ""
@@ -710,16 +713,10 @@ def curate_base(
                     if t.get("role") == "assistant" and (t.get("answer") or "").strip():
                         t["focus"] = clean_focus_for_direct_answer(t["answer"], t.get("focus"))
             else:
-                # Clamp any legacy 3.0 focus in clean multi-turn rows
+                # Non-translation multi-turn rows should not carry opening/`at_end` direct-translation focus
                 for t in turns:
-                    if t.get("role") == "assistant" and t.get("focus"):
-                        ans = (t.get("answer") or "").strip()
-                        n = len(ans)
-                        t["focus"] = [
-                            [int(f[0]), int(f[1]), min(float(f[2]) if len(f) >= 3 else 1.5, 2.0)]
-                            for f in t["focus"]
-                            if isinstance(f, list) and len(f) >= 2 and 0 <= int(f[0]) <= int(f[1]) <= n
-                        ] or None
+                    if t.get("role") == "assistant" and "focus" in t:
+                        t.pop("focus", None)
 
             # Re-namespace ID cleanly (`r4-` -> `r5c-`) and validate with Pydantic
             obj["id"] = "r5c-" + rid.removeprefix("r4-")
@@ -1237,7 +1234,6 @@ def _draft_one_ja_clean(
                     "role": "assistant",
                     "think": think,
                     "answer": ans,
-                    "focus": clean_focus_for_direct_answer(ans),
                 },
             ],
         }
@@ -1327,7 +1323,6 @@ def _draft_one_multiturn(
                     "role": "assistant",
                     "think": th,
                     "answer": an,
-                    "focus": clean_focus_for_direct_answer(an),
                 }
             )
             msgs.append({"role": "assistant", "content": an})
@@ -2134,10 +2129,8 @@ def _draft_one_agentic_kl(
         turn_obj: dict[str, Any] = {"role": "assistant", "think": th, "answer": an}
         if parsed_tcs:
             turn_obj["tool_calls"] = parsed_tcs
-        # Mask ONLY intermediate quick-tool turns with empty <think>; final answer must retain full KL preservation
-        if not th.strip():
-            turn_obj["mask"] = True
-        else:
+        # Preserve 100% of on-policy stock tool calls in KL (kl_only has CE=0, so empty-<think> tool calls stay unmasked)
+        if th.strip():
             learned_think_turns += 1
         turns.append(turn_obj)
 

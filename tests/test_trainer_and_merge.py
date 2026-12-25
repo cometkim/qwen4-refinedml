@@ -23,21 +23,37 @@ def test_combine_pass_losses_supports_pure_kl_only_and_mixed() -> None:
     out_pure = combine_pass_losses(ce=None, n_ce=0.0, kl_only_sum=klo_sum, n_kl_only=4.0, kl_only_weight=0.5)
     assert float(out_pure) == pytest.approx(0.5 * (0.8 / 4.0), rel=1e-6)
 
-    # 2. Mixed pass: supervised CE + regular KL + independent kl_only term.
+    # 2. Mixed pass: unified `n_ce` denominator keeps per-token KL/CE == kl_anchor & script-ban == ban_scale/eng_scale.
     ce = torch.tensor(6.0, requires_grad=True)
     kl = torch.tensor(0.4, requires_grad=True)
+    ban = torch.tensor(0.9, requires_grad=True)
+    words = torch.tensor(0.6, requires_grad=True)
     out_mix = combine_pass_losses(
         ce=ce,
         n_ce=3.0,
         kl_sum=kl,
-        n_kl=2.0,
+        n_kl=20.0,
         kl_anchor=0.1,
         kl_only_sum=klo_sum,
         n_kl_only=4.0,
         kl_only_weight=0.5,
+        banned=ban,
+        n_ban=2,
+        ban_scale=0.55,
+        words=words,
+        n_eng=1,
+        eng_scale=0.50,
     )
-    expected = (6.0 / 3.0) + 0.1 * (0.4 / 2.0) + 0.5 * (0.8 / 4.0)
+    expected = (6.0 / 3.0) + 0.1 * (0.4 / 3.0) + 0.55 * (0.9 / 3.0) + 0.50 * (0.6 / 3.0) + 0.5 * (0.8 / 4.0)
     assert float(out_mix) == pytest.approx(expected, rel=1e-6)
+
+    # 2b. Multi-pass exact parity: splitting a high-think pass (n_ce=100) + off pass (n_ce=200)
+    #     weighted by n_ce(g) / sum_p n_ce(p) matches single-pass full-batch loss identically.
+    l_hi = combine_pass_losses(ce=torch.tensor(120.0), n_ce=100.0, kl_sum=torch.tensor(40.0), n_kl=700.0, kl_anchor=0.1)
+    l_off = combine_pass_losses(ce=torch.tensor(180.0), n_ce=200.0, kl_sum=torch.tensor(20.0), n_kl=180.0, kl_anchor=0.1)
+    l_both = combine_pass_losses(ce=torch.tensor(300.0), n_ce=300.0, kl_sum=torch.tensor(60.0), n_kl=880.0, kl_anchor=0.1)
+    l_split = (100.0 / 300.0) * l_hi + (200.0 / 300.0) * l_off
+    assert float(l_split) == pytest.approx(float(l_both), rel=1e-6)
 
     # 3. Empty pass with nothing active still raises.
     with pytest.raises(ValueError):
@@ -84,9 +100,11 @@ def test_dataset_kl_only_flag_and_trainer_cli_arg_forwarding(tmp_path: Path) -> 
 
     hp = TrainHyperparams(
         kl_anchor=0.10,
-        think_ce_weight=0.05,
+        think_ce_weight=0.0,
+        think_kl_weight=0.15,
         kl_only_weight=0.75,
         kl_only_per_step=2,
+        script_ban_detach=True,
     )
     args = _trainer_args(
         hp,
@@ -96,9 +114,11 @@ def test_dataset_kl_only_flag_and_trainer_cli_arg_forwarding(tmp_path: Path) -> 
         out_dir=tmp_path / "out",
         resume=None,
     )
-    assert "--think-ce-weight" in args and args[args.index("--think-ce-weight") + 1] == "0.05"
+    assert "--think-ce-weight" in args and args[args.index("--think-ce-weight") + 1] == "0.0"
+    assert "--think-kl-weight" in args and args[args.index("--think-kl-weight") + 1] == "0.15"
     assert "--kl-only-weight" in args and args[args.index("--kl-only-weight") + 1] == "0.75"
     assert "--kl-only-per-step" in args and args[args.index("--kl-only-per-step") + 1] == "2"
+    assert "--script-ban-detach" in args
 
 
 def test_single_round_q8_from_bf16_eliminates_dead_zone_attenuation() -> None:
@@ -246,6 +266,148 @@ def test_audit3_contamination_guard_and_kl_only_purity(tmp_path: Path) -> None:
     assert check_kl_only_rollout_purity("Paul\ufffd Grendler", "Answer text.", "History question") == "utf8_replacement_think"
     assert check_kl_only_rollout_purity("Clean think.", "Later 莱比锡 vs Vienna.", "History question") == "non_latin_leak_answer"
     assert check_kl_only_rollout_purity("Test UTF-8 string '日本'.", "Handles UTF-8 '日本' properly.", "Debug UTF-8 log truncation in Go") is None
+
+
+def test_peer_review_fixes_detach_grad_n_eng_and_qat_guard() -> None:
+    """Verify peer-review P0 fixes: script_ban_detach yields 0.0 gradient on allowed tokens, n_eng counts strictly
+    non-Latin (gid > 0) active tokens, and Q8_0 PTQ identity guard rejects subtle QAT shifts."""
+    from engines.strata.merge_peft_gguf import MG, gap
+    from refinedml.train.train_lora import script_ban_loss
+
+    # 1. script_ban_loss(..., detach=True): zero gradient on allowed tokens, positive gradient on banned tokens;
+    #    n_eng excludes Latin (gid == 0) tokens.
+    group_of = torch.tensor([0, 0, 2, 2, 1, 0], dtype=torch.long)  # 0=latin, 1=han, 2=kana
+    foreign = torch.zeros((9, 6), dtype=torch.bool)
+    foreign[2, 4] = True  # han (tok 4) foreign to kana (gid 2)
+    foreign[0, 2] = True  # kana (tok 2) foreign to latin (gid 0)
+    english = torch.tensor([False, True, False, False, False, True], dtype=torch.bool)  # tok 1 & 5 are English words
+
+    # Sequence: latin (tok 0), kana (tok 2), kana (tok 3) -> inside positions 0 (latin) & 1 (kana)
+    logits = torch.tensor(
+        [
+            [2.0, 0.5, 1.5, 0.1, 0.1, 0.1],  # pos 0: latin; banned=tok2
+            [0.2, 1.8, 2.5, 1.0, 1.6, 0.2],  # pos 1: kana; banned_script=tok4, banned_eng=tok1,5; allowed=tok0,2,3
+            [0.1, 0.1, 2.0, 1.0, 0.1, 0.1],  # pos 2: last token (exempt)
+        ],
+        requires_grad=True,
+    )
+    want = torch.tensor([0, 2, 3], dtype=torch.long)
+    tot, n_ban, words, n_eng = script_ban_loss(logits, want, group_of, foreign, 3e-4, english, "hinge", True)
+    assert n_ban == 3 and n_eng == 2, f"expected n_ban=3, n_eng=2 (non-Latin only), got {n_ban}, {n_eng}"
+    (tot + words).backward()
+    grad = logits.grad
+    assert grad is not None
+    # On pos 1 (kana): allowed tokens are 0, 2, 3 (neither foreign[2] nor english) -> detach MUST give exact 0 grad!
+    assert float(grad[1, 0].abs()) < 1e-6
+    assert float(grad[1, 2].abs()) < 1e-6
+    assert float(grad[1, 3].abs()) < 1e-6
+    # Banned tokens 4 (han) and 1 (english) MUST receive positive gradient (pushing logits DOWN)
+    assert float(grad[1, 4]) > 1e-3
+    assert float(grad[1, 1]) > 1e-3
+
+    # 2. Q8_0 PTQ identity guard rejects 0.6% QAT shift while accepting direct PTQ Q8_0
+    rng = np.random.default_rng(7)
+    w = rng.normal(0.0, 0.02, size=(64, 512)).astype(np.float32)
+    g_ptq = MG.decode(MG.encode(w, "Q8_0"), "Q8_0", 64, 512)
+    err_ptq = gap(g_ptq, w)
+    pg_ptq = gap(g_ptq, g_ptq)
+    assert pg_ptq < 0.002 and pg_ptq < 0.5 * err_ptq
+
+    g_qat = MG.decode(
+        MG.encode((w + rng.normal(0.0, 0.006 * np.sqrt(np.mean(w**2)), w.shape)).astype(np.float32), "Q8_0"),
+        "Q8_0",
+        64,
+        512,
+    )
+    err_qat = gap(g_qat, w)
+    pg_qat = gap(g_qat, g_ptq)
+    assert not (pg_qat < 0.002 and pg_qat < 0.5 * err_qat)
+
+
+def test_evaluate_eval_only_with_resume_runs_without_nameerror(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression guard for peer-review v2 P0: evaluate() must import disable_router_lora cleanly, tolerate blank lines,
+    and print both val loss and ref_kl when eval_only=True and resume is set."""
+    import contextlib
+    import json
+    import types
+
+    from refinedml.train import train_lora as tl
+
+    class _MiniTok:
+        def apply_chat_template(self, msgs, **_kw):
+            out = ""
+            for m in msgs:
+                if m["role"] == "user":
+                    out += f"<|im_start|>user\n{m['content']}<|im_end|>\n"
+                elif m["role"] == "assistant":
+                    out += f"<|im_start|>assistant\n<think></think>\n\n{m.get('content', '')}<|im_end|>\n"
+            return out
+
+        def __call__(self, text, **_kw):
+            return {"input_ids": [min(31, max(1, ord(c) % 31)) for c in text]}
+
+    class _MiniHead(torch.nn.Module):
+        def __init__(self, scale: float) -> None:
+            super().__init__()
+            self.scale = scale
+
+        def forward(self, h: torch.Tensor) -> torch.Tensor:
+            return h * self.scale
+
+    class _MiniBackbone(torch.nn.Module):
+        def forward(self, input_ids: torch.Tensor):
+            emb = torch.nn.functional.one_hot(input_ids % 32, num_classes=32).float()
+            return types.SimpleNamespace(last_hidden_state=emb)
+
+    class _MiniModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.adapter_on = True
+            self.model = _MiniBackbone()
+            self.base_head = _MiniHead(1.0)
+            self.lm_head = self._head_wrap()
+            self.base_model = types.SimpleNamespace(model=self)
+
+        def _head_wrap(self):
+            parent = self
+
+            class _W(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.base_layer = parent.base_head
+
+                def forward(self, h: torch.Tensor) -> torch.Tensor:
+                    return h * (1.5 if parent.adapter_on else 1.0)
+
+            return _W()
+
+        @contextlib.contextmanager
+        def disable_adapter(self):
+            prev = self.adapter_on
+            self.adapter_on = False
+            try:
+                yield
+            finally:
+                self.adapter_on = prev
+
+    val_p = tmp_path / "val.jsonl"
+    row = {
+        "id": "v1",
+        "group": "coding-preserve",
+        "effort": "off",
+        "turns": [{"role": "user", "content": "hi"}, {"role": "assistant", "think": "", "answer": "ok"}],
+    }
+    val_p.write_text("\n" + json.dumps(row) + "\n\n", encoding="utf-8")
+    args = types.SimpleNamespace(
+        val=str(val_p), max_len=256, device="cpu", eval_only=True, resume="fake-ckpt", head_chunk=64
+    )
+    vals = tl.evaluate(args, _MiniTok(), _MiniModel(), str(val_p))
+    out = capsys.readouterr().out
+    assert len(vals) == 1 and vals[0] > 0.0
+    assert "val loss " in out and "ref_kl " in out and "coding" in out
+
 
 
 

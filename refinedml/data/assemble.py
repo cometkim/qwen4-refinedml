@@ -453,7 +453,7 @@ def verify_data(
                     else:
                         if len(row.turns) > 2:
                             multi_n += 1
-                        if row.effort in ("medium", "high", "xhigh"):
+                        if row.effort in ("medium", "high", "xhigh") and not row.kl_only:
                             ass_turns = [t for t in row.turns if t.role == "assistant"]
                             keep = (row.history or "keep") == "keep"
                             for idx_a, t in enumerate(ass_turns):

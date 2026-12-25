@@ -85,6 +85,8 @@ def _trainer_args(
         args += ["--script-ban-answer", str(hp.script_ban_answer)]
     if hp.script_ban_english_answer is not None:
         args += ["--script-ban-english-answer", str(hp.script_ban_english_answer)]
+    if hp.script_ban_detach:
+        args.append("--script-ban-detach")
     if hp.checkpoint:
         args.append("--checkpoint")
     if hp.checkpoint_above > 0:
@@ -114,6 +116,8 @@ def _trainer_args(
         args += ["--kl-mode", hp.kl_mode]
     if hp.think_ce_weight != 1.0:
         args += ["--think-ce-weight", str(hp.think_ce_weight)]
+    if hp.think_kl_weight != 1.0:
+        args += ["--think-kl-weight", str(hp.think_kl_weight)]
     if hp.kl_only_weight != 0.5:
         args += ["--kl-only-weight", str(hp.kl_only_weight)]
     if hp.kl_only_per_step != 1:
@@ -195,7 +199,7 @@ def _upsert_timeline(
     diag_log = out_dir / "eval-diag.log"
     if diag_log.is_file():
         txt = diag_log.read_text(encoding="utf-8", errors="replace")
-        vals = [float(m) for m in re.findall(r"val_loss=([0-9.]+)", txt)]
+        vals = [float(m) for m in re.findall(r"val[ _]loss[= ]([0-9.]+)", txt)]
         if vals:
             entry["val_losses"] = vals
         m_diag = re.search(r"own_other=([0-9.]+).*?CE=([0-9.]+).*?H=([0-9.]+)", txt)
@@ -418,6 +422,8 @@ def train(
             "--eval-only",
             "--max-len",
             str(cfg.train.max_len),
+            "--head-chunk",
+            str(cfg.train.head_chunk),
             "--script-ban-eps",
             str(cfg.train.script_ban_eps),
             "--experts",
@@ -444,7 +450,10 @@ def train(
                 eval_cmd += ["--eval-val", str(vp)]
         for dp in diag_paths:
             eval_cmd += ["--diag", str(dp)]
-        _run_cmd(eval_cmd, out_dir / "eval-diag.log", extra_env={"CUDA_VISIBLE_DEVICES": str(gpu)})
+        eval_rc = _run_cmd(eval_cmd, out_dir / "eval-diag.log", extra_env={"CUDA_VISIBLE_DEVICES": str(gpu)})
+        if eval_rc != 0:
+            typer.echo(f"[train] Post-train eval-diag failed with exit code {eval_rc} (see {out_dir / 'eval-diag.log'}).", err=True)
+            raise typer.Exit(code=eval_rc)
 
     _upsert_timeline(runs_root / "train", effective_run, out_dir, cfg.train, resume_dir)
 

@@ -100,8 +100,8 @@ def _encode_q8_0(wb):
     largest = ax[rows, idx]
     pos = largest > 0
     d = np.where(pos, largest / f32(127.0), f32(0.0)).astype(f16)
-    d32 = d.astype(f32)
-    inv = np.where(d32 > 0, f32(1.0) / np.where(d32 > 0, d32, f32(1.0)), f32(0.0))[:, None]
+    # Match llama.cpp quantize_row_q8_0_ref: compute inv = 127.0 / amax in FP32 before casting d to FP16
+    inv = np.where(pos, f32(127.0) / np.where(pos, largest, f32(1.0)), f32(0.0))[:, None]
     q = np.clip(_r(wb * inv), -127, 127)
     x0 = wb[rows, idx]
     bad = (x0 * q[rows, idx] <= 0) & pos                     # the largest value lost its sign or was clamped: fit the scale to the codes
