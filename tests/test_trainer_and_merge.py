@@ -1,0 +1,251 @@
+# ruff: noqa: RUF001, RUF003
+"""Behavioral unit tests for trainer loss/batching invariants and single-round Q8_0 GGUF merge math."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def test_combine_pass_losses_supports_pure_kl_only_and_mixed() -> None:
+    from refinedml.train.train_lora import combine_pass_losses
+
+    # 1. Pure kl_only pass (n_ce == 0): must NOT raise ValueError.
+    klo_sum = torch.tensor(0.8, requires_grad=True)
+    out_pure = combine_pass_losses(ce=None, n_ce=0.0, kl_only_sum=klo_sum, n_kl_only=4.0, kl_only_weight=0.5)
+    assert float(out_pure) == pytest.approx(0.5 * (0.8 / 4.0), rel=1e-6)
+
+    # 2. Mixed pass: supervised CE + regular KL + independent kl_only term.
+    ce = torch.tensor(6.0, requires_grad=True)
+    kl = torch.tensor(0.4, requires_grad=True)
+    out_mix = combine_pass_losses(
+        ce=ce,
+        n_ce=3.0,
+        kl_sum=kl,
+        n_kl=2.0,
+        kl_anchor=0.1,
+        kl_only_sum=klo_sum,
+        n_kl_only=4.0,
+        kl_only_weight=0.5,
+    )
+    expected = (6.0 / 3.0) + 0.1 * (0.4 / 2.0) + 0.5 * (0.8 / 4.0)
+    assert float(out_mix) == pytest.approx(expected, rel=1e-6)
+
+    # 3. Empty pass with nothing active still raises.
+    with pytest.raises(ValueError):
+        combine_pass_losses(ce=None, n_ce=0.0, kl_only_sum=0.0, n_kl_only=0.0, kl_only_weight=0.5)
+
+
+def test_plan_epoch_stratifies_kl_only_into_every_step_as_dedicated_pass() -> None:
+    import random
+
+    from refinedml.train.train_lora import plan_epoch
+
+    random.seed(0)
+    data = [([1] * 100, [1] * 50) for _ in range(16)] + [([2] * 2000, [2] * 400) for _ in range(3)]
+    klo_rows = {16, 17, 18}
+    steps = plan_epoch(data, accum=4, batch=4, token_cap=8192, bucket=4, kl_only_rows=klo_rows, kl_only_per_step=1)
+    assert len(steps) == 4
+    for st in steps:
+        sup_passes = [g for g in st if not any(k in klo_rows for k in g)]
+        klo_passes = [g for g in st if all(k in klo_rows for k in g)]
+        mixed_passes = [g for g in st if any(k in klo_rows for k in g) and not all(k in klo_rows for k in g)]
+        assert len(mixed_passes) == 0, "kl_only rows must never share a padded pass with supervised rows"
+        assert len(sup_passes) >= 1
+        assert len(klo_passes) == 1 and len(klo_passes[0]) == 1
+
+
+def test_dataset_kl_only_flag_and_trainer_cli_arg_forwarding(tmp_path: Path) -> None:
+    from refinedml.models.config import TrainHyperparams
+    from refinedml.models.dataset import parse_training_row
+    from refinedml.train.cli import _trainer_args
+
+    row = parse_training_row(
+        {
+            "id": "klo-code-1",
+            "group": "preserve-coding",
+            "effort": "high",
+            "kl_only": True,
+            "turns": [
+                {"role": "user", "content": "Write fib(n) in Python."},
+                {"role": "assistant", "think": "Simple iterative loop.", "answer": "def fib(n): ..."},
+            ],
+        }
+    )
+    assert row.kl_only is True
+
+    hp = TrainHyperparams(
+        kl_anchor=0.10,
+        think_ce_weight=0.05,
+        kl_only_weight=0.75,
+        kl_only_per_step=2,
+    )
+    args = _trainer_args(
+        hp,
+        weights=tmp_path / "weights",
+        train_jsonl=tmp_path / "train.jsonl",
+        val_jsonl=None,
+        out_dir=tmp_path / "out",
+        resume=None,
+    )
+    assert "--think-ce-weight" in args and args[args.index("--think-ce-weight") + 1] == "0.05"
+    assert "--kl-only-weight" in args and args[args.index("--kl-only-weight") + 1] == "0.75"
+    assert "--kl-only-per-step" in args and args[args.index("--kl-only-per-step") + 1] == "2"
+
+
+def test_single_round_q8_from_bf16_eliminates_dead_zone_attenuation() -> None:
+    """Verify Q8_0(W_bf16 + delta) preserves unbiased delta expectation vs Q8_0(Q8_0(W) + delta) dead-zone."""
+    rng = np.random.default_rng(42)
+    w_bf16 = rng.normal(0.0, 0.02, size=(64, 2048)).astype(np.float32)
+    u = rng.normal(0.0, 1.0, size=(64, 16)).astype(np.float32)
+    v = rng.normal(0.0, 1.0, size=(16, 2048)).astype(np.float32)
+    delta = u @ v
+    delta = delta * (0.00010 / float(np.sqrt(np.mean(delta**2))))
+
+    def q8_0(mat: np.ndarray) -> np.ndarray:
+        x = mat.reshape(-1, 32)
+        s = np.maximum(np.max(np.abs(x), axis=-1, keepdims=True), 1e-30) / 127.0
+        s16 = s.astype(np.float16).astype(np.float32)
+        q = np.clip(np.round(x / np.maximum(s16, 1e-30)), -127, 127)
+        return (q * s16).reshape(mat.shape)
+
+    g = q8_0(w_bf16)
+    x_in = rng.normal(0.0, 1.0, size=(32, 2048)).astype(np.float32)
+    y_true_delta = x_in @ delta.T
+    y_from_q8_delta = x_in @ (q8_0(g + delta) - g).T
+    y_from_bf16_delta = x_in @ (q8_0(w_bf16 + delta) - g).T
+
+    def proj_ratio(y_hat: np.ndarray, y_ref: np.ndarray) -> float:
+        return float(np.sum(y_hat * y_ref) / (np.sum(y_ref * y_ref) + 1e-30))
+
+    ret_q8 = proj_ratio(y_from_q8_delta, y_true_delta)
+    ret_bf16 = proj_ratio(y_from_bf16_delta, y_true_delta)
+    assert ret_q8 < 0.70, f"expected dead-zone attenuation from Q8_0(g+delta), got {ret_q8:.3f}"
+    assert abs(ret_bf16 - 1.0) < 0.15, f"expected unbiased retention from Q8_0(W_bf16+delta), got {ret_bf16:.3f}"
+
+
+def test_audit_regressions_dataset_plan_merge_and_lang_detection() -> None:
+    """Regression guards for P1/P2 audit findings: masked-last history=drop, kl_only_per_step=0,
+    1D tensor order_of/pair_rows, parenthetical gloss language detection, and Indonesian/Malay oracle."""
+    import random
+
+    from pydantic import ValidationError
+
+    from engines.strata.merge_peft_gguf import order_of, pair_rows
+    from refinedml.data.build_r5_corpus import check_multilingual_answer, detect_text_lang
+    from refinedml.models.dataset import parse_training_row
+    from refinedml.train.train_lora import plan_epoch
+
+    # 1. P1-3: history='drop' with turns[-1].mask=True has 0 effective learned turns -> must reject at schema validation
+    with pytest.raises(ValidationError):
+        parse_training_row(
+            {
+                "id": "bad-drop-mask",
+                "group": "test",
+                "effort": "high",
+                "history": "drop",
+                "turns": [
+                    {"role": "user", "content": "q1"},
+                    {"role": "assistant", "think": "t1", "answer": "a1"},
+                    {"role": "user", "content": "q2"},
+                    {"role": "assistant", "think": "", "answer": "a2", "mask": True},
+                ],
+            }
+        )
+
+    # 2. P1-4: kl_only_per_step=0 disables stratification instead of silently dropping kl_only rows
+    random.seed(0)
+    data = [([1] * 80, [1] * 40) for _ in range(10)]
+    steps = plan_epoch(data, accum=4, batch=4, token_cap=8192, bucket=4, kl_only_rows={8, 9}, kl_only_per_step=0)
+    seen = {k for st in steps for g in st for k in g}
+    assert seen == set(range(10))
+
+    # 3. P2-2: 1D tensor (n_rows=1) with gap >= 0.05 must return None cleanly without IndexError
+    a = np.ones((1, 64), dtype=np.float32)
+    b = np.full((1, 64), 2.0, dtype=np.float32)
+    assert order_of(a, b) is None
+    assert pair_rows(a, b) is None
+
+    # 4. P1-7 & P1-6: parenthetical non-Latin gloss does not hijack English; valid Indonesian passes even if lingua scores ms
+    en_with_hi_gloss = "Neelam Deo (born 14 May 1962) authored a book ('ग्रामीण भारत की चुनौतियाँ') on rural policy."
+    assert detect_text_lang(en_with_hi_gloss) == "en"
+    id_text = "Matahari Kairo menggantung rendah dan berat, melemparkan bayang-bayang panjang keemasan di atas debu."
+    assert check_multilingual_answer(id_text, "id", "Translate into Indonesian.") is None
+
+
+def test_audit2_oracle_hardening_mixed_script_greek_enclitics_and_think_loops() -> None:
+    """Verify Audit-2 oracle upgrades catch glued mixed-script splices, Greek ortho errors, and `<think>` loops
+    without false positives on CJK/Korean/Arabic acronyms, valid Greek enclitic accents, or SQL dividers."""
+    from refinedml.data.build_r5_corpus import (
+        GLUED_MIXED_SCRIPT_RX,
+        GREEK_BAD_ORTHO_RX,
+        check_multilingual_answer,
+        has_think_loop,
+    )
+
+    # 1. Glued mixed-script catches Greek/Cyrillic+Latin monsters but allows CJK/Korean/Thai/Arabic `وT2`
+    assert GLUED_MIXED_SCRIPT_RX.search("τις şiddερές καταιγίδες") is not None
+    assert GLUED_MIXED_SCRIPT_RX.search("memperkenalkanώντας σε μαθητές") is not None
+    assert GLUED_MIXED_SCRIPT_RX.search("густих неnewtonian рідин") is not None
+    assert GLUED_MIXED_SCRIPT_RX.search("TIG溶接とRPG의官方App وT2") is None
+
+    # 2. Greek ortho catches mid-word final sigma, mid-word uppercase, non-enclitic double accent,
+    #    while permitting valid enclitic double accentuation (`όραμά σου`, `πλήκτρών σας`).
+    assert GREEK_BAD_ORTHO_RX.search("το φλάςιν του") is not None
+    assert GREEK_BAD_ORTHO_RX.search("από το υποΔαφος") is not None
+    assert GREEK_BAD_ORTHO_RX.search("εκείνο το πάζάρι, Μάρκο") is not None
+    assert GREEK_BAD_ORTHO_RX.search("Πλάσε το όραμά σου και τα πλήκτρών σας") is None
+    assert check_multilingual_answer("Πλάσε το όραμά σου, άναψε το πάθος σου.", "el", "Translate into Greek.") is None
+
+    # 3. `<think>` loop detector catches `(no)` oscillations & prose repetition loops, ignores ASCII dividers
+    assert has_think_loop('Use "vletovat" (no). ' * 10) == "think_no_loop"
+    assert has_think_loop('Drafting: "густих, в\'язких неnewtonian fluids" -> ' * 10) == "think_ngram_loop"
+    assert has_think_loop(("-- " + "=" * 40 + "\nSELECT 1;\n") * 8) is None
+
+
+def test_audit3_contamination_guard_and_kl_only_purity(tmp_path: Path) -> None:
+    """Verify Audit-3 fixes: ContaminationGuard ingests list[dict] prompts (sandglass) and original_text (meme),
+    and kl_only purity guard rejects Basalt runtime thinking-budget cutoffs, UTF-8 corruption, and EN script leaks."""
+    import json
+
+    from refinedml.data.build_r5_corpus import ContaminationGuard, check_kl_only_rollout_purity
+
+    sg = tmp_path / "sandglass.jsonl"
+    sg.write_text(
+        json.dumps(
+            {
+                "prompt": [
+                    {"role": "system", "content": "Translate cleanly."},
+                    {"role": "user", "content": "The weathered lighthouse keeper logged every storm surge along the rocky cape."},
+                ]
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    mm = tmp_path / "meme.jsonl"
+    mm.write_text(
+        json.dumps({"original_text": "When the nightly build passes on the first try without a single flaky retry."}) + "\n",
+        encoding="utf-8",
+    )
+    g = ContaminationGuard()
+    g._ingest_jsonl_fields("sg", sg, ("prompt", "source_text"))
+    g._ingest_jsonl_fields("mm", mm, ("original_text",))
+    assert g.is_contaminated("Translate:\n\nThe weathered lighthouse keeper logged every storm surge along the rocky cape.")
+    assert g.is_contaminated("When the nightly build passes on the first try without a single flaky retry.")
+
+    assert check_kl_only_rollout_purity("mid-word\n\nI have thought about this long enough; time to give my answer.", "ok", "Implement LRU") == "basalt_cutoff_think"
+    assert check_kl_only_rollout_purity("Paul\ufffd Grendler", "Answer text.", "History question") == "utf8_replacement_think"
+    assert check_kl_only_rollout_purity("Clean think.", "Later 莱比锡 vs Vienna.", "History question") == "non_latin_leak_answer"
+    assert check_kl_only_rollout_purity("Test UTF-8 string '日本'.", "Handles UTF-8 '日本' properly.", "Debug UTF-8 log truncation in Go") is None
+
+
+

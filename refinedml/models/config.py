@@ -64,6 +64,12 @@ class TrainHyperparams(BaseModel, extra="forbid"):
     kl_mode: Literal["forward", "reverse"] = "forward"
     kl_exempt_focus: bool = True
 
+    # Decoupled <think> CE weighting (keeps kl_think intact while preventing off-policy CoT CE dominance)
+    # and stratified on-policy `kl_only` preservation anchors (CE=0, script_ban=OFF, pure Forward-KL to stock)
+    think_ce_weight: Annotated[float, Field(ge=0.0, le=1.0)] = 1.0
+    kl_only_weight: Annotated[float, Field(ge=0.0, le=5.0)] = 0.5
+    kl_only_per_step: Annotated[int, Field(ge=0, le=16)] = 1
+
     # Blackwell SM120/SM121 optimization knobs
     optimizer: Literal["auto", "adamw_fused", "adamw_bf16"] = "auto"
     lora_dtype: Literal["fp32", "bf16"] = "fp32"

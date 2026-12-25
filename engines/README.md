@@ -1,4 +1,4 @@
-# Inference Engines (Basalt Primary + Strata Legacy)
+# Inference Engines (Basalt Primary + GGUF Merger)
 
 Evaluation (`refinedml-eval`) and Teacher workflows (`refinedml-teacher`) are **engine-neutral**:
 they communicate exclusively over standard OpenAI-compatible HTTP endpoints:
@@ -7,14 +7,14 @@ they communicate exclusively over standard OpenAI-compatible HTTP endpoints:
 - **Teacher**: `TEACHER_API_BASE` (default `http://127.0.0.1:8085/v1`), `TEACHER_MODEL`
 
 Neither `refinedml-eval` nor `refinedml-teacher` imports any engine library directly.
-Use the standalone managers below (also wired automatically into `configs/topology-spark-5090-r2-basalt.toml`) or point the env vars at any OpenAI-compatible endpoint.
+Use the standalone managers below (also wired automatically into declarative Basalt DAG topologies) or point the env vars at any OpenAI-compatible endpoint.
 
 ## Directory Layout
 
 | Directory | Engine | Role |
 |---|---|---|
-| [`basalt/`](basalt/) | **Basalt (`0.7.3+`, Primary)** | Unified Student + Teacher Basalt v2 bridge (`prepare_eval.py`: lock-safe LoRA merge -> standalone 2-shard `.basalt` pack + optional DFlash 2 drafter -> per-worker v2 JSON config -> `--serve`; `serve_basalt.py ensure/start/stop`). Supports Windows x64 (`sm_120`), Linux ARM64 (`sm_121`), and multi-GPU single-host isolation (`--port`, `--pid-file`, `--log-file`). |
-| [`strata/`](strata/) | Strata (`0.1.79+`, Legacy & GGUF Merger) | Universal PEFT/Router/DeltaNet GGUF merger (`merge_peft_gguf.py`, used by both Basalt & Strata workflows, including Unsloth fused tensor views), plus legacy Strata config/pack helpers (`prepare_eval.py`, `make_gguf_cfg.py`, `serve_strata.py`). |
+| [`basalt/`](basalt/) | **Basalt (`0.11.0+`, Primary)** | Unified Student + Teacher Basalt v2 bridge (`prepare_eval.py`: lock-safe LoRA merge -> standalone 2-shard `.basalt` pack + optional DFlash 2 drafter -> per-worker v2 JSON config -> `--serve`; `serve_basalt.py ensure/start/stop`). Supports Windows x64 (`sm_120`), Linux ARM64 (`sm_121`), and multi-GPU single-host isolation (`--port`, `--pid-file`, `--log-file`). |
+| [`strata/`](strata/) | GGUF Merger Library | Universal PEFT/Router/DeltaNet GGUF merger (`merge_peft_gguf.py` + `merge_gguf.py`, used by Basalt workflows, with single-round `Q8_0(W_bf16 + Δ)` `--base-source auto` unbiased dithering and Unsloth fused tensor views). |
 
 ## Quick Examples
 
@@ -53,29 +53,18 @@ uv run python engines/basalt/serve_basalt.py stop
 
 ### 2. Universal GGUF LoRA Merger (`merge_peft_gguf.py`)
 
-Used automatically by `engines/basalt/prepare_eval.py` (and Strata). Reads `adapter_config.json` (`rank_pattern`, `alpha_pattern`, `use_rslora`), resolves Qwen4 DeltaNet `16×2` V-head permutations, expands Unsloth fused tensor views (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), merges `mlp.gate` Router LoRA losslessly in `F32`, and self-verifies every tensor against BF16:
+Used automatically by `engines/basalt/prepare_eval.py`. Reads `adapter_config.json` (`rank_pattern`, `alpha_pattern`, `use_rslora`), resolves Qwen4 DeltaNet `16×2` V-head permutations, expands Unsloth fused tensor views (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`), merges `Q8_0` tensors directly from exact BF16 HF base (`--base-source auto`, eliminating `Q8_0` dead-zone attenuation while preserving QAT trunks), and self-verifies every tensor against BF16:
 
 ```bash
 uv run --extra merge python engines/strata/merge_peft_gguf.py \
-  --lora runs/train/r2a/final \
+  --lora runs/train/r5a/final \
   --weights "$BASE_MODEL_DIR" \
   --src-trunk "$BASALT_SRC_GGUF" \
-  --out-trunk runs/engines/qwen4-r2a0-00001-of-00002.gguf \
+  --out-trunk runs/engines/qwen4-r5a0-00001-of-00002.gguf \
   --check-only
 ```
 
-### 3. Legacy Strata Lifecycle (`engines/strata/`)
-
-Kept for reproducing earlier Strata runs (`configs/topology-spark-5090-r2.toml`):
-
-```bash
-uv run --extra merge python engines/strata/prepare_eval.py \
-  --tag r2a0 --lora runs/train/r2a/final --sync-lora-from-env SPARK_SSH_HOST --ctx 32768 --kv int8 --gpu 1
-uv run python engines/strata/serve_strata.py ensure --config runs/engines/strata-r2a0.json --parallel 6 --port 8095
-uv run python engines/strata/serve_strata.py stop
-```
-
-### 4. Any External OpenAI-Compatible Endpoint
+### 3. Any External OpenAI-Compatible Endpoint
 
 Because `refinedml-eval` and `refinedml-teacher` speak standard OpenAI HTTP, you can also target any external server directly without using `engines/`:
 

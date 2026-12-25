@@ -410,15 +410,11 @@ def _find_local_active_service() -> str | None:
                 elif not basalt_tags:
                     basalt_tags.append("serve")
             elif ("refinedml-eval" in name or (name.startswith("python") and "refinedml-eval" in low)) and "--suites" in low:
-                if "spark-" in low or "--student-api http://192." in low:
+                m_api = re.search(r"--student-api\s+([^\s]+)", low)
+                if m_api and not any(h in m_api.group(1) for h in ("127.0.0.1", "localhost", "::1")):
                     continue
                 m_s = re.search(r"--suites\s+([^\s]+)", joined)
                 lbl = f"eval ({m_s.group(1)[:28]})" if m_s else "eval"
-                if lbl not in others:
-                    others.append(lbl)
-            elif name.startswith("python") and "build_r1_dpo.py" in low:
-                mode = "sample" if "--sample" in low else ("gemma" if "--gemma" in low else "judge")
-                lbl = f"dpo-{mode}"
                 if lbl not in others:
                     others.append(lbl)
             elif name.startswith("python") and ("p4_teacher_spans.py" in low or "p4_judge.py" in low):
@@ -1289,7 +1285,7 @@ def _historical_train_telemetry(cfg: MultiNodeTopologyConfig, run_name: str) -> 
     step = info.get("active_train_step")
     tot = info.get("active_train_total")
     is_done = has_final or (step is not None and tot is not None and step >= tot)
-    train_node = next((n.id for n in cfg.nodes if "train" in n.capabilities), cfg.nodes[0].id if cfg.nodes else "spark")
+    train_node = next((n.id for n in cfg.nodes if "train" in n.capabilities), cfg.nodes[0].id if cfg.nodes else "local")
     return [
         NodeTelemetry(
             at_utc=_utc_now(),
@@ -1349,6 +1345,21 @@ def _count_jsonl_tag(path: Path, tag: str) -> int:
     return _count_jsonl_tag_stats(path, tag)[0]
 
 
+def _agentic_suite_total(filename: str, default: int) -> int:
+    """Return actual task count of an agentic eval suite JSONL (cached in-process via lightweight line count)."""
+    p = Path("data/eval_suites") / filename
+    if not p.is_file():
+        p = Path(__file__).resolve().parent.parent / "data" / "eval_suites" / filename
+    try:
+        if p.is_file():
+            cnt = sum(1 for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip())
+            if cnt > 0:
+                return cnt
+    except OSError:
+        pass
+    return default
+
+
 def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str, dict[str, Any]]:
     """Inspect local eval/merge/teacher artifacts for `eval_tag` with real per-step elapsed & projected duration."""
     if not run_name or run_name.startswith("_"):
@@ -1400,10 +1411,16 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
     if has_merge:
         out["merge-q4"] = _entry(1, 1, f"{tag} merged", elapsed_min=1.0)
 
+    ag_tot = _agentic_suite_total("tasks_agentic_eval.jsonl", 36)
+    ag70_tot = _agentic_suite_total("tasks_agentic_70k.jsonl", 8)
     ag_n, ag_sec = _count_jsonl_tag_stats(ev_dir / "runs_agentic.jsonl", tag)
     if ag_n > 0:
         ag_el = round(max(0.5, (ag_sec / 4.0) / 60.0), 1) if ag_sec > 0 else None
-        out["gate-agentic"] = _entry(ag_n, 24, f"{ag_n}/24", elapsed_min=ag_el)
+        out["gate-agentic"] = _entry(ag_n, ag_tot, f"{ag_n}/{ag_tot}", elapsed_min=ag_el)
+    ag70_n, ag70_sec = _count_jsonl_tag_stats(ev_dir / "runs_agentic_70k.jsonl", tag)
+    if ag70_n > 0:
+        ag70_el = round(max(0.5, (ag70_sec / 2.0) / 60.0), 1) if ag70_sec > 0 else None
+        out["gate-agentic-70k"] = _entry(ag70_n, ag70_tot, f"{ag70_n}/{ag70_tot}", elapsed_min=ag70_el)
 
     # The core and extra-stress suites run `--workers {student_workers}` (12 on both nodes); per-row `seconds`
     # sum to worker-seconds, so elapsed wall time is the sum over the worker count.
@@ -1819,10 +1836,12 @@ def detect_remote_eval_progress(
         }
 
     out_prog: dict[str, dict[str, Any]] = {}
+    ag_tot = _agentic_suite_total("tasks_agentic_eval.jsonl", 36)
+    ag70_tot = _agentic_suite_total("tasks_agentic_70k.jsonl", 8)
     if counts.get("agentic", 0) > 0:
-        out_prog["gate-agentic"] = _ent(counts["agentic"], 33, f"{counts['agentic']}/33")
+        out_prog["gate-agentic"] = _ent(counts["agentic"], ag_tot, f"{counts['agentic']}/{ag_tot}")
     if counts.get("agentic70k", 0) > 0:
-        out_prog["gate-agentic-70k"] = _ent(counts["agentic70k"], 6, f"{counts['agentic70k']}/6")
+        out_prog["gate-agentic-70k"] = _ent(counts["agentic70k"], ag70_tot, f"{counts['agentic70k']}/{ag70_tot}")
     if counts.get("core", 0) > 0:
         out_prog["eval-core-s0"] = _ent(counts["core"], 1106, f"{counts['core']}/1106")
     e6, tb, tl, rp, cs = (counts.get(k, 0) for k in ("euro6", "toolbatch", "translit", "rpgbatch", "cotstress"))
@@ -4984,24 +5003,26 @@ cli_app = typer.Typer(add_completion=False, help="Live attachable cluster dashbo
 
 @cli_app.command("watch")
 def watch_cmd(
-    topology: Annotated[Path, typer.Option("--topology")] = Path("configs/topology-spark-5090.toml"),
+    topology: Annotated[
+        Path | None, typer.Option("--topology", help="Path to topology TOML (or set REFINEDML_TOPOLOGY).")
+    ] = None,
     run_name: Annotated[str | None, typer.Option("--run-name")] = None,
     interval: Annotated[float, typer.Option("--interval", min=1.0)] = 5.0,
     once: Annotated[bool, typer.Option("--once", help="Print a single snapshot and exit.")] = False,
     web: Annotated[bool, typer.Option("--web", help="Serve live web UI instead of terminal TUI.")] = False,
-    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    host: Annotated[str, typer.Option("--host")] = "0.0.0.0",
     port: Annotated[int, typer.Option("--port", min=1, max=65535)] = 8765,
     kwh_rate: Annotated[float | None, typer.Option("--kwh-rate", min=0.0)] = None,
     currency: Annotated[str | None, typer.Option("--currency")] = None,
     record_energy: Annotated[bool, typer.Option("--record-energy/--no-record-energy")] = True,
 ) -> None:
-    """Attach live TUI or Web dashboard to observe Spark + RTX 5090 status and cumulative power."""
-    from refinedml.scheduler import load_multi_topology
+    """Attach live TUI or Web dashboard to observe cluster node status and cumulative power."""
+    from refinedml.scheduler import load_multi_topology, resolve_topology_path
 
     s = get_settings()
     rate = s.energy_kwh_rate if kwh_rate is None else kwh_rate
     curr = s.energy_currency if currency is None else currency
-    topo_path = resolve_path(topology)
+    topo_path = resolve_topology_path(topology, run_name=run_name)
     cfg = load_multi_topology(topo_path)
     if web:
         run_web_dashboard(
@@ -5030,13 +5051,15 @@ def watch_cmd(
 
 @cli_app.command("meter-worker", hidden=True)
 def meter_worker_cmd(
-    topology: Annotated[Path, typer.Option("--topology")] = Path("configs/topology-spark-5090.toml"),
+    topology: Annotated[
+        Path | None, typer.Option("--topology", help="Path to topology TOML (or set REFINEDML_TOPOLOGY).")
+    ] = None,
     interval: Annotated[float, typer.Option("--interval", min=2.0)] = 10.0,
 ) -> None:
     """Background worker loop launched by `refinedml-schedule meter start`."""
-    from refinedml.scheduler import load_multi_topology
+    from refinedml.scheduler import load_multi_topology, resolve_topology_path
 
-    topo_path = resolve_path(topology)
+    topo_path = resolve_topology_path(topology)
     cfg = load_multi_topology(topo_path)
     last_mtime = topo_path.stat().st_mtime if topo_path.is_file() else 0.0
     meter = EnergyMeter()

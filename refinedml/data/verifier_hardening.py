@@ -389,6 +389,18 @@ def audit_agentic_verifiers(tasks: list[dict[str, Any]]) -> dict[str, Any]:
                     },
                 )
             )
+        # CoT-side path corruption shortcut
+        bad_th = list(ref.get("bad_think_paths") or []) or (list(ref.get("bad_paths") or []) if ref.get("check_think_paths") else [])
+        if bad_th:
+            adversarial.append(
+                (
+                    "cot_think_bad_path",
+                    {
+                        **oracle_rec,
+                        "new_turns": [{**oracle_rec["new_turns"][0], "think": f"Let me open `{bad_th[0]}` next."}],
+                    },
+                )
+            )
 
         for name, adv_rec in adversarial:
             a_res = score_run(task, adv_rec)

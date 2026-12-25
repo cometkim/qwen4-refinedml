@@ -497,3 +497,39 @@ HANDOFF Step 0 asked whether an uncensored / abliterated `Muse-Glimmer-1.5-30B` 
 - **Spellbreaker loader:** `device_map="auto"` (accelerate) offloaded Muse parameters to disk and the first forward never progressed (GPU ~1%, CPU ~97%). Use a direct `device_map="cuda:0"` load (`--loader-device-map cuda:0`; load ~366s, then 0.2s forward).
 - **vLLM 0.35 on GB10/CUDA 13.0:** default FlashAttention-2 fails with `CUDA error: the provided PTX was compiled with an unsupported toolchain`. Install `flashinfer-cubin` + `flashinfer-jit-cache` (cu130), add `ninja` and `/usr/local/cuda/bin` to PATH, then serve with `--attention-backend FLASHINFER --enforce-eager --reasoning-parser muse_glimmer --tool-call-parser muse_glimmer --language-model-only`. vLLM returns the reasoning channel as `message.reasoning` (not `reasoning_content`).
 - **Throughput:** BF16 30B dense on GB10 was ~118 tok/s aggregate at 32 concurrent requests (~16 tok/s at 4). The 90-prompt probe took ~16 min; the 40-prompt safety probe ~22 min. Plan concurrency accordingly.
+
+
+---
+
+## §8. Pre-`r5` Architectural Verification, Single-Round `Q8_0(W_bf16 + Δ)` Merge Fix & Clean-Slate `r5a` Redesign (`2026-12-25`)
+
+### 1. Re-Locked 2-Axis Primary Objective
+1. **Maximize 22-language multilingual translation, localization, and conversational quality** (natural phrasing/style/grammar, terminology/transliteration accuracy, script purity, clean direct formatting).
+2. **Zero-damage preservation of unmodified `Qwen4-35B-A3B` (`stock`) general capabilities** (coding, math, reasoning, long-horizon agentic execution).
+- *Non-Goals:* CoT compression, overthinking reduction, SBT braking, and Muse-style agentic redesign are non-regression guardrails vs `stock` ONLY — never primary training targets.
+
+### 2. Independent Red-Team Review & Raw Artifact Audit (Pre-`r5`)
+- **Why `r2–r4` `mlp.gate` Router LoRA had zero routing effect:** Raw `adapter_model.safetensors` audit showed `delta_F = 0.0016` (`max|entry| = 4.3e-5`, ~1/45 of Top-8 flip margin → `uniq160` never moved), while `r4a2` `eos-ja` (`+2.50`) and `osc` (`.942`) worsened vs `stock`.
+- **Why `r4a20` `Sandglass` collapsed to `0.286` (`54.6%` trailing syllable notes vs `stock 27.6%`):** Traced to `05_r4_anchors` CE (`93.8%` multiline / `83.6%` bold, `~40%` of `off` answer chars) + `*-note` `focus w=3.0` + zero `focus` spans on `high` translations (`0/858`) + missing `at_end` (`<|im_end|>`) `focus`.
+- **Severe `data_r4` target-language skew:** Non-agentic rows were **`41.0% → en`** (`806/1,964`; `47.2%` of `high`), while `ja high` had only **`12`** rows and `el high` had only **`8`**.
+- **Extreme `8:1` GQA constraint:** On Qwen4's 10 full-attention layers, 2 KV heads are shared across 16 Q heads — `v_proj` must stay frozen to avoid global cross-domain representation drift.
+
+### 3. Spark BF16 Verification 1 — Single-Round `Q8_0(W_bf16 + Δ)` Merge Discovery
+- **BF16 Promotion Rejected by Unmodified Basalt `v0.11.0`:** Promoting LoRA-touched `shared_expert` / `o_proj` matrices to `BF16` inside GGUF converted cleanly (`48.9s`), **but unmodified Basalt `v0.11.0` `qwen4exp` runtime rejected it** (`native dense: incompatible matrix blk.0.ffn_down_shexp.weight`). Deployment must remain standard `Q8_0`.
+- **Root Cause & Breakthrough Fix (`engines/strata/merge_peft_gguf.py --base-source auto`):**
+  - Adding small LoRA deltas (`r4a2` `o_proj` RMS `~1e-4`) onto already-quantized `Q8_0` trunk weights (`Q8_0(g + Δ)`) suffers severe dead-zone quantization snapping (`52.5%` amplitude loss, `37.2%` zero-snapped, `cos 0.519`).
+  - Adding `Δ` to the exact HF BF16 base `W_bf16` already loaded in `merge_peft_gguf.py` (`Q8_0(W_bf16 + Δ)`, gated automatically to non-QAT `Q8_0` tensors with `err < 0.015`) uses natural unbiased quantization dithering (`W_bf16 − g`) to **recover exact BF16 parity with 0 MB overhead and 100% unmodified Basalt `v0.11.0` compatibility**:
+    - Exact BF16 (`r4a2`): `ja zh_prob = 0.000278`, `euro6 NLL = 0.6181`, `math_en NLL = 0.5280`
+    - Legacy `Q8_0(g + Δ)`: `ja zh_prob = 0.000642` (**`2.31×` worse**), `euro6 NLL = 0.6765` (`+0.058`), `math_en NLL = 0.5704` (`+0.042`)
+    - Single-round **`Q8_0(W_bf16 + Δ)`**: `ja zh_prob = 0.000267` (**`-58.4%`, exact BF16 parity**), `euro6 NLL = 0.6137`, `math_en NLL = 0.5271`.
+
+### 4. Spark BF16 Verification 2 — Uncontaminated Qwen4 Architectural Probe v2
+- Real English coding/math/agentic vs `ja/ko` expert routing is strongly orthogonal (`cos = 0.06–0.08`; `L28–39` `0.040–0.047`).
+- Fixed `zh_exclusive_vs_ml` = `1.07%` only (`L0–27` shares normal CJK experts `57–59%`; JA↔ZH surface split occurs in `L28–39` `cos 0.439 → 0.142`).
+- **Key interference mechanism:** English `<think>` tokens inside multilingual prompts (`ja/ko/euro6`) exhibit **`2–3×` higher routing overlap** with `coding_en`/`agentic_en` (`euro6:th vs coding = 0.397`, `ja:th = 0.177` vs `ja:ans = 0.085`), directly justifying **`--think-ce-weight 0.05`** while keeping **`kl_think = 1.0`**.
+- `L0–11` `shared_expert` is active for both `agentic_en` (`0.70`) and `ja/ko` (`0.57–0.71`) → keep all 40 layers `shared_expert` + 10 full-attn `o_proj` under selective forward KL + stratified on-policy `stock` `kl_only` preservation anchors (`kl_only_weight = 0.50`, `kl_only_per_step = 1`).
+
+### 5. `r5a` Clean-Slate Architecture (`configs/train-r5a-kl-sft.toml`, `data_r5/`)
+- **Codebase cleanup & decoupling:** Removed 41 dead legacy scripts/configs/tests; eliminated all hardcoded topology/config names from `scheduler.py`, `dashboard.py`, `train/cli.py`, `preflight.py`, and `tests/` (`tests/test_scheduler.py` uses purely synthetic in-memory topologies).
+- **Targets:** `self_attn.o_proj` (10 layers) + `mlp.shared_expert.{gate,up,down}_proj` (40 layers) ONLY (`router_lora_rank = 0`).
+- **Data (`data_r5/`):** Curated balanced 22-language multilingual shards (`→ en <= 12%`, expanded `ja/el/pl/cs/uk/nl/sv/th/ko/zh/ar/hi` `high` + single-line/constrained `off` + clean `ja-clean` conversational + 22-lang multi-turn, 100% opening + `at_end` `<|im_end|>` `focus`, 0% `*-note`/bold/anchors/agentic CE, 0% Muse 1.5) + **`~420` on-policy unmodified `stock` `kl_only: true` preservation anchors** (real coding, math, reasoning, and `xhigh`/`high` multi-turn agentic tool use).

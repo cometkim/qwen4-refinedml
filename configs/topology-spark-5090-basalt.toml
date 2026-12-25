@@ -1,0 +1,389 @@
+# Hardware-Agnostic Declarative Basalt-Only Multi-Node Training & Evaluation DAG
+#
+# Parameterized via [vars] (`data_dir`, `train_config`, `teacher_pack`, etc.; overrideable via `--var`).
+# Zero-bundle atomic HEFT evaluation across configured GPU nodes + 4-way distributed Teacher judging.
+
+[topology]
+name = "basalt-train-eval"
+mode = "multi-node-dag"
+description = "Hardware-agnostic Basalt-only multi-node training & atomic evaluation DAG"
+max_hours = 12.0
+rebalance_drift_pct = 0.15
+rebalance_min_delta_min = 2.0
+
+[vars]
+data_dir = "data_r5"
+train_config = "configs/train-r5a-kl-sft.toml"
+teacher_pack = "models/Gemma-4-31B-it-NVFP4-F8.basalt"
+teacher_model = "gemma-4-31b-it"
+teacher_port = "8086"
+teacher_api = "http://127.0.0.1:8086/v1"
+teacher_workers = "4"
+ensure_student = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -{node_id} --ctx 32768 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {max_running} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
+ensure_student_96k = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -{node_id}-96k --ctx 98304 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running 2 --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
+ensure_teacher = "uv run python engines/basalt/prepare_eval.py --mode config-only --tag teacher --pack {teacher_pack} --alias {teacher_model} --suffix -{node_id} --ctx 32768 --kv fp8 --ple-io none --vision dynamic --reasoning-effort none --vram-reserve-mib {vram_reserve_mib} --max-running 4 --spec 0 --gpu {gpu_index} --port {teacher_port} --serve --pid-file {basalt_pid} --log-file {basalt_log}"
+
+# ---------------- Logical GPU Workers ----------------
+
+[[nodes]]
+id = "spark"
+node_type = "uma-128g"
+label = "DGX Spark GB10 (128 GB UMA · Basalt ARM64)"
+transport = "auto"
+match_gpu = "GB10"
+ssh_host_env = "SPARK_SSH_HOST"
+remote_workdir = "~/Workspace/src/github.com/cometkim/qwen4-refinedml"
+gpu_index = 0
+enabled = true
+optional = false
+capabilities = [
+    "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long", "agentic", "long-ctx", "basalt-long", "teacher", "cpu", "ext-bench",
+]
+
+[[nodes]]
+id = "rtx5090"
+node_type = "blackwell-32g"
+label = "NVIDIA RTX 5090 (32 GB GDDR7 · Basalt x64)"
+transport = "auto"
+match_gpu = "RTX 5090"
+ssh_host_env = "RTX5090_SSH_HOST"
+gpu_index = 1
+enabled = true
+optional = true
+capabilities = ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu", "ext-bench"]
+[nodes.vars]
+sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
+
+# ---------------- Strict Data Audit, Clean Assembly & Training ----------------
+
+[[tasks]]
+id = "data-verify"
+name = "Strict Verify & Assemble Dataset"
+role = "data"
+workload = "io_cpu"
+work_units = 1.0
+requires = ["train"]
+movable = false
+priority = 100
+cmd = "uv run refinedml-data verify --data-dir {data_dir} --eval-dir data/eval_suites --strict && uv run refinedml-data assemble --data-dir {data_dir} --mode full --out runs/assembled/train-{run_name}.jsonl"
+
+[[tasks]]
+id = "train-s1"
+name = "Stage 1 LoRA Training ({run_name})"
+role = "train"
+workload = "train"
+work_units = 110.0
+depends_on = ["data-verify"]
+requires = ["train"]
+movable = false
+priority = 100
+cmd = "uv run refinedml-train --config {train_config} --train runs/assembled/train-{run_name}.jsonl --run-name {run_name}"
+
+[[tasks]]
+id = "diag-loop-64k"
+name = "Multilingual 64K-70K Loop & Preservation Diag"
+role = "gate"
+workload = "memory_heavy"
+work_units = 28.0
+depends_on = ["train-s1"]
+requires = ["train"]
+movable = false
+priority = 96
+allow_fail = true
+cmd = "uv run --extra train python refinedml/eval/scripts/p4_loop_diag.py --weights weights/Qwen4-35B-A3B --adapter runs/train/{run_name}/final --ctx 64k --test-k16 --rollout --chunk 2048 --out runs/train/{run_name}/loop-diag-64k.json"
+
+[[tasks]]
+id = "gate-agentic-70k"
+name = "70K Non-Regression Guardrail (6 · 96K ctx)"
+role = "gate"
+workload = "memory_heavy"
+work_units = 5.0
+depends_on = ["gate-agentic", "diag-loop-64k"]
+requires = ["long-ctx"]
+priority = 92
+cmd = "{ensure_student_96k} && uv run --extra eval refinedml-eval --suites agentic-70k --tag {tag} --workers 2 --student-api {student_api}"
+
+# ---------------- Dynamic Atomic HEFT-Placed Evaluations ----------------
+
+[[tasks]]
+id = "gate-agentic"
+name = "Non-Regression Agentic Guardrail (33)"
+role = "gate"
+workload = "compute_heavy"
+work_units = 10.0
+depends_on = ["train-s1"]
+requires = ["agentic"]
+priority = 95
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites agentic --tag {tag} --workers 4 --student-api {student_api}"
+
+[[tasks]]
+id = "eval-core-s0"
+name = "Core Held-Out Suite (1,106)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 117.6
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 90
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites core --tag {tag} --seed 0 --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-euro6"
+name = "Euro6 6-Language Held-Out Suite (162)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 13.5
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 85
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites euro6 --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-toolbatch"
+name = "Large-Batch & Multi-Tool Stress (24)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 6.0
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 84
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites toolbatch --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-rpgbatch"
+name = "RPG-Maker Batch & Control-Code Stress (12)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 4.0
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 81
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites rpgbatch --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-translit"
+name = "Transliteration & 20-Lang SFX (48)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 2.5
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 74
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites translit --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-cotstress"
+name = "CoT-Collapse & Rare-Vocab Stress (6)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 2.0
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 74
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites cotstress --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-meme"
+name = "Index-Translate MEME (1,200)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 9.5
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 83
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites meme --tag {tag} --workers {short_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-pfgen-a"
+name = "Japanese pfgen Shard A (1..15)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 41.8
+depends_on = ["gate-agentic"]
+requires = ["ext-bench"]
+priority = 82
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites pfgen-a --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-pfgen-b"
+name = "Japanese pfgen Shard B (16..30)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 41.8
+depends_on = ["gate-agentic"]
+requires = ["ext-bench"]
+priority = 80
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites pfgen-b --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-humaneval"
+name = "HumanEval Pass@1 (164)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 14.5
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 76
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites humaneval --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-mmlu"
+name = "MMLU Letter-Only (300)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 3.5
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 75
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites mmlu --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-gsm8k"
+name = "GSM8K (40) + Everyday Think (16)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 5.1
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 75
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites gsm8k --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-jaclean-pp15"
+name = "Japanese ja-clean pp15 (300)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 17.1
+depends_on = ["gate-agentic"]
+requires = ["ext-bench"]
+priority = 73
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites jaclean-pp15 --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-jaclean-pp0"
+name = "Japanese ja-clean pp0 (300)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 12.5
+depends_on = ["gate-agentic"]
+requires = ["ext-bench"]
+priority = 72
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites jaclean-pp0 --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-insttrans-a"
+name = "Index-Translate InstTrans Shard A (300)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 18.2
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 72
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites insttrans-a --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-insttrans-b"
+name = "Index-Translate InstTrans Shard B (300)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 18.2
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 71
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites insttrans-b --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "eval-sandglass"
+name = "Index-Translate Sandglass (3,600)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 26.6
+depends_on = ["gate-agentic"]
+requires = ["eval-long"]
+priority = 70
+cmd = "{ensure_student} && uv run --extra eval refinedml-eval --suites sandglass --tag {tag} --workers {short_workers} --student-api {student_api}"
+
+# ---------------- 4-Way Distributed Teacher Judging, CPU QE & Final Aggregation ----------------
+
+[[tasks]]
+id = "eval-qe"
+name = "MetricX-24 QE (CPU, 264 pairs)"
+role = "eval"
+workload = "io_cpu"
+work_units = 3.0
+depends_on = ["eval-core-s0"]
+requires = ["metricx"]
+preferred_node = "rtx5090"
+movable = false
+priority = 70
+cmd = "uv run refinedml-schedule sync-results --topology {topology} --tag {tag} --run-name {run_name} && uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate refinedml-eval --score metricx --tags {tag}"
+
+[[tasks]]
+id = "teacher-judge"
+name = "Gemma-4 Core Judge (146)"
+role = "teacher"
+workload = "compute_heavy"
+work_units = 6.3
+depends_on = ["eval-core-s0"]
+requires = ["teacher"]
+priority = 69
+cmd = "{ensure_teacher} && uv run --extra eval refinedml-teacher judge --tags {tag} --workers {teacher_workers} --teacher-api {teacher_api} --teacher-model {teacher_model}"
+
+[[tasks]]
+id = "teacher-eye"
+name = "Gemma-4 Teacher's Eye (300)"
+role = "teacher"
+workload = "compute_heavy"
+work_units = 14.7
+depends_on = ["eval-core-s0"]
+requires = ["teacher"]
+priority = 68
+cmd = "{ensure_teacher} && uv run --extra eval refinedml-teacher spans --tags {tag} --limit 300 --workers {teacher_workers} --teacher-api {teacher_api} --teacher-model {teacher_model}"
+
+[[tasks]]
+id = "teacher-meme-a"
+name = "Gemma-4 MEME Judge Shard A (600)"
+role = "teacher"
+workload = "compute_heavy"
+work_units = 37.8
+depends_on = ["eval-meme"]
+requires = ["teacher"]
+priority = 67
+cmd = "{ensure_teacher} && uv run --extra eval refinedml-eval --score meme-judge-a --tags {tag} --workers {teacher_workers} --teacher-api {teacher_api} --teacher-model {teacher_model}"
+
+[[tasks]]
+id = "teacher-meme-b"
+name = "Gemma-4 MEME Judge Shard B (600)"
+role = "teacher"
+workload = "compute_heavy"
+work_units = 37.8
+depends_on = ["eval-meme"]
+requires = ["teacher"]
+priority = 66
+cmd = "{ensure_teacher} && uv run --extra eval refinedml-eval --score meme-judge-b --tags {tag} --workers {teacher_workers} --teacher-api {teacher_api} --teacher-model {teacher_model}"
+
+[[tasks]]
+id = "stop-spark-basalt"
+name = "Stop Spark Basalt Server"
+role = "score"
+workload = "io_cpu"
+work_units = 0.2
+depends_on = ["eval-core-s0", "eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-humaneval", "eval-mmlu", "eval-gsm8k", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b"]
+requires = ["long-ctx"]
+movable = false
+allow_fail = true
+priority = 62
+cmd = "uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid}"
+
+[[tasks]]
+id = "score-summary"
+name = "CPU Unified Scorecard"
+role = "score"
+workload = "io_cpu"
+work_units = 1.5
+depends_on = ["eval-core-s0", "eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-humaneval", "eval-mmlu", "eval-gsm8k", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b", "stop-spark-basalt"]
+requires = ["cpu"]
+preferred_node = "rtx5090"
+movable = false
+priority = 60
+cmd = "uv run refinedml-schedule sync-results --topology {topology} --tag {tag} --run-name {run_name} && uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid} && uv run refinedml-eval --score goals,euro6,toolbatch,translit,rpgbatch,cotstress,agentic,agentic-70k,pfgen,jaclean,ibench --tags stock,v21gl0,p4zfh0,r1b0,r2b0,muse15,r4a20,{tag}"

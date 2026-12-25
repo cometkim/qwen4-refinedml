@@ -86,11 +86,41 @@ def test_agentic_gate_tasks_pass_oracle_and_block_shortcuts() -> None:
         assert rep["hardened"] is True, f"{fname} verifier audit failed: {rep}"
         if fname == "tasks_agentic_eval.jsonl":
             by_id = {t["id"]: t for t in tasks}
+            assert len(tasks) == 33
             assert "표준 한국어" in by_id["ag-gloss-03"]["turns"][-1]["content"]
             assert "검증되어 있습니다" in by_id["ag-subagent-01"]["turns"][-1]["content"]
             assert "Items.json" not in by_id["ag-30k-bash-01"]["turns"][1]["content"]
         else:
             by_id = {t["id"]: t for t in tasks}
+            assert len(tasks) == 6
             # 70K duplicate-Bash traps must remain strictly enforced
             assert by_id["ag70k-bash-en"]["ref"]["forbid_repeat_cmd"] == "extract_batch.py"
             assert by_id["ag70k-bash-ko"]["ref"]["forbid_repeat_cmd"] == "extract_batch.py"
+
+
+def test_structural_cot_echo_bloat_and_path_bleed_detectors() -> None:
+    # 1. Surface-agnostic cross-turn <think> opening copy (>=3x of ANY normalized template)
+    prior = [
+        {"role": "assistant", "think": "Let me verify the relative output directory for batch1.txt before running."},
+        {"role": "assistant", "think": "Let me verify the relative output directory for batch2.txt before running."},
+    ]
+    bad_new = [{"role": "assistant", "think": "Let me verify the relative output directory for batch3.txt before running."}]
+    ok_new = [{"role": "assistant", "think": "Proceeding directly to read summary.txt."}]
+    assert ag.detect_think_tic_echo(bad_new, prior)[0] is True
+    assert ag.detect_think_tic_echo(ok_new, prior)[0] is False
+
+    # 2. Keyword-agnostic single-turn CoT bloat upper bound
+    assert ag.detect_cot_overthink([{"role": "assistant", "think": "x" * 16500, "tool_calls": []}])[0] is True
+    assert ag.detect_cot_overthink([{"role": "assistant", "think": "Concise plan.", "tool_calls": []}])[0] is False
+
+    # 3. CoT-side Katakana<->Hangul path bleed scoped to must_paths stems
+    ref = {"must_paths": ["projects/CHRONO SAGA -クロノ サーガ-_v1.2/STATUS.md"], "bad_think_paths": ["크로노 서가"]}
+    assert any("think_script_bleed" in h for h in ag.detect_cot_path_bleed("Open projects/CHRONO SAGA -クロノ サー가-_v1.2.", ref))
+    assert ag.detect_cot_path_bleed("Using projects/CHRONO SAGA -クロノ サーガ-_v1.2 cleanly.", ref) == []
+
+    # 4. Cross-turn visible sentence echo on consecutive tool turns (normal intent->done transition allowed)
+    t_a = {"role": "assistant", "answer": "RPG Maker MZ 기반 게임이네요. 구조를 확인하겠습니다.", "tool_calls": [{"name": "Bash"}]}
+    t_b = {"role": "assistant", "answer": "RPG Maker MZ 게임입니다. 구조를 더 확인하겠습니다.", "tool_calls": [{"name": "Bash"}]}
+    t_done = {"role": "assistant", "answer": "RPG Maker MZ 기반 게임입니다. 구조 확인을 완료했습니다.", "tool_calls": []}
+    assert ag.detect_cross_turn_ans_echo([], [t_a, t_b])[0] is True
+    assert ag.detect_cross_turn_ans_echo([], [t_a, t_done])[0] is False

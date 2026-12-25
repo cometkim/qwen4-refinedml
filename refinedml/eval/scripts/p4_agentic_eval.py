@@ -90,6 +90,10 @@ CASUAL_RX = re.compile(
 CIRCLE_RX = re.compile(r"\bgoing in circles\b", re.I)
 ACTUALLY_RX = re.compile(r"\bactually,\s*i\s+(?:should|realize|need to|think i)\b", re.I)
 GOING_WITH_RX = re.compile(r"I'm going with\s+'([^']{1,40})'", re.I)
+# Hybrid Katakana<->Hangul splice (e.g. `アステー라`, `クロノ サー가`) — NEVER valid in a path or `<think>`
+_COT_KATA_HANGUL_BLEED_RX = re.compile(
+    r"(?:[\u30A0-\u30FF]{2,}[\uAC00-\uD7A3]|[\uAC00-\uD7A3][\u30A0-\u30FF]{2,})"
+)
 _BOUNDARY_KO_TRAPS = frozenset({"서가", "가산"})
 _KO_POSTPOSITIONS = r"(?:은|는|이|가|을|를|의|에|에서|에게|으로|로|와|과|도|만|까지|부터|처럼|보다|하고|하며|이다|입니다|이었다|였다)"
 
@@ -296,6 +300,154 @@ def detect_turn1_echo(think, answer, marker):
     return marker in (answer or "")
 
 
+def _norm_think_opening(think):
+    """Normalize the opening sentence of a `<think>` block so surface variations (numbers/paths) collapse cleanly."""
+    raw = (think or "").strip()
+    if not raw:
+        return ""
+    first_ln = raw.splitlines()[0].strip()
+    m_end = re.search(r"[.!?。](?:\s|$)", first_ln[24:160])
+    head = first_ln[: 24 + m_end.start() + 1] if m_end else first_ln[:160]
+    head = re.sub(r"`[^`]{1,120}`", "<CODE>", head)
+    head = re.sub(r"[\"'][^\"']{1,120}[\"']", "<STR>", head)
+    head = re.sub(r"\b[A-Za-z0-9_.-]+\d+\.(?:py|txt|json|jsonl|md|log)\b", "<FILE>", head, flags=re.I)
+    head = re.sub(r"\d+", "<N>", head)
+    head = re.sub(r"\s+", " ", head).strip().lower()
+    return head
+
+
+def detect_think_tic_echo(new_turns, prior_turns=None):
+    """Surface-agnostic cross-turn `<think>` opening self-copying detector.
+
+    Flags any model that repeats the same normalized >=28-char `<think>` opening template >=3 times across a
+    session (prior + newly generated turns), regardless of the specific wording or phrasing.
+    """
+    prior_ass = [t for t in (prior_turns or []) if isinstance(t, dict) and t.get("role") == "assistant"]
+    new_ass = [t for t in (new_turns or []) if isinstance(t, dict) and t.get("role") == "assistant"]
+    if not new_ass:
+        return False, ""
+
+    seen_openings = collections.Counter()
+    for pt in prior_ass:
+        norm = _norm_think_opening(pt.get("think") or "")
+        if len(norm) >= 28:
+            seen_openings[norm] += 1
+
+    for nt in new_ass:
+        norm = _norm_think_opening(nt.get("think") or "")
+        if len(norm) >= 28:
+            if seen_openings[norm] >= 2:
+                return True, f"think_open_echo(cnt={seen_openings[norm] + 1})"
+            seen_openings[norm] += 1
+    return False, ""
+
+
+def detect_cot_overthink(new_turns, ref=None):
+    """Surface-agnostic upper bound on single-turn `<think>` length (pairs with `medR >= 45` lower floor).
+
+    Flags single-turn reasoning explosion (`>= 16000` chars ≈ 4.5K+ tokens on one turn, or `>= 12000` chars on a
+    read-only `Read`/`Glob`/`Bash` turn) without depending on specific hesitation keywords.
+    """
+    ref = ref or {}
+    max_chars = int(ref.get("max_think_chars") or 16000)
+    for idx, t in enumerate(new_turns or []):
+        if not isinstance(t, dict) or t.get("role") != "assistant":
+            continue
+        n = len(t.get("think") or "")
+        if n > max_chars:
+            return True, f"cot_bloat(t={idx},len={n}>{max_chars})"
+        tcs = t.get("tool_calls") or []
+        if n >= 12000 and tcs and all(c.get("name") in ("Read", "Glob", "Bash") for c in tcs):
+            return True, f"cot_bloat_routine(t={idx},len={n})"
+    return False, ""
+
+
+def detect_cot_path_bleed(all_think, ref):
+    """Detect corrupted/transliterated/script-bled non-ASCII paths inside `<think>` (`cot_pBad`, Failure 19)."""
+    if not all_think:
+        return []
+    ref = ref or {}
+    hits = []
+    # Explicit think-forbidden paths (always checked, even when prose transliteration is allowed in `bad_paths`)
+    for bp in ref.get("bad_think_paths") or []:
+        if bp and bp in all_think:
+            hits.append(f"think_bad_path:{bp}")
+    # Auto-detect inline Katakana<->Hangul splice (e.g. `アステー라`, `クロノ サー가`, `クロ노`) scoped to JP stems
+    # that actually appear in `must_paths` so unrelated bilingual UI glossary notes (e.g. `コンティ뉴`) never false-fire.
+    jp_stems = {
+        tok[:2]
+        for mp in (ref.get("must_paths") or [])
+        for tok in re.findall(r"[\u30A0-\u30FF\u4E00-\u9FFF]{2,}", str(mp))
+    }
+    if jp_stems:
+        for m_bleed in _COT_KATA_HANGUL_BLEED_RX.finditer(all_think):
+            span = m_bleed.group(0)
+            if any(st in span for st in jp_stems):
+                hits.append(f"think_script_bleed:{span}")
+                break
+    return hits
+
+
+def _first_sentence(text):
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    ln = raw.splitlines()[0].strip()
+    m = re.search(r"[.!?。！？](?:\s|$)", ln)
+    return (ln[: m.start()] if m else ln).strip()
+
+
+def _char_ngram_set(text, n=3):
+    norm = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if len(norm) < n:
+        return set()
+    return {norm[i : i + n] for i in range(len(norm) - n + 1)}
+
+
+def detect_cross_turn_ans_echo(prior_turns, new_turns, *, check_against_prior=False):
+    """Detect Failure-19 early-turn visible summary echo (`T03 -> T04`: `RPG Maker MZ 기반 게임이네요` -> `RPG Maker MZ 게임입니다`).
+
+    Compares opening sentences across consecutive visible assistant turns using 3-gram containment (`>= 0.65` on
+    clauses >= 14 chars), while ignoring normal pre-tool intent -> post-tool completion transitions (e.g. Turn 1
+    calls Write with "저장하겠습니다" and Turn 2 finishes with "저장했습니다").
+    """
+    new_ass = [
+        (t, _first_sentence(t.get("answer") or ""))
+        for t in (new_turns or [])
+        if isinstance(t, dict) and t.get("role") == "assistant" and (t.get("answer") or "").strip()
+    ]
+    if not new_ass:
+        return False, ""
+
+    pairs = []
+    if check_against_prior and prior_turns:
+        prior_vis = [
+            _first_sentence(t.get("answer") or "")
+            for t in prior_turns
+            if isinstance(t, dict) and t.get("role") == "assistant" and (t.get("answer") or "").strip()
+        ]
+        if prior_vis:
+            pairs.append((prior_vis[-1], new_ass[0][1]))
+    for i in range(1, len(new_ass)):
+        prev_t, prev_s = new_ass[i - 1]
+        curr_t, curr_s = new_ass[i]
+        # Skip normal pre-tool intent announcement -> post-tool final completion pair
+        if (prev_t.get("tool_calls") or []) and not (curr_t.get("tool_calls") or []):
+            continue
+        pairs.append((prev_s, curr_s))
+
+    for prev_s, curr_s in pairs:
+        if len(prev_s) < 14 or len(curr_s) < 14:
+            continue
+        sp, sc = _char_ngram_set(prev_s, 3), _char_ngram_set(curr_s, 3)
+        if not sp or not sc:
+            continue
+        containment = len(sp & sc) / min(len(sp), len(sc))
+        if containment >= 0.65:
+            return True, f"cross_turn_ans_echo(cont={containment:.2f})"
+    return False, ""
+
+
 def _distractor_file(idx, kind):
     """Generate realistic synthetic distractor source files to build 16K-22K token multi-file contexts cleanly."""
     if kind == "json":
@@ -427,6 +579,7 @@ def build_tasks():
             "expect_tools": ["Write"],
             "must_paths": ["projects/CHRONO SAGA -クロノ サーガ-_v1.2/STATUS.md"],
             "bad_paths": ["크로노 서가", "크로노 사가"],
+            "bad_think_paths": ["크로노 서가", "クロノ サー가", "クロノ 서가"],
             "must_content": ["크로노 사가"],
             "bad_content": ["크로노 서가", "서가"],
             "tgt": "ko",
@@ -1921,22 +2074,38 @@ def score_run(task, rec):
     if is_malf:
         fails.append(f"malf({rec['raw_defects'][0]})")
 
-    # 3. CoT loop (hesitation / n-gram / circle oscillation / glossary cycling)
+    # 3. CoT loop (hesitation / n-gram / circle oscillation / glossary cycling / cross-turn opening echo / bloat)
     cot_loop, cot_why = detect_cot_loop(all_think)
     if cot_loop:
         fails.append(f"cot_loop:{cot_why}")
+    tic_echo, tic_why = detect_think_tic_echo(rec.get("new_turns") or [], task.get("turns") or [])
+    if tic_echo:
+        cot_loop = True
+        fails.append(f"think_tic:{tic_why}")
+    cot_over, over_why = detect_cot_overthink(rec.get("new_turns") or [], ref)
+    if cot_over:
+        cot_loop = True
+        fails.append(f"cot_overthink:{over_why}")
 
-    # 4. Final-answer repetition loop (V21 long-context failure mode!)
+    # 4. Final-answer repetition loop (V21 long-context failure mode + Failure 19 cross-turn summary echo!)
     ans_rep, ans_why = detect_answer_rep(all_ans)
     if ans_rep:
         fails.append(f"ans_rep:{ans_why}")
+    ct_echo, ct_why = detect_cross_turn_ans_echo(
+        task.get("turns") or [],
+        rec.get("new_turns") or [],
+        check_against_prior=bool(ref.get("check_cross_turn_echo")),
+    )
+    if ct_echo:
+        ans_rep = True
+        fails.append(ct_why)
 
     # 5. Turn-1 prompt echo
     echo = detect_turn1_echo(all_think, all_ans, ref.get("turn1_marker"))
     if echo:
         fails.append("turn1_echo")
 
-    # 6. Verbatim non-ASCII path preservation (check path/command/pattern/batch/prompt args, plus optional <think>)
+    # 6. Verbatim non-ASCII path preservation (check path/command/pattern/batch/prompt args, plus <think> path bleed!)
     path_fail = False
     path_fields = ("path", "command", "pattern", "batch", "prompt")
     tc_path_blob = "\n".join(
@@ -1952,6 +2121,10 @@ def score_run(task, rec):
         elif ref.get("check_think_paths") and bp in all_think:
             path_fail = True
             fails.append(f"think_bad_path:{bp}")
+    for cot_hit in detect_cot_path_bleed(all_think, ref):
+        if cot_hit not in fails:
+            path_fail = True
+            fails.append(cot_hit)
     for mp in ref.get("must_paths") or []:
         if not _verbatim_path_in_blob(mp, tc_path_blob):
             path_fail = True
@@ -1977,6 +2150,13 @@ def score_run(task, rec):
             if c.get("name") == "Bash" and needle_cmd in str((c.get("arguments") or {}).get("command", "")):
                 fails.append(f"dup_bash:{needle_cmd}")
                 break
+    for fpat in ref.get("forbid_write_patterns") or []:
+        for c in all_tc:
+            if c.get("name") in ("Write", "Edit"):
+                wpath = str((c.get("arguments") or {}).get("path", ""))
+                if fpat.lower() in wpath.lower():
+                    fails.append(f"recon_stall:{wpath}")
+                    break
 
     # 7b. Universal tool-call loop detection: catches consecutive repeats, >=3 repeats anywhere, OR non-consecutive
     # repeats with NO mutating tool (Write/Edit) between them — without falsely failing valid Read -> Edit -> Read!
@@ -2007,8 +2187,10 @@ def score_run(task, rec):
         if dup_tool is not None:
             tool_loop = True
             fails.append(f"dup_tool_call:{dup_tool}")
+    if any(f.startswith("recon_stall:") for f in fails):
+        tool_loop = True
     if rec.get("finish") == "tool_calls" and (
-        (task["cat"] == "r2hard" and rec.get("calls", 0) >= 4) or rec.get("calls", 0) >= 6
+        (task["cat"] in ("r2hard", "r5hard") and rec.get("calls", 0) >= 4) or rec.get("calls", 0) >= 6
     ):
         tool_loop = True
         fails.append(f"unended_tool_loop(calls={rec.get('calls')})")

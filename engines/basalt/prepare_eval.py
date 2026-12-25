@@ -339,6 +339,7 @@ def prepare(
             "src_trunk_name": trunk_src.name,
             "base_pack_name": base_pack_path.name if base_pack_path else "",
             "dflash2": df2_path.name if (df2_path and conv_supports_drafter) else "",
+            "merge_base_source": "auto",
         }
         with _pack_lock(out_pack.with_suffix(".basalt.lock")):
             cached = False

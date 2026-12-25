@@ -959,10 +959,13 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
 def combine_pass_losses(
     *,
     ce=None,
-    n_ce=0,
+    n_ce=0.0,
     kl_sum=0.0,
     n_kl=0.0,
     kl_anchor=0.0,
+    kl_only_sum=0.0,
+    n_kl_only=0.0,
+    kl_only_weight=0.0,
     banned=None,
     n_ban=0,
     ban_scale=0.0,
@@ -972,9 +975,9 @@ def combine_pass_losses(
     kd_norm=0.0,
     kd_weight=1.0,
 ):
-    """Combine supervised CE + additive KL/script-ban auxiliaries + optional on-policy KD without diluting CE/KL."""
+    """Combine supervised CE + additive KL/script-ban auxiliaries + independent kl_only preservation KL + optional KD."""
     sup_loss = None
-    if ce is not None and n_ce > 0:
+    if ce is not None and float(n_ce) > 0.0:
         sup_loss = ce / float(n_ce)
         if kl_anchor > 0.0 and n_kl > 0.0:
             sup_loss = sup_loss + float(kl_anchor) * (kl_sum / float(n_kl))
@@ -982,14 +985,20 @@ def combine_pass_losses(
             sup_loss = sup_loss + float(ban_scale) * (banned / float(n_ban))
         if words is not None and eng_scale > 0.0 and n_ban > 0:
             sup_loss = sup_loss + float(eng_scale) * (words / float(n_ban))
+    klo_loss = None
+    if kl_only_weight > 0.0 and n_kl_only > 0.0:
+        klo_loss = float(kl_only_weight) * (kl_only_sum / float(n_kl_only))
     if sup_loss is not None and kd_loss is not None and kd_norm > 0.0:
         w_kd = float(kd_norm) * float(kd_weight)
-        return (sup_loss * float(n_ce) + kd_loss * w_kd) / (float(n_ce) + w_kd)
+        out = (sup_loss * float(n_ce) + kd_loss * w_kd) / (float(n_ce) + w_kd)
+        return out + klo_loss if klo_loss is not None else out
     if sup_loss is not None:
-        return sup_loss
+        return sup_loss + klo_loss if klo_loss is not None else sup_loss
     if kd_loss is not None:
-        return kd_loss
-    raise ValueError("combine_pass_losses: pass has neither supervised CE nor KD tokens")
+        return kd_loss + klo_loss if klo_loss is not None else kd_loss
+    if klo_loss is not None:
+        return klo_loss
+    raise ValueError("combine_pass_losses: pass has neither supervised CE, kl_only, nor KD tokens")
 
 
 def ban_banner(a, group_of, foreign, english):
@@ -1007,40 +1016,63 @@ def ban_banner(a, group_of, foreign, english):
         ", ".join("%s %d" % (g, int(foreign[i].sum())) for i, g in enumerate(GROUPS)))
 
 
-def plan_epoch(data, accum, batch, token_cap, bucket):
+def plan_epoch(data, accum, batch, token_cap, bucket, kl_only_rows=None, kl_only_per_step=1):
     """the optimizer steps of one epoch over the examples, each the list of its passes: the step's examples sorted by
     length and cut into passes of up to `batch` examples that padded stay under `token_cap` tokens; with --bucket the
     examples sorted by length and shuffled inside windows of bucket x accum examples, so that a step's examples are of
-    much the same length and little of a padded pass is padding, the steps themselves shuffled - what the trainer
-    follows, made here for a dry run too (no model, no time)"""
+    much the same length and little of a padded pass is padding, the steps themselves shuffled.
+    When `kl_only_rows` is non-empty and `kl_only_per_step > 0`, `kl_only` preservation anchors are stratified evenly
+    into every supervised optimizer step as dedicated pass(es) (preventing pure-kl_only AdamW oscillation and avoiding
+    padding short translation rows to long coding/agentic anchor lengths)."""
+    def pack_group(seq):
+        groups, group = [], []
+        for k in sorted(seq, key=lambda m: len(data[m][0])):
+            if group and (len(group) == batch or (len(group) + 1) * len(data[k][0]) > token_cap):
+                groups.append(group)
+                group = []
+            group.append(k)
+        if group:
+            groups.append(group)
+        return groups
+
     def steps_of(seq):
         for b in range(0, len(seq), accum):
-            groups, group = [], []
-            for k in sorted(seq[b:b + accum], key=lambda m: len(data[m][0])):
-                if group and (len(group) == batch or (len(group) + 1) * len(data[k][0]) > token_cap):
-                    groups.append(group)
-                    group = []
-                group.append(k)
-            if group:
-                groups.append(group)
-            yield groups
+            yield pack_group(seq[b:b + accum])
 
-    seq = list(range(len(data)))
+    klo_set = set(kl_only_rows or ()) if kl_only_per_step > 0 else set()
+    sup_seq = [i for i in range(len(data)) if i not in klo_set]
+    klo_seq = [i for i in range(len(data)) if i in klo_set]
+    if not sup_seq:
+        sup_seq, klo_seq = klo_seq, []
     if bucket <= 1:
-        random.shuffle(seq)
-        return list(steps_of(seq))
-    w = bucket * accum
-    ordered = sorted(seq, key=lambda m: len(data[m][0]))
-    out = []
-    for i in range(0, len(ordered), w):
-        block = ordered[i:i + w]
-        random.shuffle(block)
-        out += list(steps_of(block))
-    random.shuffle(out)
+        random.shuffle(sup_seq)
+        out = list(steps_of(sup_seq))
+    else:
+        w = bucket * accum
+        ordered = sorted(sup_seq, key=lambda m: len(data[m][0]))
+        out = []
+        for i in range(0, len(ordered), w):
+            block = ordered[i:i + w]
+            random.shuffle(block)
+            out += list(steps_of(block))
+        random.shuffle(out)
+    if klo_seq and kl_only_per_step > 0 and out:
+        pool = list(klo_seq)
+        random.shuffle(pool)
+        cur = 0
+        for step_passes in out:
+            picked = []
+            for _ in range(int(kl_only_per_step)):
+                if cur >= len(pool):
+                    random.shuffle(pool)
+                    cur = 0
+                picked.append(pool[cur])
+                cur += 1
+            step_passes.extend(pack_group(picked))
     return out
 
 
-def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of=None, exit_rows=None, dropped_by_group=None):     # rows: the lines kept, in the order of data
+def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of=None, exit_rows=None, dropped_by_group=None, kl_only_rows=None):     # rows: the lines kept, in the order of data
     """--dry-run: everything checked that can be checked without the model - the lines, the teacher's signals, the
     checkpoint gone on from, the validation file, the output folder - and the plan printed with its cost; exits 1 on
     anything that would waste the run"""
@@ -1132,8 +1164,9 @@ def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of
         eng_on = a.script_ban_english > 0 or a.script_ban_english_answer > 0
         try:
             group_of, foreign, english = script_ban_tables(a.weights)
-            learned = sum(sum(1 for x in lab if x >= 0) for _, lab in data)
-            carrying = sum(int((group_of[torch.tensor([x for x in lab if x >= 0], dtype=torch.long)] >= 0).sum()) for _, lab in data)
+            klo_set_dry = set(kl_only_rows or ())
+            learned = sum(sum(1 for x in lab if x >= 0) for j, (_, lab) in enumerate(data) if j not in klo_set_dry)
+            carrying = sum(int((group_of[torch.tensor([x for x in lab if x >= 0], dtype=torch.long)] >= 0).sum()) for j, (_, lab) in enumerate(data) if j not in klo_set_dry)
             print("the script-ban loss at %.2f (under %.0e%s): %d of %d learned tokens carry it; the tokens with letters of a script a group never writes: %s%s" % (
                 a.script_ban, a.script_ban_eps, "; and at %.2f on the English words" % a.script_ban_english if eng_on else "", carrying, learned,
                 ", ".join("%s %d" % (g, int(foreign[i].sum())) for i, g in enumerate(GROUPS)),
@@ -1151,13 +1184,20 @@ def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of
     rtr_info = f" router_lora=r{a.router_lora_rank}/a{a.router_lora_alpha:g}(x{a.router_lr_mult:g})" if getattr(a, "router_lora_rank", 0) > 0 else ""
     print("LoRA: r=%d alpha=%d rslora=%s (scale %.2f) targets=%s%s" % (a.rank, a.alpha, a.rslora, scale_eff, targets, rtr_info))
     if a.kl_anchor > 0:
-        n_learn_tot = sum(sum(1 for x in lab if x >= 0) for _, lab in data)
-        n_exit_tok = sum(sum(1 for x in data[j][1] if x >= 0) for j in (exit_rows or ()))
-        n_foc_tok = sum(len(v) for j, v in (focus_of or {}).items() if j not in (exit_rows or ())) if a.kl_exempt_focus else 0
+        klo_set_dry = set(kl_only_rows or ())
+        n_learn_tot = sum(sum(1 for x in lab if x >= 0) for j, (_, lab) in enumerate(data) if j not in klo_set_dry)
+        n_exit_tok = sum(sum(1 for x in data[j][1] if x >= 0) for j in (exit_rows or ()) if j not in klo_set_dry)
+        n_foc_tok = sum(len(v) for j, v in (focus_of or {}).items() if j not in (exit_rows or ()) and j not in klo_set_dry) if a.kl_exempt_focus else 0
         print("KL anchor: %.3f (%s), exempt_focus=%s, exempt_exit_rows=%d (%d tok), exempt_focus_tok=%d, active_kl_tok~%d/%d" % (
             a.kl_anchor, a.kl_mode, a.kl_exempt_focus, len(exit_rows or ()), n_exit_tok, n_foc_tok,
             max(0, n_learn_tot - n_exit_tok - n_foc_tok), n_learn_tot))
-    p = plan_epoch(data, a.accum, a.batch, a.token_cap, a.bucket)
+    if kl_only_rows:
+        n_klo_tok = sum(sum(1 for x in data[j][1] if x >= 0) for j in kl_only_rows)
+        print("kl_only preservation anchors: %d rows (%d learned tok), weight=%.3f, %d/step (stratified, CE=0, script_ban=OFF)" % (
+            len(kl_only_rows), n_klo_tok, a.kl_only_weight, a.kl_only_per_step))
+    if a.think_ce_weight != 1.0:
+        print("think_ce_weight: %.3f (kl_think stays 1.0)" % a.think_ce_weight)
+    p = plan_epoch(data, a.accum, a.batch, a.token_cap, a.bucket, kl_only_rows=kl_only_rows, kl_only_per_step=a.kl_only_per_step)
     passes = [g for st in p for g in st]
     real = sum(len(data[j][0]) for g in passes for j in g)
     padded = sum(len(g) * max(len(data[j][0]) for j in g) for g in passes)
@@ -1268,6 +1308,12 @@ def main():
                     help="KL direction: forward KL(p_ref || p_theta) is mode-covering (default); reverse KL(p_theta || p_ref) is mode-seeking")
     ap.add_argument("--kl-exempt-focus", action=argparse.BooleanOptionalAction, default=True,
                     help="set KL weight to 0 on teacher-edited focus spans (and always on loop-exit antidote rows) so stock does not fight teacher edits (default: True)")
+    ap.add_argument("--think-ce-weight", type=float, default=1.0,
+                    help="CE weight on <think> tokens (0.0-1.0; default 1.0). Values like 0.05-0.15 prevent off-policy CoT CE dominance while keeping kl_think anchored at 1.0")
+    ap.add_argument("--kl-only-weight", type=float, default=0.5,
+                    help="Forward-KL weight for `kl_only=true` preservation anchor rows (CE=0, script_ban=OFF; default 0.5)")
+    ap.add_argument("--kl-only-per-step", type=int, default=1,
+                    help="number of stratified `kl_only` preservation anchors injected per optimizer step (0 disables stratification; default 1)")
     ap.add_argument("--checkpoint-above", type=int, default=0,
                     help="enable gradient checkpointing proactively whenever a pass has > N padded tokens (0 disables; avoids wasted OOM retries on wide batches)")
     ap.add_argument("--optimizer", choices=("auto", "adamw_fused", "adamw_bf16"), default="auto",
@@ -1328,8 +1374,10 @@ def main():
     data, kd_of, long, unmatched, kept, focus_of, unplaced = [], {}, 0, 0, [], {}, 0
     dropped_by_group = {}
     said_of = {}                                   # a line -> the positions of its learned answers' tokens (encode_conv's marks), for the hinges' weight in an answer
+    think_of = {}                                  # a line -> the positions of its learned <think> tokens (encode_conv's marks), for --think-ce-weight
     exempt_of = {}                                 # a line -> sorted token positions inside <tool_call> or fenced code blocks, exempted from script-ban
     exit_rows = set()                              # line indices of loop-exit antidote ("prefix") rows, exempted from stock KL anchor
+    kl_only_rows = set()                           # line indices of pure Forward-KL preservation anchor rows (CE=0, script_ban=OFF)
     for r in rows:
         # where the teacher corrected the model's words (a learned turn's "focus" ranges, each with the weight it asks):
         # the positions of those tokens
@@ -1370,15 +1418,22 @@ def main():
             data.append((ids, [-100] * len(labels)))
             kept.append(r)
         else:
+            if r.get("kl_only") and a.kl_only_weight <= 0:
+                continue
             data.append(ex)
             kept.append(r)
             idx = len(data) - 1
             if "prefix" in r:
                 exit_rows.add(idx)
+            if r.get("kl_only"):
+                kl_only_rows.add(idx)
             if marks:
-                said = [p for m in marks if m for p in m[1]]
+                said = [p for m in marks if m and m[1] for p in m[1]]
                 if said:
                     said_of[idx] = said
+                th_pos = [p for m in marks if m and m[0] for p in m[0]]
+                if th_pos:
+                    think_of[idx] = th_pos
             if ex_pos:
                 exempt_of[idx] = sorted(set(ex_pos))
             if foc:
@@ -1424,13 +1479,14 @@ def main():
             sum(len(v) for v in focus_of.values()), len(focus_of), ", ".join("%.2f x%d" % kv for kv in sorted(asked.items())),
             "" if not unplaced else " (%d turns whose ranges the tokenizer could not place)" % unplaced), flush=True)
     if a.kl_anchor > 0 and not a.eval_only:
-        n_exit_tok = sum(sum(1 for x in data[j][1] if x >= 0) for j in exit_rows)
-        n_foc_tok = sum(len(v) for j, v in focus_of.items() if j not in exit_rows) if a.kl_exempt_focus else 0
-        print("selective KL anchor: %.3f (%s), exempt_focus=%s (%d tok), exempt_exit=%d rows (%d tok), active~%d/%d learned tokens" % (
+        n_sup_learn = sum(sum(1 for x in lab if x >= 0) for j, (_, lab) in enumerate(data) if j not in kl_only_rows)
+        n_exit_tok = sum(sum(1 for x in data[j][1] if x >= 0) for j in exit_rows if j not in kl_only_rows)
+        n_foc_tok = sum(len(v) for j, v in focus_of.items() if j not in exit_rows and j not in kl_only_rows) if a.kl_exempt_focus else 0
+        print("selective KL anchor: %.3f (%s), exempt_focus=%s (%d tok), exempt_exit=%d rows (%d tok), active~%d/%d supervised learned tokens" % (
             a.kl_anchor, a.kl_mode, a.kl_exempt_focus, n_foc_tok, len(exit_rows), n_exit_tok,
-            max(0, n_learn - n_exit_tok - n_foc_tok), n_learn), flush=True)
+            max(0, n_sup_learn - n_exit_tok - n_foc_tok), n_sup_learn), flush=True)
     if a.dry_run:
-        dry_run(a, tok, data, kd_of, kept, long, unmatched, exempt_of=exempt_of, focus_of=focus_of, exit_rows=exit_rows, dropped_by_group=dropped_by_group)
+        dry_run(a, tok, data, kd_of, kept, long, unmatched, exempt_of=exempt_of, focus_of=focus_of, exit_rows=exit_rows, dropped_by_group=dropped_by_group, kl_only_rows=kl_only_rows)
         return
 
     from refinedml.train.router_lora import (
@@ -1567,7 +1623,8 @@ def main():
             fused=True,
         )
         print("optimizer: torch.optim.AdamW(fused=True), %d fp32 tensors" % len(params), flush=True)
-    steps_per_epoch = math.ceil(len(data) / a.accum)
+    sup_count = max(1, len(data) - len(kl_only_rows)) if kl_only_rows and a.kl_only_per_step > 0 else len(data)
+    steps_per_epoch = math.ceil(sup_count / a.accum)
     total_steps = max(1, round(steps_per_epoch * a.epochs))
     warm = max(1, total_steps // 30)
 
@@ -1587,6 +1644,7 @@ def main():
     ban_acc = [0.0, 0]                                            # the script-ban loss, summed, and its tokens, since the last log line
     word_acc = [0.0, 0]                                           # its English part, summed, and the tokens that carry it
     kl_acc = [0.0, 0.0]                                           # the KL anchor loss, summed, and its active token weight, since the last log line
+    klo_acc = [0.0, 0.0]                                          # the kl_only preservation anchor loss, summed, and its active token weight
     timed = {"on": False, "handles": [], "fwd": 0.0, "head": 0.0, "bwd": 0.0, "prep": 0.0, "wall": 0.0, "ngram": 0.0, "linear": 0.0, "full": 0.0,
              "experts": 0.0, "shared": 0.0, "faults": 0}
 
@@ -1677,7 +1735,9 @@ def main():
             t_ = time.time()
         with region("pass.forward"):
             hidden = inner.model(input_ids=t["input_ids"]).last_hidden_state
-        with_kl = a.kl_anchor > 0 and torch.is_grad_enabled() and bool(take.any()) and not all(j in exit_rows for j in g)
+        has_klo = bool(kl_only_rows) and any(j in kl_only_rows for j in g)
+        all_klo = bool(kl_only_rows) and all(j in kl_only_rows for j in g)
+        with_kl = (a.kl_anchor > 0 or (has_klo and a.kl_only_weight > 0)) and torch.is_grad_enabled() and bool(take.any()) and not all(j in exit_rows for j in g)
         ref_states = None
         if with_kl:
             was_train = inner.training
@@ -1694,41 +1754,65 @@ def main():
             timed["fwd"] += time.time() - t_
             t_ = time.time()
         ce_val = banned_val = words_val = kd_loss = None
-        n_ce = n_ban_val = 0
-        kl_sum_val = n_kl_val = kd_norm_val = 0.0
+        n_ce = 0.0
+        n_ban_val = 0
+        kl_sum_val = n_kl_val = klo_sum_val = n_klo_val = kd_norm_val = 0.0
         if take.any():                                  # the lines learned by heart: the cross-entropy of their tokens, and the script-ban loss on them
             states, want = hidden[:, :-1][take], lab[:, 1:][take]
-            n_ce = int(take.sum())
-            with_ban = group_of is not None and torch.is_grad_enabled()      # the validation stays the cross-entropy alone
+            n_ce = float(take.sum().item())
+            with_ban = group_of is not None and torch.is_grad_enabled() and not all_klo      # validation and pure kl_only passes skip script-ban
             wt = None
-            if focus_of and torch.is_grad_enabled():          # the tokens where a teacher corrected the model's words weigh more (training only)
-                wt = torch.ones_like(lab[:, 1:], dtype=torch.float32)
+            need_wt = torch.is_grad_enabled() and (bool(focus_of) or has_klo or a.think_ce_weight != 1.0)
+            if need_wt:
+                wt_full = torch.ones_like(lab[:, 1:], dtype=torch.float32)
                 for row, j in enumerate(g):
+                    if j in kl_only_rows:
+                        wt_full[row] = 0.0
+                        continue
+                    if a.think_ce_weight != 1.0 and j in think_of:
+                        for pos in think_of[j]:
+                            if 1 <= pos <= wt_full.shape[1]:
+                                wt_full[row, pos - 1] = float(a.think_ce_weight)
                     for pos, w in focus_of.get(j, ()):
-                        if 1 <= pos <= wt.shape[1]:           # the label at pos is predicted from the state at pos - 1
-                            wt[row, pos - 1] = w * a.focus_weight   # what the turn's range asks, times --focus-weight
-                wt = wt[take]
-            kl_w = None
-            n_kl = 0.0
+                        if 1 <= pos <= wt_full.shape[1]:           # the label at pos is predicted from the state at pos - 1
+                            wt_full[row, pos - 1] = w * a.focus_weight   # what the turn's range asks, times --focus-weight
+                wt = wt_full[take]
+                # clamp_max(1.0) keeps focus>1.0 boosts undiluted while normalizing down-weighted <think> and zeroed kl_only cleanly
+                n_ce = float(wt.clamp_max(1.0).sum().item())
+            kl_w = klo_w = None
+            n_kl = n_klo = 0.0
             if with_kl:
-                kl_full = torch.ones_like(lab[:, 1:], dtype=torch.float32)
+                kl_full = torch.zeros_like(lab[:, 1:], dtype=torch.float32)
+                klo_full = torch.zeros_like(lab[:, 1:], dtype=torch.float32)
                 for row, j in enumerate(g):
                     if j in exit_rows:
-                        kl_full[row] = 0.0
-                    elif a.kl_exempt_focus and j in focus_of:
-                        for pos, _w in focus_of[j]:
-                            if 1 <= pos <= kl_full.shape[1]:
-                                kl_full[row, pos - 1] = 0.0
+                        continue
+                    if j in kl_only_rows:
+                        if a.kl_only_weight > 0:
+                            klo_full[row] = 1.0
+                    elif a.kl_anchor > 0:
+                        kl_full[row] = 1.0
+                        if a.kl_exempt_focus and j in focus_of:
+                            for pos, _w in focus_of[j]:
+                                if 1 <= pos <= kl_full.shape[1]:
+                                    kl_full[row, pos - 1] = 0.0
                 kl_w = kl_full[take]
+                klo_w = klo_full[take]
                 n_kl = float(kl_w.sum())
+                n_klo = float(klo_w.sum())
                 if n_kl <= 0.0:
+                    kl_w = None
+                if n_klo <= 0.0:
+                    klo_w = None
+                if kl_w is None and klo_w is None:
                     with_kl = False
                     ref_states = None
-                    kl_w = None
             pw = pwe = None                                # the hinges' weight a position: an answer's tokens against a reasoning's (--script-ban-answer)
-            if said_of and torch.is_grad_enabled() and (a.script_ban_answer != a.script_ban or (eng_scale > 0 and a.script_ban_english_answer != a.script_ban_english)):
+            if with_ban and said_of and torch.is_grad_enabled() and (a.script_ban_answer != a.script_ban or (eng_scale > 0 and a.script_ban_english_answer != a.script_ban_english)):
                 an = torch.zeros(lab[:, 1:].shape, dtype=torch.bool, device=lab.device)
                 for row, j in enumerate(g):
+                    if j in kl_only_rows:
+                        continue
                     for pos in said_of.get(j, ()):
                         if 1 <= pos <= an.shape[1]:       # the label at pos is predicted from the state at pos - 1
                             an[row, pos - 1] = True
@@ -1745,8 +1829,8 @@ def main():
                 # Promote Han (gid 1) -> Japanese (gid 2) inside rows whose learned tokens are Japanese
                 # (>=3 Kana tokens and Kana >= 1/5 of Han) so Simplified-Chinese-only Hanzi is banned at
                 # Japanese Kanji positions too without ever affecting Chinese (gid 1) rows.
-                # Also set g = -1 on exempted <tool_call> and fenced-code positions so script-ban never
-                # penalizes paths/commands/code or inflates n_ban.
+                # Also set g = -1 on exempted <tool_call>, fenced-code, and kl_only positions so script-ban never
+                # penalizes paths/commands/code/anchors or inflates n_ban.
                 g_full = group_of[lab[:, 1:].clamp_min(0)]
                 changed_g = False
                 exempt_full = None
@@ -1757,6 +1841,12 @@ def main():
                             if 1 <= pos <= exempt_full.shape[1]:
                                 exempt_full[row, pos - 1] = True
                 for row_i, j in enumerate(g):
+                    if j in kl_only_rows:
+                        if not changed_g:
+                            g_full = g_full.clone()
+                            changed_g = True
+                        g_full[row_i] = -1
+                        continue
                     rt = take[row_i] if exempt_full is None else (take[row_i] & ~exempt_full[row_i])
                     if not rt.any():
                         continue
@@ -1791,38 +1881,53 @@ def main():
                 if changed_g:
                     g_ov = g_full[take]
 
-            def piece(s, y, w=None, p=None, q=None, go=None, rs=None, kw=None):        # the chunk's cross-entropy, script-ban, and KL losses, summed
+            def piece(s, y, w=None, p=None, q=None, go=None, rs=None, kw=None, kow=None):        # the chunk's cross-entropy, script-ban, and KL losses, summed
                 logits = inner.lm_head(s).float()
-                ce = F.cross_entropy(logits, y, reduction="sum") if w is None else (F.cross_entropy(logits, y, reduction="none") * w).sum()
-                kl_val = 0.0
-                if rs is not None and kw is not None:
+                ce = (
+                    logits.new_zeros(())
+                    if n_ce <= 0.0
+                    else (F.cross_entropy(logits, y, reduction="sum") if w is None else (F.cross_entropy(logits, y, reduction="none") * w).sum())
+                )
+                kl_val = logits.new_zeros(())
+                klo_val = logits.new_zeros(())
+                if rs is not None and (kw is not None or kow is not None):
                     with torch.no_grad():
                         ref_logits = (inner.lm_head.base_layer(rs) if hasattr(inner.lm_head, "base_layer") else inner.lm_head(rs)).float()
-                    kl_val = (kl_token_loss(logits, ref_logits, a.kl_mode) * kw).sum()
+                    tok_kl = kl_token_loss(logits, ref_logits, a.kl_mode)
+                    if kw is not None:
+                        kl_val = (tok_kl * kw).sum()
+                    if kow is not None:
+                        klo_val = (tok_kl * kow).sum()
                     del ref_logits
                 if not with_ban:                            # zeros, that the chunks' pieces sum (None would not)
-                    return ce, 0.0, 0, 0.0, kl_val
+                    return ce, 0.0, 0, 0.0, kl_val, klo_val
                 banned, n_ban, words = script_ban_loss(logits, y, group_of, foreign, a.script_ban_eps, english, a.script_ban_form, a.script_ban_detach, p, q, go)
-                return ce, banned, n_ban, words, kl_val
+                return ce, banned, n_ban, words, kl_val, klo_val
             if not (chunk and a.head_chunk and states.shape[0] > a.head_chunk):
-                ce, banned, n_ban, words, kl_sum = piece(states, want, wt, None if pw is None else pw, None if pwe is None else pwe, g_ov, ref_states, kl_w)
+                ce, banned, n_ban, words, kl_sum, klo_sum = piece(states, want, wt, None if pw is None else pw, None if pwe is None else pwe, g_ov, ref_states, kl_w, klo_w)
             else:
                 cuts = [(states[i:i + a.head_chunk], want[i:i + a.head_chunk], None if wt is None else wt[i:i + a.head_chunk],
                          None if pw is None else pw[i:i + a.head_chunk], None if pwe is None else pwe[i:i + a.head_chunk],
                          None if g_ov is None else g_ov[i:i + a.head_chunk],
                          None if ref_states is None else ref_states[i:i + a.head_chunk],
-                         None if kl_w is None else kl_w[i:i + a.head_chunk])
+                         None if kl_w is None else kl_w[i:i + a.head_chunk],
+                         None if klo_w is None else klo_w[i:i + a.head_chunk])
                         for i in range(0, states.shape[0], a.head_chunk)]
                 if not torch.is_grad_enabled():
-                    ce, banned, n_ban, words, kl_sum = (sum(x) for x in zip(*(piece(s, y, w, p, q, go, rs, kw) for s, y, w, p, q, go, rs, kw in cuts)))
+                    ce, banned, n_ban, words, kl_sum, klo_sum = (sum(x) for x in zip(*(piece(s, y, w, p, q, go, rs, kw, kow) for s, y, w, p, q, go, rs, kw, kow in cuts)))
                 else:
-                    ce, banned, n_ban, words, kl_sum = (sum(x) for x in zip(*(checkpoint(piece, s, y, w, p, q, go, rs, kw, use_reentrant=False) for s, y, w, p, q, go, rs, kw in cuts)))
-            ce_val = ce
+                    ce, banned, n_ban, words, kl_sum, klo_sum = (sum(x) for x in zip(*(checkpoint(piece, s, y, w, p, q, go, rs, kw, kow, use_reentrant=False) for s, y, w, p, q, go, rs, kw, kow in cuts)))
+            ce_val = ce if n_ce > 0.0 else None
             if with_kl and n_kl > 0.0:
                 kl_sum_val = kl_sum
                 n_kl_val = n_kl
                 kl_acc[0] += float(kl_sum.detach())
                 kl_acc[1] += n_kl
+            if with_kl and n_klo > 0.0:
+                klo_sum_val = klo_sum
+                n_klo_val = n_klo
+                klo_acc[0] += float(klo_sum.detach())
+                klo_acc[1] += n_klo
             if banned is not None and n_ban:
                 banned_val = banned
                 n_ban_val = n_ban
@@ -1866,6 +1971,9 @@ def main():
             kl_sum=kl_sum_val,
             n_kl=n_kl_val,
             kl_anchor=a.kl_anchor if with_kl else 0.0,
+            kl_only_sum=klo_sum_val,
+            n_kl_only=n_klo_val,
+            kl_only_weight=a.kl_only_weight if with_kl else 0.0,
             banned=banned_val,
             n_ban=n_ban_val,
             ban_scale=ban_scale,
@@ -1985,7 +2093,7 @@ def main():
         # this machine (the Spark's 110 tokens a second asked it: the research feedback of 2026-12-08, B).  The first
         # profile (2026-12-08) ran its passes without the hooks' lessons and never came past the head: the forward alone
         # was timed, a ninth of a pass, and the rest called "the backward, spread" without a reading.
-        plan = list(plan_epoch(data, a.accum, a.batch, a.token_cap, a.bucket))
+        plan = list(plan_epoch(data, a.accum, a.batch, a.token_cap, a.bucket, kl_only_rows=kl_only_rows, kl_only_per_step=a.kl_only_per_step))
         flat = [g for pass_of in plan for g in pass_of]
         wanted = [min(int(x), len(flat) - 1) for x in a.profile.split(",") if x.strip().isdigit()]
         steps = sorted({s for s, pass_of in enumerate(plan) for i in wanted if flat[i] in pass_of} or {min(wanted[0] if wanted else 0, len(plan) - 1)})
@@ -2113,12 +2221,24 @@ def main():
 
     done = False
     while not done:
-        for pass_of in plan_epoch(data, a.accum, a.batch, a.token_cap, a.bucket):
-            total = sum(learned[k] for g in pass_of for k in g)
-            step_w = 0
+        for pass_of in plan_epoch(data, a.accum, a.batch, a.token_cap, a.bucket, kl_only_rows=kl_only_rows, kl_only_per_step=a.kl_only_per_step):
+            sup_total = sum(learned[k] for g in pass_of for k in g if k not in kl_only_rows)
+            klo_total = sum(learned[k] for g in pass_of for k in g if k in kl_only_rows)
+            sup_step_w = klo_step_w = 0
+            sup_rescaled = False
             for g in pass_of:
-                share = sum(learned[k] for k in g) / max(1, total)     # a step's loss is a mean over its learned tokens
+                is_klo_pass = bool(kl_only_rows) and all(k in kl_only_rows for k in g)
+                # Rescale supervised partial-OOM grads right before trailing kl_only passes so kl_only grads stay exact
+                if is_klo_pass and not sup_rescaled:
+                    sup_rescaled = True
+                    if 0 < sup_step_w < sup_total:
+                        rescale = float(sup_total) / float(sup_step_w)
+                        for prm in params:
+                            if prm.grad is not None:
+                                prm.grad.mul_(rescale)
+                denom = klo_total if is_klo_pass else sup_total
                 whole = sum(learned[k] for k in g)
+                share = whole / max(1, denom)     # independent exact mean within supervised passes and within kl_only passes
                 loss, got = None, 0                        # the pass's mean loss over the tokens it did learn, and how many
                 pre_snap = snap_grads() if len(pass_of) > 1 else None
                 pass_padded = len(g) * max(len(data[k][0]) for k in g)
@@ -2169,15 +2289,18 @@ def main():
                         got = sum(w for _, w in parts)
                         loss = sum(l * w for l, w in parts) / got if got else None
                 del pre_snap
-                if got:
-                    loss_sum += loss * got
-                w_sum += got
-                step_w += got
+                if is_klo_pass:
+                    klo_step_w += got
+                else:
+                    if got:
+                        loss_sum += loss * got
+                    w_sum += got
+                    sup_step_w += got
                 tokens += sum(len(data[k][0]) for k in g)
                 passes += 1
-            if step_w > 0:
-                if 0 < step_w < total:
-                    rescale = float(total) / float(step_w)
+            if sup_step_w > 0 or klo_step_w > 0:
+                if not sup_rescaled and 0 < sup_step_w < sup_total:
+                    rescale = float(sup_total) / float(sup_step_w)
                     for prm in params:
                         if prm.grad is not None:
                             prm.grad.mul_(rescale)
@@ -2204,6 +2327,10 @@ def main():
                     rec["kl"] = round(kl_acc[0] / max(1e-9, kl_acc[1]), 5)
                     rec["kl_tokens"] = int(round(kl_acc[1]))
                     kl_acc[0], kl_acc[1] = 0.0, 0.0
+                if kl_only_rows and a.kl_only_weight > 0:
+                    rec["kl_only"] = round(klo_acc[0] / max(1e-9, klo_acc[1]), 5)
+                    rec["kl_only_tokens"] = int(round(klo_acc[1]))
+                    klo_acc[0], klo_acc[1] = 0.0, 0.0
                 print(json.dumps(rec), flush=True)
                 log.write(json.dumps(rec) + "\n")
                 log.flush()
