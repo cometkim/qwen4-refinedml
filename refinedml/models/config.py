@@ -57,6 +57,7 @@ class TrainHyperparams(BaseModel, extra="forbid"):
     script_ban_answer: Annotated[float, Field(ge=0.0, le=10.0)] | None = 0.85
     script_ban_english_answer: Annotated[float, Field(ge=0.0, le=10.0)] | None = 1.00
     script_ban_eps: Annotated[float, Field(gt=0.0, lt=1.0)] = 3e-4
+    script_ban_detach: bool = True
     exempt_tool_calls: bool = True
 
     # Selective reference-model KL anchor (0.0 = disabled)
@@ -67,6 +68,7 @@ class TrainHyperparams(BaseModel, extra="forbid"):
     # Decoupled <think> CE weighting (keeps kl_think intact while preventing off-policy CoT CE dominance)
     # and stratified on-policy `kl_only` preservation anchors (CE=0, script_ban=OFF, pure Forward-KL to stock)
     think_ce_weight: Annotated[float, Field(ge=0.0, le=1.0)] = 1.0
+    think_kl_weight: Annotated[float, Field(ge=0.0, le=2.0)] = 1.0
     kl_only_weight: Annotated[float, Field(ge=0.0, le=5.0)] = 0.5
     kl_only_per_step: Annotated[int, Field(ge=0, le=16)] = 1
 

@@ -632,7 +632,7 @@ def encode_conv(tok, ex, max_len, focus=None, marks=None, exempt=None, mask_empt
                 gen = NL + (t.get("think") or "").strip() + NL + "</think>" + NL * 2 + body
             base = len(ids)
             piece(gen, True)
-            if mask_empty_think and effort != "off" and not (t.get("think") or "").strip():
+            if mask_empty_think and not ex.get("kl_only") and effort != "off" and not (t.get("think") or "").strip():
                 close = tok(NL + NL + "</think>", add_special_tokens=False)["input_ids"]
                 if ids[base : base + len(close)] == close:
                     labels[base : base + len(close)] = [-100] * len(close)
@@ -904,6 +904,7 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
     total = logits.new_zeros(())
     of_english = logits.new_zeros(())
     n = 0
+    n_eng = 0
     g = group_of[want] if g_override is None else g_override
     if want.numel() > 1:
         nxt = foreign[g[:-1].clamp_min(0), want[1:]]     # does the learned text go on with a token the script before it never writes
@@ -927,15 +928,15 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
         if gid < 0:
             continue
         rows = (g == gid).nonzero(as_tuple=True)[0]
-        if pos_w is None and word_w is None:
+        if pos_w is None:
             n += int(rows.numel())
         else:
-            active = torch.zeros(rows.shape, dtype=torch.bool, device=rows.device)
-            if pos_w is not None:
-                active |= pos_w[rows] > 0
-            if word_w is not None:
-                active |= word_w[rows] > 0
-            n += int(active.sum().item())
+            n += int((pos_w[rows] > 0).sum().item())
+        if english is not None and gid != 0:
+            if word_w is None:
+                n_eng += int(rows.numel())
+            else:
+                n_eng += int((word_w[rows] > 0).sum().item())
         inside = rows < want.numel() - 1                # the last position of a chunk sees no next token: no hinge there
         exempt = ~inside
         exempt[inside] = nxt[rows[inside]]
@@ -953,7 +954,7 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
                 of_words = torch.logsumexp(logits[kept].masked_fill(~english, float("-inf")), dim=-1)
                 t_ = ban_term(of_words, whole(of_words, kept), eps, form, word_w is None)
                 of_english = of_english + (t_ if word_w is None else (t_ * word_w[kept]).sum())
-    return total, n, of_english
+    return total, n, of_english, n_eng
 
 
 def combine_pass_losses(
@@ -970,21 +971,28 @@ def combine_pass_losses(
     n_ban=0,
     ban_scale=0.0,
     words=None,
+    n_eng=None,
     eng_scale=0.0,
     kd_loss=None,
     kd_norm=0.0,
     kd_weight=1.0,
 ):
-    """Combine supervised CE + additive KL/script-ban auxiliaries + independent kl_only preservation KL + optional KD."""
+    """Combine supervised CE + unified-denominator KL/script-ban auxiliaries + independent kl_only preservation KL.
+    Normalizing all supervised terms by the single effective CE denominator `n_ce` preserves exact per-token ratios
+    (KL/CE == `kl_anchor` on both `high` and `off` answers; `<think>` CE/KL == `think_ce_weight / kl_anchor`; script-ban
+    per token == `ban_scale`/`eng_scale` without `n_ce/n_ban` inflation) and guarantees exact multi-pass gradient parity
+    when passes inside a step are weighted by `n_ce(g) / sum_p n_ce(p)`."""
     sup_loss = None
     if ce is not None and float(n_ce) > 0.0:
-        sup_loss = ce / float(n_ce)
+        denom = float(n_ce)
+        sup_loss = ce / denom
         if kl_anchor > 0.0 and n_kl > 0.0:
-            sup_loss = sup_loss + float(kl_anchor) * (kl_sum / float(n_kl))
+            sup_loss = sup_loss + float(kl_anchor) * (kl_sum / denom)
         if banned is not None and ban_scale > 0.0 and n_ban > 0:
-            sup_loss = sup_loss + float(ban_scale) * (banned / float(n_ban))
-        if words is not None and eng_scale > 0.0 and n_ban > 0:
-            sup_loss = sup_loss + float(eng_scale) * (words / float(n_ban))
+            sup_loss = sup_loss + float(ban_scale) * (banned / denom)
+        eff_n_eng = n_ban if n_eng is None else n_eng
+        if words is not None and eng_scale > 0.0 and eff_n_eng > 0:
+            sup_loss = sup_loss + float(eng_scale) * (words / denom)
     klo_loss = None
     if kl_only_weight > 0.0 and n_kl_only > 0.0:
         klo_loss = float(kl_only_weight) * (kl_only_sum / float(n_kl_only))
@@ -1195,6 +1203,8 @@ def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of
         n_klo_tok = sum(sum(1 for x in data[j][1] if x >= 0) for j in kl_only_rows)
         print("kl_only preservation anchors: %d rows (%d learned tok), weight=%.3f, %d/step (stratified, CE=0, script_ban=OFF)" % (
             len(kl_only_rows), n_klo_tok, a.kl_only_weight, a.kl_only_per_step))
+    if a.think_ce_weight != 1.0 or a.think_kl_weight != 1.0:
+        print("think weights: think_ce_weight=%.3f, think_kl_weight=%.3f (unified n_ce denominator)" % (a.think_ce_weight, a.think_kl_weight))
     if a.think_ce_weight != 1.0:
         print("think_ce_weight: %.3f (kl_think stays 1.0)" % a.think_ce_weight)
     p = plan_epoch(data, a.accum, a.batch, a.token_cap, a.bucket, kl_only_rows=kl_only_rows, kl_only_per_step=a.kl_only_per_step)
@@ -1309,7 +1319,9 @@ def main():
     ap.add_argument("--kl-exempt-focus", action=argparse.BooleanOptionalAction, default=True,
                     help="set KL weight to 0 on teacher-edited focus spans (and always on loop-exit antidote rows) so stock does not fight teacher edits (default: True)")
     ap.add_argument("--think-ce-weight", type=float, default=1.0,
-                    help="CE weight on <think> tokens (0.0-1.0; default 1.0). Values like 0.05-0.15 prevent off-policy CoT CE dominance while keeping kl_think anchored at 1.0")
+                    help="CE weight on <think> tokens (0.0-1.0; default 1.0). 0.0 eliminates off-policy CoT CE completely.")
+    ap.add_argument("--think-kl-weight", type=float, default=1.0,
+                    help="Relative KL weight on <think> tokens under unified n_ce denominator (default 1.0; e.g. 0.15 balances long <think> KL with answer KL).")
     ap.add_argument("--kl-only-weight", type=float, default=0.5,
                     help="Forward-KL weight for `kl_only=true` preservation anchor rows (CE=0, script_ban=OFF; default 0.5)")
     ap.add_argument("--kl-only-per-step", type=int, default=1,
@@ -1449,7 +1461,7 @@ def main():
         # a learned turn of the thinking mode that carries no reasoning has its <think> closed for it; that closing is left out
         n_unlearned_close = 0
         for r in kept:
-            if "turns" not in r or r.get("kd") or r.get("effort") == "off":
+            if "turns" not in r or r.get("kd") or r.get("kl_only") or r.get("effort") == "off":
                 continue
             said = [t for t in r["turns"] if t.get("role") == "assistant"]
             keep = (r.get("history") or "keep") == "keep"
@@ -1639,6 +1651,25 @@ def main():
     log = open(os.path.join(a.out, "log.jsonl"), "a", encoding="utf-8")
     pad_id = tok.convert_tokens_to_ids("<|im_end|>")
     learned = [len(kd_of[k]["ids"]) if k in kd_of else sum(1 for x in lab if x >= 0) for k, (_, lab) in enumerate(data)]
+    # Exact per-row effective CE denominator `n_ce` (matches `loss_of()` bit-for-bit) so multi-pass accumulation
+    # weights every supervised pass by `n_ce(g) / sum_p n_ce(p)`, yielding exact single-pass gradient parity.
+    sup_ce_w = []
+    for k, (_, lab) in enumerate(data):
+        if k in kl_only_rows:
+            sup_ce_w.append(0.0)
+            continue
+        if k in kd_of:
+            sup_ce_w.append(float(len(kd_of[k]["ids"])))
+            continue
+        w_row = [1.0 if x >= 0 else 0.0 for x in lab[1:]]
+        if a.think_ce_weight != 1.0 and k in think_of:
+            for pos in think_of[k]:
+                if 1 <= pos <= len(w_row) and lab[pos] >= 0:
+                    w_row[pos - 1] = float(a.think_ce_weight)
+        for pos, fw in focus_of.get(k, ()):
+            if 1 <= pos <= len(w_row) and lab[pos] >= 0:
+                w_row[pos - 1] = min(1.0, float(fw) * a.focus_weight)
+        sup_ce_w.append(float(sum(w_row)))
 
     stat = [0, 0]                                                # real tokens, padded positions, since the last log line
     ban_acc = [0.0, 0]                                            # the script-ban loss, summed, and its tokens, since the last log line
@@ -1755,7 +1786,7 @@ def main():
             t_ = time.time()
         ce_val = banned_val = words_val = kd_loss = None
         n_ce = 0.0
-        n_ban_val = 0
+        n_ban_val = n_eng_val = 0
         kl_sum_val = n_kl_val = klo_sum_val = n_klo_val = kd_norm_val = 0.0
         if take.any():                                  # the lines learned by heart: the cross-entropy of their tokens, and the script-ban loss on them
             states, want = hidden[:, :-1][take], lab[:, 1:][take]
@@ -1792,6 +1823,10 @@ def main():
                             klo_full[row] = 1.0
                     elif a.kl_anchor > 0:
                         kl_full[row] = 1.0
+                        if a.think_kl_weight != 1.0 and j in think_of:
+                            for pos in think_of[j]:
+                                if 1 <= pos <= kl_full.shape[1]:
+                                    kl_full[row, pos - 1] = float(a.think_kl_weight)
                         if a.kl_exempt_focus and j in focus_of:
                             for pos, _w in focus_of[j]:
                                 if 1 <= pos <= kl_full.shape[1]:
@@ -1900,11 +1935,11 @@ def main():
                         klo_val = (tok_kl * kow).sum()
                     del ref_logits
                 if not with_ban:                            # zeros, that the chunks' pieces sum (None would not)
-                    return ce, 0.0, 0, 0.0, kl_val, klo_val
-                banned, n_ban, words = script_ban_loss(logits, y, group_of, foreign, a.script_ban_eps, english, a.script_ban_form, a.script_ban_detach, p, q, go)
-                return ce, banned, n_ban, words, kl_val, klo_val
+                    return ce, 0.0, 0, 0.0, 0, kl_val, klo_val
+                banned, n_ban, words, n_eng = script_ban_loss(logits, y, group_of, foreign, a.script_ban_eps, english, a.script_ban_form, a.script_ban_detach, p, q, go)
+                return ce, banned, n_ban, words, n_eng, kl_val, klo_val
             if not (chunk and a.head_chunk and states.shape[0] > a.head_chunk):
-                ce, banned, n_ban, words, kl_sum, klo_sum = piece(states, want, wt, None if pw is None else pw, None if pwe is None else pwe, g_ov, ref_states, kl_w, klo_w)
+                ce, banned, n_ban, words, n_eng, kl_sum, klo_sum = piece(states, want, wt, None if pw is None else pw, None if pwe is None else pwe, g_ov, ref_states, kl_w, klo_w)
             else:
                 cuts = [(states[i:i + a.head_chunk], want[i:i + a.head_chunk], None if wt is None else wt[i:i + a.head_chunk],
                          None if pw is None else pw[i:i + a.head_chunk], None if pwe is None else pwe[i:i + a.head_chunk],
@@ -1914,9 +1949,9 @@ def main():
                          None if klo_w is None else klo_w[i:i + a.head_chunk])
                         for i in range(0, states.shape[0], a.head_chunk)]
                 if not torch.is_grad_enabled():
-                    ce, banned, n_ban, words, kl_sum, klo_sum = (sum(x) for x in zip(*(piece(s, y, w, p, q, go, rs, kw, kow) for s, y, w, p, q, go, rs, kw, kow in cuts)))
+                    ce, banned, n_ban, words, n_eng, kl_sum, klo_sum = (sum(x) for x in zip(*(piece(s, y, w, p, q, go, rs, kw, kow) for s, y, w, p, q, go, rs, kw, kow in cuts)))
                 else:
-                    ce, banned, n_ban, words, kl_sum, klo_sum = (sum(x) for x in zip(*(checkpoint(piece, s, y, w, p, q, go, rs, kw, kow, use_reentrant=False) for s, y, w, p, q, go, rs, kw, kow in cuts)))
+                    ce, banned, n_ban, words, n_eng, kl_sum, klo_sum = (sum(x) for x in zip(*(checkpoint(piece, s, y, w, p, q, go, rs, kw, kow, use_reentrant=False) for s, y, w, p, q, go, rs, kw, kow in cuts)))
             ce_val = ce if n_ce > 0.0 else None
             if with_kl and n_kl > 0.0:
                 kl_sum_val = kl_sum
@@ -1933,10 +1968,11 @@ def main():
                 n_ban_val = n_ban
                 ban_acc[0] += float(banned.detach())
                 ban_acc[1] += n_ban
-                if english is not None and eng_scale > 0:
-                    words_val = words
-                    word_acc[0] += float(words.detach())
-                    word_acc[1] += n_ban
+            if english is not None and eng_scale > 0 and n_eng:
+                words_val = words
+                n_eng_val = n_eng
+                word_acc[0] += float(words.detach())
+                word_acc[1] += n_eng
         if on:
             torch.cuda.synchronize()
             timed["head"] += time.time() - t_
@@ -1978,6 +2014,7 @@ def main():
             n_ban=n_ban_val,
             ban_scale=ban_scale,
             words=words_val,
+            n_eng=n_eng_val,
             eng_scale=eng_scale if (english is not None and eng_scale > 0) else 0.0,
             kd_loss=kd_loss,
             kd_norm=kd_norm_val,
@@ -2222,24 +2259,24 @@ def main():
     done = False
     while not done:
         for pass_of in plan_epoch(data, a.accum, a.batch, a.token_cap, a.bucket, kl_only_rows=kl_only_rows, kl_only_per_step=a.kl_only_per_step):
-            sup_total = sum(learned[k] for g in pass_of for k in g if k not in kl_only_rows)
-            klo_total = sum(learned[k] for g in pass_of for k in g if k in kl_only_rows)
-            sup_step_w = klo_step_w = 0
+            sup_total = sum(sup_ce_w[k] for g in pass_of for k in g if k not in kl_only_rows)
+            klo_total = float(sum(learned[k] for g in pass_of for k in g if k in kl_only_rows))
+            sup_step_w = klo_step_w = 0.0
             sup_rescaled = False
             for g in pass_of:
                 is_klo_pass = bool(kl_only_rows) and all(k in kl_only_rows for k in g)
                 # Rescale supervised partial-OOM grads right before trailing kl_only passes so kl_only grads stay exact
                 if is_klo_pass and not sup_rescaled:
                     sup_rescaled = True
-                    if 0 < sup_step_w < sup_total:
+                    if 0.0 < sup_step_w < sup_total:
                         rescale = float(sup_total) / float(sup_step_w)
                         for prm in params:
                             if prm.grad is not None:
                                 prm.grad.mul_(rescale)
                 denom = klo_total if is_klo_pass else sup_total
-                whole = sum(learned[k] for k in g)
-                share = whole / max(1, denom)     # independent exact mean within supervised passes and within kl_only passes
-                loss, got = None, 0                        # the pass's mean loss over the tokens it did learn, and how many
+                whole = float(sum(learned[k] for k in g)) if is_klo_pass else sum(sup_ce_w[k] for k in g)
+                share = whole / max(1e-9, denom)     # exact n_ce-weighted mean across supervised passes & token mean across kl_only
+                loss, got = None, 0.0                      # the pass's mean loss over its effective weight, and how much landed
                 pre_snap = snap_grads() if len(pass_of) > 1 else None
                 pass_padded = len(g) * max(len(data[k][0]) for k in g)
                 use_ckpt = a.checkpoint or (a.checkpoint_above > 0 and pass_padded > a.checkpoint_above)
@@ -2268,7 +2305,8 @@ def main():
                         while todo:
                             broke = False
                             for k in todo:
-                                weight = share * learned[k] / max(1, whole)
+                                row_w = float(learned[k]) if is_klo_pass else sup_ce_w[k]
+                                weight = share * row_w / max(1e-9, whole)
                                 one = attempt([k], weight, False)
                                 if one is None:
                                     one = attempt([k], weight, True)
@@ -2281,7 +2319,7 @@ def main():
                                         opt.zero_grad(set_to_none=True)
                                     parts, broke = [], True
                                     break
-                                parts.append((one, learned[k]))
+                                parts.append((one, row_w))
                             if not broke:
                                 break
                         for k in left:
@@ -2299,7 +2337,7 @@ def main():
                 tokens += sum(len(data[k][0]) for k in g)
                 passes += 1
             if sup_step_w > 0 or klo_step_w > 0:
-                if not sup_rescaled and 0 < sup_step_w < sup_total:
+                if not sup_rescaled and 0.0 < sup_step_w < sup_total:
                     rescale = float(sup_total) / float(sup_step_w)
                     for prm in params:
                         if prm.grad is not None:
@@ -2356,20 +2394,59 @@ def evaluate(a, tok, model, path=None):
     caught): the mean over the lines as every round's end prints it, then by kind of line - what tells the rounds
     apart on one and the same lines (scripts/_evals.sh on the Spark, --eval-only)"""
     from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+    from refinedml.train.router_lora import disable_router_lora
     from refinedml.train.triton_kernels import precompute_live_rows
     model.eval()
     q4m.Qwen4MoeTextExperts.pad_rows = None
     q4m.Qwen4MoeTextExperts.live_rows = None
     vals, by = [], collections.defaultdict(list)
+    ref_vals, ref_kls = [], []
+    has_ref = hasattr(model, "disable_adapter") and bool(getattr(a, "eval_only", False)) and bool(getattr(a, "resume", None))
+    inner = model.base_model.model if hasattr(model, "base_model") else model
+    chunk_sz = max(64, int(getattr(a, "head_chunk", 512) or 512))
     with torch.no_grad():
         for l in open(path or a.val, encoding="utf-8"):
+            if not l.strip():
+                continue
             row = json.loads(l)
             ex = encode_exit(tok, row, a.max_len) if "prefix" in row else encode_conv(tok, row, a.max_len) if "turns" in row else encode(tok, row, a.max_len)
             if ex is not None:
-                loss = float(model(input_ids=torch.tensor([ex[0]], device=a.device), labels=torch.tensor([ex[1]], device=a.device)).loss)
+                inp = torch.tensor([ex[0]], device=a.device)
+                lbl = torch.tensor([ex[1]], device=a.device)
+                take = lbl[:, 1:] != -100
+                if not take.any():
+                    continue
+                h_cur = inner.model(input_ids=inp).last_hidden_state[:, :-1][take]
+                y_tok = lbl[:, 1:][take]
+                h_ref = None
+                if has_ref:
+                    with model.disable_adapter(), disable_router_lora(inner):
+                        h_ref = inner.model(input_ids=inp).last_hidden_state[:, :-1][take]
+                ce_tot = ref_ce_tot = kl_tot = 0.0
+                n_tok = int(y_tok.numel())
+                for i in range(0, n_tok, chunk_sz):
+                    lc = inner.lm_head(h_cur[i:i + chunk_sz]).float()
+                    yi = y_tok[i:i + chunk_sz]
+                    ce_tot += float(F.cross_entropy(lc, yi, reduction="sum"))
+                    if h_ref is not None:
+                        lr_ = (inner.lm_head.base_layer(h_ref[i:i + chunk_sz]) if hasattr(inner.lm_head, "base_layer") else inner.lm_head(h_ref[i:i + chunk_sz])).float()
+                        ref_ce_tot += float(F.cross_entropy(lr_, yi, reduction="sum"))
+                        kl_tot += float(kl_token_loss(lc, lr_, "forward").sum())
+                        del lr_
+                    del lc
+                del h_cur, h_ref
+                loss = ce_tot / n_tok
                 vals.append(loss)
                 by[(row.get("group") or "?").split("-")[0]].append(loss)
+                if has_ref:
+                    ref_vals.append(ref_ce_tot / n_tok)
+                    ref_kls.append(kl_tot / n_tok)
     print("val loss %.4f on %d" % (sum(vals) / max(1, len(vals)), len(vals)), flush=True)
+    if ref_vals:
+        m_val = sum(vals) / max(1, len(vals))
+        m_ref = sum(ref_vals) / max(1, len(ref_vals))
+        m_kl = sum(ref_kls) / max(1, len(ref_kls))
+        print("  ref_kl %.5f (stock_loss %.4f, delta %+.4f)" % (m_kl, m_ref, m_val - m_ref), flush=True)
     for k in sorted(by):
         print("  %-12s n %3d  loss %.4f" % (k, len(by[k]), sum(by[k]) / len(by[k])), flush=True)
     return vals

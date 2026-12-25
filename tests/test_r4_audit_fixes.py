@@ -74,8 +74,8 @@ def test_p0_combine_pass_losses_no_ce_dilution() -> None:
         n_ban=20,
         ban_scale=0.50,
     )
-    # Exact additive composite: (200/100) + 0.10*(10/100) + 0.50*(4/20) = 2.0 + 0.01 + 0.10 = 2.11
-    assert float(loss.detach()) == pytest.approx(2.11, rel=1e-5)
+    # Unified `n_ce` denominator keeps per-token ratios exact: (200/100) + 0.10*(10/100) + 0.50*(4/100) = 2.03
+    assert float(loss.detach()) == pytest.approx(2.03, rel=1e-5)
     g_ce = torch.autograd.grad(loss, ce, retain_graph=True)[0]
     assert float(g_ce) == pytest.approx(1.0 / 100.0, rel=1e-5)
 
@@ -93,8 +93,8 @@ def test_p0_script_ban_loss_counts_only_positive_weight_positions() -> None:
     logits[:, 8:] = 5.0
     # First 3 tokens are <think> (pos_w == 0), last 2 are answer (pos_w == 1)
     pos_w = torch.tensor([0.0, 0.0, 0.0, 1.0, 1.0])
-    total, n_ban, _ = tl.script_ban_loss(logits, want, group_of, foreign, eps=1e-3, pos_w=pos_w)
-    assert n_ban == 2
+    total, n_ban, _, n_eng = tl.script_ban_loss(logits, want, group_of, foreign, eps=1e-3, pos_w=pos_w)
+    assert n_ban == 2 and n_eng == 0
     assert float(total) > 0.0
 
 

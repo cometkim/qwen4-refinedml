@@ -352,10 +352,16 @@ def main():
                 turned, rows, cols, err = got
                 delta = np.ascontiguousarray(d_2d.T) if turned else d_2d
                 w_ord = (np.ascontiguousarray(w_2d.T) if turned else w_2d)[rows][:, cols]
-                use_bf16_base = (
-                    a.base_source == "bf16"
-                    or (a.base_source == "auto" and name == "Q8_0" and err < 0.015)
-                )
+                if a.base_source == "bf16":
+                    use_bf16_base = True
+                elif a.base_source == "auto" and name == "Q8_0":
+                    # Exact PTQ identity test: confirm trunk tensor `g` matches plain PTQ `Q8_0(W_bf16)`
+                    # (bit-exact `ptq_gap ~ 0.0000` with FP32 inv matching llama.cpp; QAT shifts sit >= 0.004).
+                    g_ptq = MG.decode(MG.encode(w_ord.astype(np.float32), "Q8_0"), "Q8_0", n_rows, n_cols)
+                    ptq_gap = gap(g, g_ptq)
+                    use_bf16_base = ptq_gap < 0.002 and ptq_gap < 0.5 * err
+                else:
+                    use_bf16_base = False
                 base_mat = w_ord if use_bf16_base else g
                 moved = (base_mat.astype(np.float64) + delta[rows][:, cols].astype(np.float64)).astype(np.float32)
                 plan.append([module, gg, name, [n_cols, n_rows], offset, moved])
