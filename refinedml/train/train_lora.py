@@ -467,7 +467,7 @@ NL = chr(10)
 
 
 def tool_call_text(calls):
-    """a tool call the way the chat template renders it (its render_tool_calls)"""
+    """a tool call the way the Qwen4 chat template renders it (tight `</tool_call><tool_call>`, no separator newline)."""
     blocks = []
     for c in calls:
         out = "<tool_call>" + NL + "<function=%s>" % c["name"] + NL
@@ -475,7 +475,7 @@ def tool_call_text(calls):
             out += "<parameter=%s>" % k + NL + (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)) + NL + "</parameter>" + NL
         out += "</function>" + NL + "</tool_call>"
         blocks.append(out)
-    return NL.join(blocks)
+    return "".join(blocks)
 
 
 def _normalize_chat_messages(turns, *, effort, preserve):
@@ -623,17 +623,20 @@ def encode_conv(tok, ex, max_len, focus=None, marks=None, exempt=None, mask_empt
             at_end = []
             piece(full[a + len(head):b], False)          # the template's own compact form of an earlier turn
         else:
+            # Match Qwen4 official tight protocol (`encoding_qwen4.py` & `chat_template.jinja`):
+            # zero padding newlines around `<think>`, `</think>`, `content`, or consecutive `<tool_call>` blocks.
             calls = tool_call_text(t.get("tool_calls") or [])
             answer = (t.get("answer") or "").strip()
-            body = (answer + NL + calls) if (answer and calls) else (answer or calls)
+            think_txt = (t.get("think") or "").strip()
+            body = answer + calls
             if effort == "off":
-                gen = NL * 2 + body
+                gen = body
             else:
-                gen = NL + (t.get("think") or "").strip() + NL + "</think>" + NL * 2 + body
+                gen = think_txt + "</think>" + body
             base = len(ids)
             piece(gen, True)
-            if mask_empty_think and not ex.get("kl_only") and effort != "off" and not (t.get("think") or "").strip():
-                close = tok(NL + NL + "</think>", add_special_tokens=False)["input_ids"]
+            if mask_empty_think and not ex.get("kl_only") and effort != "off" and not think_txt:
+                close = tok("</think>", add_special_tokens=False)["input_ids"]
                 if ids[base : base + len(close)] == close:
                     labels[base : base + len(close)] = [-100] * len(close)
             a0 = len(gen) - len(body)
@@ -646,16 +649,16 @@ def encode_conv(tok, ex, max_len, focus=None, marks=None, exempt=None, mask_empt
             # a range empty at the answer's end: what a teacher took off the end (scripts/p4_focus.py); the end token weighs there
             at_end = [r[0] for s, e, *r in t.get("focus") or [] if s == e == len(answer) and r] if focus is not None and answer else []
             if marks is not None:
-                head0 = a0 - len(NL * 2) - len("</think>") - len(NL) if effort != "off" else 0
-                think = token_range(tok, gen, len(NL) if effort != "off" else 0, head0, ids[base:])
+                think_end = len(think_txt) if effort != "off" else 0
+                think = token_range(tok, gen, 0, think_end, ids[base:])
                 said = token_range(tok, gen, a0, len(gen), ids[base:])
                 marks.append(None if think is None or said is None else ([base + p for p in think], [base + p for p in said]))
             if exempt is not None:
                 calls_start = len(gen) - len(calls)
                 extra = ((calls_start, len(gen)),) if calls else ()
                 if effort != "off":
-                    think_end = a0 - len(NL * 2) - len("</think>") - len(NL)
-                    segs = ((len(NL), max(len(NL), think_end)), (a0, calls_start))
+                    think_end = len(think_txt)
+                    segs = ((0, think_end), (a0, calls_start))
                 else:
                     segs = ((a0, calls_start),)
                 exempt.extend(
@@ -694,7 +697,7 @@ def encode_exit(tok, ex, max_len, marks=None, exempt=None):
     learn_txt = ex["learn"]
     if prefix_txt and learn_txt and not prefix_txt[-1].isspace() and not learn_txt[0].isspace():
         learn_txt = NL + learn_txt
-    pre_ids = tok(text, add_special_tokens=False)["input_ids"] + tok(NL + prefix_txt, add_special_tokens=False)["input_ids"]
+    pre_ids = tok(text, add_special_tokens=False)["input_ids"] + tok(prefix_txt, add_special_tokens=False)["input_ids"]
     end_ids = tok(END, add_special_tokens=False)["input_ids"]
     if marks is not None and "</think>" in learn_txt:
         before, sep, after = learn_txt.partition("</think>")
@@ -941,6 +944,8 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
         exempt = ~inside
         exempt[inside] = nxt[rows[inside]]
         kept = rows[~exempt]
+        if pos_w is not None and kept.numel():
+            kept = kept[pos_w[kept] > 0]
         if kept.numel():
             of_foreign = torch.logsumexp(logits[kept].masked_fill(~foreign[gid], float("-inf")), dim=-1)
             t_ = ban_term(of_foreign, whole(of_foreign, kept), eps, form, pos_w is None)
@@ -950,6 +955,8 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
             if word_next is not None:
                 exempt_words[inside] = word_next[rows[inside]]
             kept = rows[~exempt_words]
+            if word_w is not None and kept.numel():
+                kept = kept[word_w[kept] > 0]
             if kept.numel():
                 of_words = torch.logsumexp(logits[kept].masked_fill(~english, float("-inf")), dim=-1)
                 t_ = ban_term(of_words, whole(of_words, kept), eps, form, word_w is None)
@@ -1205,8 +1212,6 @@ def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of
             len(kl_only_rows), n_klo_tok, a.kl_only_weight, a.kl_only_per_step))
     if a.think_ce_weight != 1.0 or a.think_kl_weight != 1.0:
         print("think weights: think_ce_weight=%.3f, think_kl_weight=%.3f (unified n_ce denominator)" % (a.think_ce_weight, a.think_kl_weight))
-    if a.think_ce_weight != 1.0:
-        print("think_ce_weight: %.3f (kl_think stays 1.0)" % a.think_ce_weight)
     p = plan_epoch(data, a.accum, a.batch, a.token_cap, a.bucket, kl_only_rows=kl_only_rows, kl_only_per_step=a.kl_only_per_step)
     passes = [g for st in p for g in st]
     real = sum(len(data[j][0]) for g in passes for j in g)
@@ -1380,6 +1385,30 @@ def main():
         )
         if not tito_rep.ok:
             sys.exit("tito_probe failed: " + "; ".join(tito_rep.issues))
+        # Verify encode_conv() matches tok.apply_chat_template() byte-for-byte across off, high, and tool-call turns
+        for _probe_ex in (
+            {"id": "_probe_off", "effort": "off", "turns": [{"role": "user", "content": "Hi"}, {"role": "assistant", "think": "", "answer": "Hello."}]},
+            {"id": "_probe_hi", "effort": "high", "turns": [{"role": "user", "content": "Hi"}, {"role": "assistant", "think": "Plan.", "answer": "Hello."}]},
+            {
+                "id": "_probe_tc",
+                "effort": "high",
+                "tools": True,
+                "turns": [
+                    {"role": "user", "content": "Save"},
+                    {"role": "assistant", "think": "", "answer": "", "tool_calls": [{"id": "c1", "name": "Write", "arguments": {"path": "a.txt", "content": "x"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                    {"role": "assistant", "think": "Done.", "answer": "Saved."},
+                ],
+            },
+        ):
+            _p_ids, _ = encode_conv(tok, _probe_ex, 2048)
+            _p_msgs, _ = _normalize_chat_messages(_probe_ex["turns"], effort=_probe_ex["effort"], preserve=_probe_ex["effort"] != "off")
+            _p_tools = [WRITE] if _probe_ex.get("tools") else None
+            _p_ref = tok.apply_chat_template(_p_msgs, tools=_p_tools, add_generation_prompt=False, tokenize=False, reasoning_effort=_probe_ex["effort"], preserve_thinking=_probe_ex["effort"] != "off")
+            _p_got = tok.decode(_p_ids, skip_special_tokens=False)
+            if _p_got != _p_ref:
+                sys.exit(f"encode_conv parity mismatch on {_probe_ex['id']}:\n  got={_p_got!r}\n  ref={_p_ref!r}")
+        print("encode_conv_parity: ok=True (off, high, multi-turn tool_calls exact byte parity with Qwen4 chat template)", flush=True)
     rows = [] if a.eval_only else [json.loads(l) for l in open(a.train, encoding="utf-8") if l.strip()]
     if a.limit:
         rows = rows[: a.limit]
@@ -1494,9 +1523,10 @@ def main():
         n_sup_learn = sum(sum(1 for x in lab if x >= 0) for j, (_, lab) in enumerate(data) if j not in kl_only_rows)
         n_exit_tok = sum(sum(1 for x in data[j][1] if x >= 0) for j in exit_rows if j not in kl_only_rows)
         n_foc_tok = sum(len(v) for j, v in focus_of.items() if j not in exit_rows and j not in kl_only_rows) if a.kl_exempt_focus else 0
-        print("selective KL anchor: %.3f (%s), exempt_focus=%s (%d tok), exempt_exit=%d rows (%d tok), active~%d/%d supervised learned tokens" % (
-            a.kl_anchor, a.kl_mode, a.kl_exempt_focus, n_foc_tok, len(exit_rows), n_exit_tok,
-            max(0, n_sup_learn - n_exit_tok - n_foc_tok), n_sup_learn), flush=True)
+        n_th_zero = sum(len(v) for j, v in think_of.items() if j not in exit_rows and j not in kl_only_rows) if a.think_kl_weight == 0.0 else 0
+        print("selective KL anchor: %.3f (%s), exempt_focus=%s (%d tok), exempt_think=%d tok, exempt_exit=%d rows (%d tok), active~%d/%d supervised learned tokens" % (
+            a.kl_anchor, a.kl_mode, a.kl_exempt_focus, n_foc_tok, n_th_zero, len(exit_rows), n_exit_tok,
+            max(0, n_sup_learn - n_exit_tok - n_foc_tok - n_th_zero), n_sup_learn), flush=True)
     if a.dry_run:
         dry_run(a, tok, data, kd_of, kept, long, unmatched, exempt_of=exempt_of, focus_of=focus_of, exit_rows=exit_rows, dropped_by_group=dropped_by_group, kl_only_rows=kl_only_rows)
         return
@@ -2400,7 +2430,8 @@ def evaluate(a, tok, model, path=None):
     q4m.Qwen4MoeTextExperts.pad_rows = None
     q4m.Qwen4MoeTextExperts.live_rows = None
     vals, by = [], collections.defaultdict(list)
-    ref_vals, ref_kls = [], []
+    ans_vals, think_vals = [], []
+    ref_vals, ref_kls, ans_ref_vals, ans_ref_kls = [], [], [], []
     has_ref = hasattr(model, "disable_adapter") and bool(getattr(a, "eval_only", False)) and bool(getattr(a, "resume", None))
     inner = model.base_model.model if hasattr(model, "base_model") else model
     chunk_sz = max(64, int(getattr(a, "head_chunk", 512) or 512))
@@ -2409,7 +2440,8 @@ def evaluate(a, tok, model, path=None):
             if not l.strip():
                 continue
             row = json.loads(l)
-            ex = encode_exit(tok, row, a.max_len) if "prefix" in row else encode_conv(tok, row, a.max_len) if "turns" in row else encode(tok, row, a.max_len)
+            marks = [] if "turns" in row else None
+            ex = encode_exit(tok, row, a.max_len) if "prefix" in row else encode_conv(tok, row, a.max_len, marks=marks) if "turns" in row else encode(tok, row, a.max_len)
             if ex is not None:
                 inp = torch.tensor([ex[0]], device=a.device)
                 lbl = torch.tensor([ex[1]], device=a.device)
@@ -2422,31 +2454,78 @@ def evaluate(a, tok, model, path=None):
                 if has_ref:
                     with model.disable_adapter(), disable_router_lora(inner):
                         h_ref = inner.model(input_ids=inp).last_hidden_state[:, :-1][take]
+                # Map taken positions to answer vs think masks when marks are available
+                ans_mask_take = think_mask_take = None
+                if marks:
+                    am = torch.zeros_like(take)
+                    tm = torch.zeros_like(take)
+                    for m in marks:
+                        if not m:
+                            continue
+                        for p in m[0]:
+                            if 1 <= p <= tm.shape[1]:
+                                tm[0, p - 1] = True
+                        for p in m[1]:
+                            if 1 <= p <= am.shape[1]:
+                                am[0, p - 1] = True
+                    ans_mask_take = am[take]
+                    think_mask_take = tm[take]
                 ce_tot = ref_ce_tot = kl_tot = 0.0
+                ans_ce_tot = ans_ref_tot = ans_kl_tot = think_ce_tot = 0.0
+                n_ans_tok = n_think_tok = 0
                 n_tok = int(y_tok.numel())
                 for i in range(0, n_tok, chunk_sz):
                     lc = inner.lm_head(h_cur[i:i + chunk_sz]).float()
                     yi = y_tok[i:i + chunk_sz]
-                    ce_tot += float(F.cross_entropy(lc, yi, reduction="sum"))
+                    ce_vec = F.cross_entropy(lc, yi, reduction="none")
+                    ce_tot += float(ce_vec.sum())
+                    am_i = ans_mask_take[i:i + chunk_sz] if ans_mask_take is not None else None
+                    tm_i = think_mask_take[i:i + chunk_sz] if think_mask_take is not None else None
+                    if am_i is not None and am_i.any():
+                        ans_ce_tot += float(ce_vec[am_i].sum())
+                        n_ans_tok += int(am_i.sum())
+                    if tm_i is not None and tm_i.any():
+                        think_ce_tot += float(ce_vec[tm_i].sum())
+                        n_think_tok += int(tm_i.sum())
                     if h_ref is not None:
                         lr_ = (inner.lm_head.base_layer(h_ref[i:i + chunk_sz]) if hasattr(inner.lm_head, "base_layer") else inner.lm_head(h_ref[i:i + chunk_sz])).float()
-                        ref_ce_tot += float(F.cross_entropy(lr_, yi, reduction="sum"))
-                        kl_tot += float(kl_token_loss(lc, lr_, "forward").sum())
-                        del lr_
-                    del lc
+                        ref_vec = F.cross_entropy(lr_, yi, reduction="none")
+                        kl_vec = kl_token_loss(lc, lr_, "forward")
+                        ref_ce_tot += float(ref_vec.sum())
+                        kl_tot += float(kl_vec.sum())
+                        if am_i is not None and am_i.any():
+                            ans_ref_tot += float(ref_vec[am_i].sum())
+                            ans_kl_tot += float(kl_vec[am_i].sum())
+                        del lr_, ref_vec, kl_vec
+                    del lc, ce_vec
                 del h_cur, h_ref
                 loss = ce_tot / n_tok
                 vals.append(loss)
                 by[(row.get("group") or "?").split("-")[0]].append(loss)
+                if n_ans_tok > 0:
+                    ans_vals.append(ans_ce_tot / n_ans_tok)
+                if n_think_tok > 0:
+                    think_vals.append(think_ce_tot / n_think_tok)
                 if has_ref:
                     ref_vals.append(ref_ce_tot / n_tok)
                     ref_kls.append(kl_tot / n_tok)
-    print("val loss %.4f on %d" % (sum(vals) / max(1, len(vals)), len(vals)), flush=True)
+                    if n_ans_tok > 0:
+                        ans_ref_vals.append(ans_ref_tot / n_ans_tok)
+                        ans_ref_kls.append(ans_kl_tot / n_ans_tok)
+    ans_str = f" | ans_loss {sum(ans_vals) / len(ans_vals):.4f}" if ans_vals else ""
+    th_str = f" | think_loss {sum(think_vals) / len(think_vals):.4f}" if think_vals else ""
+    print("val loss %.4f on %d%s%s" % (sum(vals) / max(1, len(vals)), len(vals), ans_str, th_str), flush=True)
     if ref_vals:
         m_val = sum(vals) / max(1, len(vals))
         m_ref = sum(ref_vals) / max(1, len(ref_vals))
         m_kl = sum(ref_kls) / max(1, len(ref_kls))
-        print("  ref_kl %.5f (stock_loss %.4f, delta %+.4f)" % (m_kl, m_ref, m_val - m_ref), flush=True)
+        ans_ref_str = ""
+        if ans_ref_vals:
+            ma_val = sum(ans_vals) / len(ans_vals)
+            ma_ref = sum(ans_ref_vals) / len(ans_ref_vals)
+            ma_kl = sum(ans_ref_kls) / len(ans_ref_kls)
+            ans_ref_str = f" | ans_ref_kl {ma_kl:.5f} (ans_stock {ma_ref:.4f}, ans_delta {ma_val - ma_ref:+.4f})"
+        print("  ref_kl %.5f (stock_loss %.4f, delta %+.4f)%s" % (m_kl, m_ref, m_val - m_ref, ans_ref_str), flush=True)
     for k in sorted(by):
         print("  %-12s n %3d  loss %.4f" % (k, len(by[k]), sum(by[k]) / len(by[k])), flush=True)
     return vals

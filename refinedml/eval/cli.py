@@ -96,6 +96,10 @@ def run(
     teacher_api: Annotated[str | None, typer.Option("--teacher-api", help="Override TEACHER_API_BASE.")] = None,
     teacher_model: Annotated[str | None, typer.Option("--teacher-model", help="Override TEACHER_MODEL.")] = None,
     out_dir: Annotated[Path | None, typer.Option("--out-dir", help="Override EVAL_OUTPUT_DIR.")] = None,
+    min_pass_rate: Annotated[
+        float,
+        typer.Option("--min-pass-rate", min=0.0, max=1.0, help="Optional stop-loss gate threshold for agentic suite (0.0 disables)."),
+    ] = 0.0,
 ) -> None:
     """Run held-out suites against OpenAI-compatible STUDENT_API_BASE or compute CPU scorecards."""
     if list_suites:
@@ -212,7 +216,10 @@ def run(
             elif suite == "cotstress":
                 rc |= _run_script("p4_cotstress_eval.py", ["--run", tag, "--workers", str(workers)], env_extra)
             elif suite == "agentic":
-                rc |= _run_script("p4_agentic_eval.py", ["--run", tag, "--workers", str(workers)], env_extra)
+                ag_args = ["--run", tag, "--workers", str(workers)]
+                if min_pass_rate > 0.0:
+                    ag_args += ["--min-pass-rate", str(min_pass_rate)]
+                rc |= _run_script("p4_agentic_eval.py", ag_args, env_extra)
             elif suite == "agentic-70k":
                 rc |= _run_script(
                     "p4_agentic_eval.py", ["--suite", "70k", "--run", tag, "--workers", str(min(workers, 2))], env_extra

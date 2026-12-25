@@ -2390,6 +2390,12 @@ def main():
     ap.add_argument("--run", default="", help="run tasks against STUDENT_API_BASE under TAG")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--score", default="", help="comma-separated tags to score")
+    ap.add_argument(
+        "--min-pass-rate",
+        type=float,
+        default=0.0,
+        help="Optional stop-loss gate threshold (0.0 disables; e.g. 0.55 exits non-zero if overall pass rate < 55%%).",
+    )
     ap.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction, default=True, help="carry reasoning_content across multi-turn tool calls (TITO / KV cache preservation)")
     ap.add_argument("--audit-verifiers", action="store_true", help="run Halo-style oracle-pass + adversarial-shortcut verifier hardening audit")
     a = ap.parse_args()
@@ -2433,6 +2439,14 @@ def main():
                 sc = score_run(next(x for x in tasks if x["id"] == rec["id"]), rec)
                 status = "PASS" if sc["pass"] else "FAIL:" + ",".join(sc["fails"][:3])
                 log(f"  {rec['id']:16s} {status:42s} ({rec['seconds']}s, calls={rec['calls']}, rt={rec['reasoning_tokens']}, fin={rec['finish']})")
+        if a.min_pass_rate > 0.0:
+            all_recs = {r["id"]: r for r in jsonl(r_path) if r.get("tag") == a.run}
+            passed = sum(1 for t in tasks if t["id"] in all_recs and score_run(t, all_recs[t["id"]])["pass"])
+            rate = passed / max(1, len(tasks))
+            log(f"agentic-{a.suite} gate ({a.run}): {passed}/{len(tasks)} ({100.0 * rate:.1f}%) vs min {100.0 * a.min_pass_rate:.1f}%")
+            if rate < a.min_pass_rate:
+                log(f"GATE FAILED: {a.run} pass rate {100.0 * rate:.1f}% < {100.0 * a.min_pass_rate:.1f}%")
+                sys.exit(1)
     if a.score:
         score_tags([t.strip() for t in a.score.split(",") if t.strip()], tasks_path=t_path, runs_path=r_path)
 

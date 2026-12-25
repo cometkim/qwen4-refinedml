@@ -137,9 +137,9 @@ def test_p0_encode_conv_tito_newlines_marks_inline_backticks_and_learn_last_n() 
     rendered = tok.decode(ids)
     # 1. Prior thinking preserved in context even with history="drop"
     assert "Prior thought to drop from loss but keep in context." in rendered
-    # 2. Newline between answer and <tool_call>, and between parallel </tool_call> and <tool_call>
-    assert "Delegating now.\n<tool_call>" in rendered
-    assert "</tool_call>\n<tool_call>" in rendered
+    # 2. Qwen4 official tight protocol: zero padding newlines between answer & <tool_call> or between </tool_call><tool_call>
+    assert "Delegating now.<tool_call>" in rendered
+    assert "</tool_call><tool_call>" in rendered
     # 3. Exactly last 2 assistant turns supervised
     assert len(marks) == 2
     think0_ids = [ids[p] for p in marks[0][0]]

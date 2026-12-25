@@ -346,7 +346,10 @@ def test_evaluate_eval_only_with_resume_runs_without_nameerror(
             return out
 
         def __call__(self, text, **_kw):
-            return {"input_ids": [min(31, max(1, ord(c) % 31)) for c in text]}
+            return {
+                "input_ids": [min(31, max(1, ord(c) % 31)) for c in text],
+                "offset_mapping": [(i, i + 1) for i in range(len(text))],
+            }
 
     class _MiniHead(torch.nn.Module):
         def __init__(self, scale: float) -> None:
@@ -406,7 +409,83 @@ def test_evaluate_eval_only_with_resume_runs_without_nameerror(
     vals = tl.evaluate(args, _MiniTok(), _MiniModel(), str(val_p))
     out = capsys.readouterr().out
     assert len(vals) == 1 and vals[0] > 0.0
-    assert "val loss " in out and "ref_kl " in out and "coding" in out
+    assert "val loss " in out and "ans_loss " in out and "ref_kl " in out and "ans_ref_kl " in out and "coding" in out
+
+
+def test_encode_conv_qwen4_tight_protocol_and_script_ban_short_circuit() -> None:
+    """Verify blind-reviewer fixes: encode_conv() matches Qwen4 tight protocol (zero padding newlines around
+    <think>/<tool_call>) and script_ban_loss short-circuits zero-weight positions identically."""
+    from refinedml.train import train_lora as tl
+
+    class _TightQwen4Tok:
+        def apply_chat_template(self, msgs, *, tools=None, reasoning_effort="high", preserve_thinking=True, **_kw):
+            out = f"<|im_start|>system\nReasoning effort is set to {reasoning_effort}.<|im_end|>\n"
+            for m in msgs:
+                r = m["role"]
+                if r == "user":
+                    out += f"<|im_start|>user\n{m['content']}<|im_end|>\n"
+                elif r == "tool":
+                    out += f"<|im_start|>tool\n{m['content']}\n<|im_end|>\n"
+                elif r == "assistant":
+                    th = (m.get("reasoning_content") or "").strip() if preserve_thinking and reasoning_effort != "off" else ""
+                    co = (m.get("content") or "").strip()
+                    tcs = tl.tool_call_text(
+                        [{"name": c["function"]["name"], "arguments": c["function"]["arguments"]} for c in m.get("tool_calls") or []]
+                    )
+                    out += f"<|im_start|>assistant\n<think>{th}</think>{co}{tcs}<|im_end|>\n"
+            return out
+
+        def __call__(self, text, **_kw):
+            ids = [ord(c) for c in text]
+            return {"input_ids": ids, "offset_mapping": [(i, i + 1) for i in range(len(text))]}
+
+        def decode(self, ids, **_kw):
+            return "".join(chr(int(i)) for i in ids)
+
+    tok = _TightQwen4Tok()
+    for row in (
+        {"id": "off1", "effort": "off", "turns": [{"role": "user", "content": "Hi"}, {"role": "assistant", "think": "", "answer": "Bonjour."}]},
+        {"id": "hi1", "effort": "high", "turns": [{"role": "user", "content": "Hi"}, {"role": "assistant", "think": "Plan tone.", "answer": "Bonjour."}]},
+        {
+            "id": "tc1",
+            "effort": "high",
+            "tools": True,
+            "kl_only": True,
+            "turns": [
+                {"role": "user", "content": "Edit"},
+                {
+                    "role": "assistant",
+                    "think": "",
+                    "answer": "",
+                    "tool_calls": [
+                        {"id": "c1", "name": "Write", "arguments": {"path": "a.py", "content": "1"}},
+                        {"id": "c2", "name": "Write", "arguments": {"path": "b.py", "content": "2"}},
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "tool", "tool_call_id": "c2", "content": "ok"},
+                {"role": "assistant", "think": "Done.", "answer": "Updated."},
+            ],
+        },
+    ):
+        ids, _ = tl.encode_conv(tok, row, 4096, mask_empty_think=True)
+        msgs, _ = tl._normalize_chat_messages(row["turns"], effort=row["effort"], preserve=row["effort"] != "off")
+        ref = tok.apply_chat_template(msgs, reasoning_effort=row["effort"], preserve_thinking=row["effort"] != "off")
+        assert tok.decode(ids) == ref, f"Protocol mismatch on {row['id']}"
+        assert "</think>\n\n" not in ref
+        assert "</tool_call>\n<tool_call>" not in ref
+
+    # Verify script_ban_loss returns exact 0.0 (and zero grad) when all pos_w == 0
+    group_of = torch.tensor([0, 2, 1, 0], dtype=torch.long)
+    foreign = torch.zeros((9, 4), dtype=torch.bool)
+    foreign[2, 2] = True
+    logits = torch.tensor([[1.0, 2.0, 3.0, 0.5], [0.5, 2.0, 3.0, 1.0]], requires_grad=True)
+    want = torch.tensor([1, 1], dtype=torch.long)
+    tot, n_ban, words, n_eng = tl.script_ban_loss(
+        logits, want, group_of, foreign, 3e-4, pos_w=torch.zeros(2), detach=True
+    )
+    assert n_ban == 0 and n_eng == 0 and float(tot) == 0.0 and float(words) == 0.0
+
 
 
 
