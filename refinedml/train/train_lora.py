@@ -867,7 +867,7 @@ def ban_term(log_mass, lse, eps, form, summed=True):
     return t.sum() if summed else t
 
 
-def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hinge", detach=False, pos_w=None, word_w=None, g_override=None):
+def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hinge", detach=False, pos_w=None, word_w=None, g_override=None, eos_id=None):
     """the script-ban loss of a chunk's tokens, summed; how many tokens carry it; and the English part of it, summed:
     where a token of one script is to come, the probability of a token of a script that one never writes, brought under
     EPS and no further (a hinge: what is under it costs nothing, so the model keeps a Chinese name in brackets or a Latin
@@ -913,7 +913,10 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
         nxt = foreign[g[:-1].clamp_min(0), want[1:]]     # does the learned text go on with a token the script before it never writes
         if want.numel() > 2:
             # 2-token punctuation-skipping exemption: e.g. "그룹 「ラブライブ」", "명암법 (Chiaroscuro)", "문장... Ok"
+            # Never bridge across <|im_end|> (row boundary in batched passes).
             neut_next = group_of[want[1:-1]] < 0
+            if eos_id is not None:
+                neut_next = neut_next & (want[1:-1] != eos_id)
             nxt2 = neut_next & foreign[g[:-2].clamp_min(0), want[2:]]
             nxt = nxt.clone()
             nxt[:-1] |= nxt2
@@ -923,6 +926,8 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
         word_next = english[want[1:]]
         if want.numel() > 2:
             neut_next = group_of[want[1:-1]] < 0
+            if eos_id is not None:
+                neut_next = neut_next & (want[1:-1] != eos_id)
             word_next = word_next.clone()
             word_next[:-1] |= (neut_next & english[want[2:]])
     else:
@@ -1087,7 +1092,7 @@ def plan_epoch(data, accum, batch, token_cap, bucket, kl_only_rows=None, kl_only
     return out
 
 
-def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of=None, exit_rows=None, dropped_by_group=None, kl_only_rows=None):     # rows: the lines kept, in the order of data
+def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of=None, exit_rows=None, dropped_by_group=None, kl_only_rows=None, think_of=None):     # rows: the lines kept, in the order of data
     """--dry-run: everything checked that can be checked without the model - the lines, the teacher's signals, the
     checkpoint gone on from, the validation file, the output folder - and the plan printed with its cost; exits 1 on
     anything that would waste the run"""
@@ -1203,9 +1208,10 @@ def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of
         n_learn_tot = sum(sum(1 for x in lab if x >= 0) for j, (_, lab) in enumerate(data) if j not in klo_set_dry)
         n_exit_tok = sum(sum(1 for x in data[j][1] if x >= 0) for j in (exit_rows or ()) if j not in klo_set_dry)
         n_foc_tok = sum(len(v) for j, v in (focus_of or {}).items() if j not in (exit_rows or ()) and j not in klo_set_dry) if a.kl_exempt_focus else 0
-        print("KL anchor: %.3f (%s), exempt_focus=%s, exempt_exit_rows=%d (%d tok), exempt_focus_tok=%d, active_kl_tok~%d/%d" % (
-            a.kl_anchor, a.kl_mode, a.kl_exempt_focus, len(exit_rows or ()), n_exit_tok, n_foc_tok,
-            max(0, n_learn_tot - n_exit_tok - n_foc_tok), n_learn_tot))
+        n_th_tok = sum(len(v) for j, v in (think_of or {}).items() if j not in (exit_rows or ()) and j not in klo_set_dry) if a.think_kl_weight == 0.0 else 0
+        print("KL anchor: %.3f (%s), exempt_focus=%s, exempt_think=%d tok, exempt_exit_rows=%d (%d tok), exempt_focus_tok=%d, active_kl_tok~%d/%d" % (
+            a.kl_anchor, a.kl_mode, a.kl_exempt_focus, n_th_tok, len(exit_rows or ()), n_exit_tok, n_foc_tok,
+            max(0, n_learn_tot - n_exit_tok - n_foc_tok - n_th_tok), n_learn_tot))
     if kl_only_rows:
         n_klo_tok = sum(sum(1 for x in data[j][1] if x >= 0) for j in kl_only_rows)
         print("kl_only preservation anchors: %d rows (%d learned tok), weight=%.3f, %d/step (stratified, CE=0, script_ban=OFF)" % (
@@ -1400,6 +1406,26 @@ def main():
                     {"role": "assistant", "think": "Done.", "answer": "Saved."},
                 ],
             },
+            {
+                "id": "_probe_tc_multi",
+                "effort": "high",
+                "tools": True,
+                "turns": [
+                    {"role": "user", "content": "Save two files"},
+                    {
+                        "role": "assistant",
+                        "think": "Write both.",
+                        "answer": "Writing a.txt and b.txt now.",
+                        "tool_calls": [
+                            {"id": "c1", "name": "Write", "arguments": {"path": "a.txt", "content": "x"}},
+                            {"id": "c2", "name": "Write", "arguments": {"path": "b.txt", "content": "y"}},
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                    {"role": "tool", "tool_call_id": "c2", "content": "ok"},
+                    {"role": "assistant", "think": "Both done.", "answer": "Done."},
+                ],
+            },
         ):
             _p_ids, _ = encode_conv(tok, _probe_ex, 2048)
             _p_msgs, _ = _normalize_chat_messages(_probe_ex["turns"], effort=_probe_ex["effort"], preserve=_probe_ex["effort"] != "off")
@@ -1528,7 +1554,7 @@ def main():
             a.kl_anchor, a.kl_mode, a.kl_exempt_focus, n_foc_tok, n_th_zero, len(exit_rows), n_exit_tok,
             max(0, n_sup_learn - n_exit_tok - n_foc_tok - n_th_zero), n_sup_learn), flush=True)
     if a.dry_run:
-        dry_run(a, tok, data, kd_of, kept, long, unmatched, exempt_of=exempt_of, focus_of=focus_of, exit_rows=exit_rows, dropped_by_group=dropped_by_group, kl_only_rows=kl_only_rows)
+        dry_run(a, tok, data, kd_of, kept, long, unmatched, exempt_of=exempt_of, focus_of=focus_of, exit_rows=exit_rows, dropped_by_group=dropped_by_group, kl_only_rows=kl_only_rows, think_of=think_of)
         return
 
     from refinedml.train.router_lora import (
@@ -1966,7 +1992,7 @@ def main():
                     del ref_logits
                 if not with_ban:                            # zeros, that the chunks' pieces sum (None would not)
                     return ce, 0.0, 0, 0.0, 0, kl_val, klo_val
-                banned, n_ban, words, n_eng = script_ban_loss(logits, y, group_of, foreign, a.script_ban_eps, english, a.script_ban_form, a.script_ban_detach, p, q, go)
+                banned, n_ban, words, n_eng = script_ban_loss(logits, y, group_of, foreign, a.script_ban_eps, english, a.script_ban_form, a.script_ban_detach, p, q, go, eos_id=pad_id)
                 return ce, banned, n_ban, words, n_eng, kl_val, klo_val
             if not (chunk and a.head_chunk and states.shape[0] > a.head_chunk):
                 ce, banned, n_ban, words, n_eng, kl_sum, klo_sum = piece(states, want, wt, None if pw is None else pw, None if pwe is None else pwe, g_ov, ref_states, kl_w, klo_w)
@@ -2337,8 +2363,8 @@ def main():
                             for k in todo:
                                 row_w = float(learned[k]) if is_klo_pass else sup_ce_w[k]
                                 weight = share * row_w / max(1e-9, whole)
-                                one = attempt([k], weight, False)
-                                if one is None:
+                                one = attempt([k], weight, bool(a.checkpoint))
+                                if one is None and not a.checkpoint:
                                     one = attempt([k], weight, True)
                                 if one is None:
                                     left.append(k)

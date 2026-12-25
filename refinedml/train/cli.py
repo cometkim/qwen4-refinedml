@@ -202,7 +202,10 @@ def _upsert_timeline(
         vals = [float(m) for m in re.findall(r"val[ _]loss[= ]([0-9.]+)", txt)]
         if vals:
             entry["val_losses"] = vals
-        m_diag = re.search(r"own_other=([0-9.]+).*?CE=([0-9.]+).*?H=([0-9.]+)", txt)
+        m_diag = re.search(
+            r"answer\s+other\b.*?at 0\.7:\s*([0-9.]+).*?CE\s+([0-9.]+)\s+H\s+([0-9.]+)",
+            txt,
+        ) or re.search(r"own_other=([0-9.]+).*?CE=([0-9.]+).*?H=([0-9.]+)", txt)
         if m_diag:
             entry["diag_own_other_t07"] = float(m_diag.group(1))
             entry["diag_ce"] = float(m_diag.group(2))
@@ -433,7 +436,7 @@ def train(
             "--diag-batch",
             "4",
             "--diag-limit",
-            "36",
+            "64",
             "--resume",
             str(final_adapter),
             "--rank",

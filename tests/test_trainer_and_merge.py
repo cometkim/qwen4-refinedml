@@ -487,6 +487,118 @@ def test_encode_conv_qwen4_tight_protocol_and_script_ban_short_circuit() -> None
     assert n_ban == 0 and n_eng == 0 and float(tot) == 0.0 and float(words) == 0.0
 
 
+def test_script_ban_loss_blocks_cross_row_eos_bridge() -> None:
+    """P1-2 guard: `<|im_end|>` must never act as neutral punctuation bridging into the next batch row."""
+    from refinedml.train import train_lora as tl
+
+    # vocab: 0=EOS (neutral -1), 1=JA (group 2), 2=Latin (group 0, foreign to group 2)
+    eos_id = 0
+    group_of = torch.tensor([-1, 2, 0], dtype=torch.long)
+    foreign = torch.zeros((9, 3), dtype=torch.bool)
+    foreign[2, 2] = True
+    # Batch concatenates row0=[1, EOS] + row1=[2]: token 0 (JA) is followed by EOS then next row's Latin token 2.
+    want = torch.tensor([1, eos_id, 2], dtype=torch.long)
+    logits = torch.tensor([[0.0, 0.0, 5.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float32)
+
+    tot_bridged, _, _, _ = tl.script_ban_loss(logits, want, group_of, foreign, 3e-4, detach=True, eos_id=None)
+    tot_blocked, _, _, _ = tl.script_ban_loss(logits, want, group_of, foreign, 3e-4, detach=True, eos_id=eos_id)
+    assert float(tot_bridged) == 0.0  # old cross-row bridge falsely exempted position 0
+    assert float(tot_blocked) > 0.5   # with eos_id, position 0 is NOT exempted across <|im_end|>
+
+
+def test_p4_qe_mt5_regression_ties_shared_embeddings(tmp_path: Path, monkeypatch) -> None:
+    """P0-1 guard: MetricX-24 MT5ForRegression must tie encoder/decoder embed_tokens to self.shared under transformers 5."""
+    from transformers.models.mt5 import modeling_mt5 as m
+
+    from refinedml.eval.scripts import p4_qe
+
+    cfg = m.MT5Config(
+        vocab_size=32,
+        d_model=16,
+        d_kv=8,
+        d_ff=32,
+        num_layers=1,
+        num_decoder_layers=1,
+        num_heads=2,
+        tie_word_embeddings=True,
+    )
+    model_dir = tmp_path / "metricx"
+    model_dir.mkdir()
+    cfg.save_pretrained(model_dir)
+
+    # Build a synthetic state dict that mirrors Google MetricX-24 (shared.weight present, encoder/decoder.embed_tokens omitted)
+    ref = m.MT5ForConditionalGeneration(cfg)
+    sd = {
+        k: v.clone()
+        for k, v in ref.state_dict().items()
+        if k not in ("encoder.embed_tokens.weight", "decoder.embed_tokens.weight")
+    }
+    sd["shared.weight"].fill_(3.25)
+    torch.save(sd, model_dir / "pytorch_model.bin")
+
+    monkeypatch.setattr(p4_qe, "MODEL", str(model_dir))
+    monkeypatch.setattr(p4_qe, "TOKENIZER", str(model_dir))
+    monkeypatch.setattr(
+        "transformers.T5Tokenizer.from_pretrained",
+        staticmethod(lambda *_a, **_kw: object()),
+    )
+    loaded, _ = p4_qe.load_model("cpu")
+    assert loaded.encoder.embed_tokens.weight is loaded.shared.weight
+    assert loaded.decoder.embed_tokens.weight is loaded.shared.weight
+    assert torch.allclose(loaded.encoder.embed_tokens.weight, torch.full_like(loaded.shared.weight, 3.25))
+
+
+def test_remote_merge_tagged_script_merges_multiple_tags(tmp_path: Path) -> None:
+    """P0-2 guard: _remote_merge_tagged_script must merge multiple tags (e.g., [tag, stock]) with (tag, id) dedup."""
+    import json
+    import subprocess
+    import sys
+
+    from refinedml.result_sync import _remote_merge_tagged_script
+
+    target = tmp_path / "runs.jsonl"
+    incoming = tmp_path / "push.jsonl"
+    target.write_text(json.dumps({"tag": "stock", "id": "t1", "ok": True}) + "\n", encoding="utf-8")
+    incoming.write_text(
+        "\n".join(
+            [
+                json.dumps({"tag": "stock", "id": "t1", "ok": True}),  # duplicate
+                json.dumps({"tag": "stock", "id": "t2", "ok": True}),  # new stock
+                json.dumps({"tag": "r5a0", "id": "t1", "ok": True}),   # new r5a0 with same id as stock!
+                json.dumps({"tag": "other", "id": "t9", "ok": True}),  # ignored tag
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    script = _remote_merge_tagged_script(str(target), str(incoming), ["r5a0", "stock"])
+    res = subprocess.run([sys.executable, "-c", script], check=True, capture_output=True, text=True)
+    stats = json.loads(res.stdout.strip().splitlines()[-1])
+    assert stats == {"added": 2, "duplicates": 1}
+    merged = [json.loads(ln) for ln in target.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert {(r["tag"], r["id"]) for r in merged} == {("stock", "t1"), ("stock", "t2"), ("r5a0", "t1")}
+
+
+def test_p4_judge_fails_nonzero_when_tag_missing(tmp_path: Path, monkeypatch) -> None:
+    """P0-2 guard: p4_judge.py must exit non-zero instead of silent exit 0 when paired baseline rows are absent."""
+    import json
+
+    from refinedml.eval.scripts import p4_judge
+
+    runs_p = tmp_path / "runs.jsonl"
+    judge_p = tmp_path / "judge.json"
+    runs_p.write_text(json.dumps({"id": "c4-instr-01", "tag": "r5a0", "ok": True, "out": "hi"}) + "\n", encoding="utf-8")
+    monkeypatch.setattr(p4_judge, "JUDGE", str(judge_p))
+    monkeypatch.setattr(
+        "sys.argv",
+        ["p4_judge.py", str(runs_p), "--tags", "stock,r5a0"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        p4_judge.main()
+    assert exc.value.code != 0
+
+
+
 
 
 
