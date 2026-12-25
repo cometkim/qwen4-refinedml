@@ -128,7 +128,7 @@ _REMOTE_MERGE_TAGGED_TEMPLATE = r'''
 import json, os
 target_path = __TARGET__
 incoming_path = __INCOMING__
-tag = __TAG__
+tags = set(__TAGS__)
 seen = set()
 if os.path.isfile(target_path):
     with open(target_path, encoding="utf-8", errors="replace") as fh:
@@ -140,8 +140,9 @@ if os.path.isfile(target_path):
                 r = json.loads(s)
             except Exception:
                 continue
-            if r.get("tag") == tag and r.get("id") is not None:
-                seen.add(str(r.get("id")))
+            t = r.get("tag")
+            if t in tags and r.get("id") is not None:
+                seen.add((str(t), str(r.get("id"))))
 add = []
 dup = 0
 with open(incoming_path, encoding="utf-8", errors="replace") as fh:
@@ -153,11 +154,12 @@ with open(incoming_path, encoding="utf-8", errors="replace") as fh:
             r = json.loads(s)
         except Exception:
             continue
-        if r.get("tag") != tag:
+        t = r.get("tag")
+        if t not in tags:
             continue
         ident = r.get("id")
         if ident is not None:
-            k = str(ident)
+            k = (str(t), str(ident))
             if k in seen:
                 dup += 1
                 continue
@@ -207,11 +209,12 @@ def _filter_judge_script(path: str, tag: str) -> str:
     return _FILTER_JUDGE_TEMPLATE.replace("__PATH__", json.dumps(path)).replace("__TAG__", json.dumps(tag))
 
 
-def _remote_merge_tagged_script(target_path: str, incoming_path: str, tag: str) -> str:
+def _remote_merge_tagged_script(target_path: str, incoming_path: str, tags: list[str] | str) -> str:
+    tag_list = [tags] if isinstance(tags, str) else list(tags)
     return (
         _REMOTE_MERGE_TAGGED_TEMPLATE.replace("__TARGET__", json.dumps(target_path))
         .replace("__INCOMING__", json.dumps(incoming_path))
-        .replace("__TAG__", json.dumps(tag))
+        .replace("__TAGS__", json.dumps(tag_list))
     )
 
 
@@ -476,13 +479,15 @@ def push_tag_inputs_to_remote(
     *,
     node_id: str,
     tag: str,
+    extra_tags: list[str] | None = None,
     dry_run: bool = False,
     emit: Any = None,
 ) -> dict[str, Any]:
     """Push tag-scoped evaluation outputs (`runs.jsonl` rows & `meme` predictions) from local controller to an SSH node.
 
     Used automatically before dispatching remote `teacher` tasks (`teacher-judge`, `teacher-eye`, `teacher-meme-*`)
-    so a peer GPU node can judge answers that were originally generated on the controller host.
+    so a peer GPU node can judge answers (including paired reference baselines such as `stock`) that were
+    originally generated on the controller host.
     """
     say = emit or (lambda msg: print(msg, flush=True))
     local_runs = Path(resolve_path("runs"))
@@ -499,6 +504,12 @@ def push_tag_inputs_to_remote(
     remote_runs = manifest["runs_dir"]
     rows_pushed = 0
     files_pushed = 0
+    wanted_tags: list[str] = []
+    for t_name in [tag, *(extra_tags or [])]:
+        t_clean = str(t_name).strip()
+        if t_clean and t_clean not in wanted_tags:
+            wanted_tags.append(t_clean)
+    wanted_set = set(wanted_tags)
 
     # 1) Push tag-filtered rows of local runs/eval/runs.jsonl (losslessly merged into remote runs/eval/runs.jsonl)
     local_runs_jsonl = local_runs / "eval" / "runs.jsonl"
@@ -506,7 +517,7 @@ def push_tag_inputs_to_remote(
         tag_lines: list[str] = []
         with local_runs_jsonl.open("r", encoding="utf-8", errors="replace") as fh:
             for ln in fh:
-                if f'"{tag}"' not in ln:
+                if not any(f'"{t_name}"' in ln for t_name in wanted_tags):
                     continue
                 s = ln.strip()
                 if not s:
@@ -515,11 +526,12 @@ def push_tag_inputs_to_remote(
                     row = json.loads(s)
                 except ValueError:
                     continue
-                if row.get("tag") == tag:
+                if row.get("tag") in wanted_set:
                     tag_lines.append(s)
         if tag_lines:
+            tags_label = ",".join(wanted_tags)
             if dry_run:
-                say(f"[sync-inputs] DRY-RUN -> {node_id}: would push {len(tag_lines)} runs.jsonl row(s) for tag={tag}")
+                say(f"[sync-inputs] DRY-RUN -> {node_id}: would push {len(tag_lines)} runs.jsonl row(s) for tags={tags_label}")
                 rows_pushed += len(tag_lines)
             else:
                 tmp_local = local_runs / "eval" / f".push-{tag}-{node_id}.jsonl"
@@ -538,13 +550,13 @@ def push_tag_inputs_to_remote(
                     out = _ssh_capture(
                         ssh_bin,
                         host,
-                        _remote_merge_tagged_script(remote_target, remote_tmp, tag),
+                        _remote_merge_tagged_script(remote_target, remote_tmp, wanted_tags),
                         timeout_s=180,
                     )
                     stats = json.loads(out.strip().splitlines()[-1])
                     rows_pushed += int(stats.get("added", 0))
                     say(
-                        f"[sync-inputs] -> {node_id}: runs.jsonl +{stats.get('added', 0)} row(s) for tag={tag} "
+                        f"[sync-inputs] -> {node_id}: runs.jsonl +{stats.get('added', 0)} row(s) for tags={tags_label} "
                         f"({stats.get('duplicates', 0)} already present)"
                     )
                 finally:

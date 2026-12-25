@@ -126,7 +126,9 @@ def _merge_meme_judge_shards(tag: str, limit: int = 1200) -> None:
         return
     lines = [ln for ln in mm_pred.read_text(encoding="utf-8").splitlines() if ln.strip()]
     want_n = min(limit, len(lines))
-    if len(by_key) < want_n:
+    shard_summaries = list(out_dir.glob("_s*of*/eval_summary.json"))
+    all_shards_done = len(shard_summaries) >= len(shard_caches)
+    if len(by_key) < want_n and not (all_shards_done and len(by_key) >= int(want_n * 0.95)):
         return
     pred_for_eval = mm_pred
     if len(lines) > limit:

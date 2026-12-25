@@ -50,6 +50,11 @@ def load_model(device):
         """as google-research/metricx metricx24/models.py has it (Apache-2.0): the encoder, one step of the decoder over
         its states, and the logit of one token of the vocabulary as the prediction"""
 
+        _tied_weights_keys = {
+            "encoder.embed_tokens.weight": "shared.weight",
+            "decoder.embed_tokens.weight": "shared.weight",
+        }
+
         def __init__(self, config):
             super().__init__(config)
             self.model_dim = config.d_model
@@ -59,16 +64,17 @@ def load_model(device):
             encoder_config.use_cache = False
             encoder_config.is_encoder_decoder = False
             self.encoder = m.MT5Stack(encoder_config)
+            self.encoder.embed_tokens = self.shared
             decoder_config = copy.deepcopy(config)
             decoder_config.is_decoder = True
             decoder_config.is_encoder_decoder = False
             decoder_config.num_layers = config.num_decoder_layers
             self.decoder = m.MT5Stack(decoder_config)
+            self.decoder.embed_tokens = self.shared
             self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
             self.post_init()
 
         def forward(self, input_ids, attention_mask):
-            """(each stack holds its own embedding under transformers 5, where the published code hands them one)"""
             hidden = self.encoder(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)[0]
             step = torch.zeros((input_ids.size(0), 1), dtype=torch.long, device=hidden.device)
             out = self.decoder(input_ids=step, encoder_hidden_states=hidden, encoder_attention_mask=attention_mask, use_cache=False)[0]
@@ -85,6 +91,11 @@ def load_model(device):
     left = [k for k in missing if k not in ("encoder.embed_tokens.weight", "decoder.embed_tokens.weight")]
     if left or unexpected:
         raise SystemExit("the state dictionary does not fit the model: missing %s, unexpected %s" % (left[:6], list(unexpected)[:6]))
+    if (
+        model.encoder.embed_tokens.weight is not model.shared.weight
+        or model.decoder.embed_tokens.weight is not model.shared.weight
+    ):
+        raise SystemExit("MT5ForRegression embedding tying failed: encoder/decoder embed_tokens are not tied to shared")
     model.eval().to(device)
     tokenizer = transformers.T5Tokenizer.from_pretrained(TOKENIZER)       # the class named: the folder has no tokenizer.json
     return model, tokenizer

@@ -89,6 +89,12 @@ def main():
         if r.get("ok") and r.get("tag") in tags and r["id"] in tasks:
             answers[r["id"]][r["tag"]] = answer_of(r)
     todo = [i for i in tasks if i in answers and len(answers[i]) == len(tags) and i not in have]
+    if not todo and not have:
+        counts = {t: sum(1 for a_map in answers.values() if t in a_map) for t in tags}
+        raise SystemExit(
+            f"judge: 0 eligible tasks for tags={tags} in {a.runs} (available per tag: {counts}); "
+            "missing runs.jsonl rows for one or more tags"
+        )
     if a.limit:
         todo = todo[: a.limit]
     random.Random(3).shuffle(todo)

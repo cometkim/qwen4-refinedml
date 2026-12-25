@@ -475,7 +475,14 @@ def main() -> None:
     # Imported here so the pure helpers above stay importable on hosts without the training stack.
     from transformers import AutoTokenizer
 
+    from refinedml.config import resolve_path
     from refinedml.train.train_lora import load_int8
+
+    a.weights = str(resolve_path(a.weights))
+    if a.adapter:
+        a.adapter = str(resolve_path(a.adapter))
+    if a.out:
+        a.out = str(resolve_path(a.out))
 
     t0 = time.time()
     tok_dir = os.path.join(a.weights, "tokenizer-compat")

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -2054,21 +2055,50 @@ def run(
     sp.write_text(state.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
 
     lock = threading.Lock()
+    sync_lock = threading.Lock()
     active_by_node: dict[str, int] = defaultdict(int)
     futures: dict[Future[tuple[str, int, float]], str] = {}
 
     def _exec_worker(tid: str, nid: str) -> tuple[str, int, float]:
         t = tasks[tid]
         node = nodes[nid]
-        if not dry_run and t.role == "teacher" and resolve_node_transport(node)[0] == "ssh":
-            try:
-                from refinedml.result_sync import push_tag_inputs_to_remote
-
-                push_tag_inputs_to_remote(cfg, node_id=nid, tag=tag, emit=lambda msg: typer.echo(msg))
-            except Exception as exc:
-                typer.echo(f"[sync-inputs] WARN pre-dispatch push for `{tid}` -> `{nid}` failed: {exc}", err=True)
         node_vars = node_runtime_vars(node, variables)
         cmd_str = render_task_cmd(t, node, variables)
+        if not dry_run and t.role == "teacher":
+            from refinedml.result_sync import collect_remote_results, push_tag_inputs_to_remote
+
+            # Always pull upstream eval results from remote SSH nodes first so local teachers see
+            # remote eval outputs (e.g., eval-core-s0 on a peer node) and remote teachers get merged inputs.
+            has_remote = any(
+                getattr(n, "enabled", False) and resolve_node_transport(n)[0] == "ssh" for n in cfg.nodes
+            )
+            with sync_lock:
+                if has_remote:
+                    try:
+                        collect_remote_results(
+                            cfg,
+                            tag=tag,
+                            run_name=run_name,
+                            dry_run=False,
+                            emit=lambda msg: typer.echo(msg),
+                        )
+                    except Exception as exc:
+                        typer.echo(f"[sync-inputs] WARN pre-dispatch pull for `{tid}` failed: {exc}", err=True)
+                if resolve_node_transport(node)[0] == "ssh":
+                    extra_tags: list[str] = []
+                    m_tags = re.search(r"--tags(?:=|\s+)([^\s\"']+)", cmd_str)
+                    if m_tags:
+                        extra_tags = [x.strip() for x in m_tags.group(1).split(",") if x.strip() and x.strip() != tag]
+                    try:
+                        push_tag_inputs_to_remote(
+                            cfg,
+                            node_id=nid,
+                            tag=tag,
+                            extra_tags=extra_tags,
+                            emit=lambda msg: typer.echo(msg),
+                        )
+                    except Exception as exc:
+                        typer.echo(f"[sync-inputs] WARN pre-dispatch push for `{tid}` -> `{nid}` failed: {exc}", err=True)
         env_extra = {ek: _format_cmd(ev, node_vars) for ek, ev in t.env.items()}
         typer.echo(f"[{time.strftime('%H:%M:%S')}] START `{tid}` on `{nid}`: {cmd_str}")
         t0 = time.time()
