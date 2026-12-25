@@ -66,7 +66,7 @@ from refinedml.models.scheduler import (
 
 app = typer.Typer(
     add_completion=False,
-    help="Multi-node DAG scheduler, Spark/5090 placement auditor, adaptive rebalancer, and timeline CLI.",
+    help="Multi-node DAG scheduler, placement auditor, adaptive rebalancer, and timeline CLI.",
 )
 
 
@@ -147,9 +147,9 @@ def _utc_now() -> str:
 def apply_skip_tasks(state: ScheduleRunState, skip_tasks: list[str] | set[str] | None) -> set[str]:
     """Mark requested task ids skipped (treated as satisfied dependencies) without executing them.
 
-    This is used for the r2b evaluation DAG: ``train-s1`` is already satisfied by the Stage-2
-    DPO adapter produced outside the scheduler, so the same evaluation graph can be reused with
-    ``--skip-tasks train-s1``. Unknown ids are rejected so typos cannot silently run unwanted work.
+    For example, when an upstream stage (such as training) is already satisfied outside the scheduler,
+    the same DAG can be reused with ``--skip-tasks <task_id>``. Unknown ids are rejected so typos
+    cannot silently run unwanted work.
     """
     requested = set(skip_tasks or [])
     if not requested:
@@ -450,7 +450,7 @@ def apply_topology_overrides(
                 continue
             if ":" not in expr or "=" not in expr.split(":", 1)[1]:
                 raise ValueError(
-                    f"Invalid --node-var {expr!r}; expected NODE:KEY=VALUE (e.g. rtx5090:vram_reserve_mib=256)"
+                    f"Invalid --node-var {expr!r}; expected NODE:KEY=VALUE (e.g. worker1:vram_reserve_mib=256)"
                 )
             target_nid, kv_part = expr.split(":", 1)
             k, v = kv_part.split("=", 1)
@@ -932,7 +932,7 @@ def audit_placement(
     speed_scale: dict[str, float] | None = None,
     history_medians: dict[tuple[str, str], float] | None = None,
 ) -> dict[str, Any]:
-    """Compare configured (preferred_node) placement vs HEFT optimal placement across Spark & 5090."""
+    """Compare configured (preferred_node) placement vs HEFT optimal placement across active nodes."""
     nodes = {n.id: n for n in cfg.nodes}
     tasks = {t.id: t for t in cfg.tasks}
     cur_slots, cur_ms = compute_schedule(cfg, optimize=False, speed_scale=speed_scale, history_medians=history_medians)
@@ -1563,6 +1563,39 @@ def _append_history(rec: HistoryRecord) -> None:
         fh.write(rec.model_dump_json() + "\n")
 
 
+def resolve_topology_path(topology: Path | None, *, run_name: str | None = None) -> Path:
+    """Resolve a topology TOML path without assuming any hardcoded machine or topology filename.
+
+    Resolution order:
+      1. Explicit `--topology <path>` CLI argument.
+      2. `REFINEDML_TOPOLOGY` environment / `.env` setting.
+      3. If `run_name` refers to a saved state file, match its `topology_name` against `configs/*.toml`.
+    """
+    if topology is not None:
+        return resolve_path(topology)
+    env_topo = get_settings().topology
+    if env_topo is not None:
+        return resolve_path(env_topo)
+    if run_name:
+        sp = _state_path(run_name)
+        if sp.is_file():
+            try:
+                st = ScheduleRunState.model_validate_json(sp.read_text(encoding="utf-8"))
+                want = (st.topology_name or "").strip()
+                cfg_dir = REPO_ROOT / "configs"
+                if want and cfg_dir.is_dir():
+                    for cand in sorted(cfg_dir.glob("*.toml")):
+                        try:
+                            raw = tomllib.loads(cand.read_text(encoding="utf-8"))
+                            if isinstance(raw.get("topology"), dict) and raw["topology"].get("name") == want:
+                                return cand
+                        except Exception:
+                            continue
+            except Exception:
+                pass
+    raise typer.BadParameter("Pass --topology <path> (or set REFINEDML_TOPOLOGY).", param_hint="--topology")
+
+
 # ---------------------------------------------------------------------------
 # CLI Commands
 # ---------------------------------------------------------------------------
@@ -1570,11 +1603,11 @@ def _append_history(rec: HistoryRecord) -> None:
 
 @app.command()
 def plan(
-    topology: Annotated[Path, typer.Option("--topology", help="Path to topology TOML.")] = Path(
-        "configs/topology-spark-5090.toml"
-    ),
-    run_name: Annotated[str, typer.Option("--run-name", help="Run identifier.")] = "r1a",
-    tag: Annotated[str, typer.Option("--tag", help="Evaluation tag.")] = "r1a0",
+    topology: Annotated[
+        Path | None, typer.Option("--topology", help="Path to topology TOML (or set REFINEDML_TOPOLOGY).")
+    ] = None,
+    run_name: Annotated[str | None, typer.Option("--run-name", help="Run identifier (required with --save-state).")] = None,
+    tag: Annotated[str | None, typer.Option("--tag", help="Evaluation tag (defaults to `<run_name>0`).")] = None,
     optimize: Annotated[
         bool, typer.Option("--optimize/--no-optimize", help="Use HEFT multi-node optimization vs preferred_node.")
     ] = True,
@@ -1590,7 +1623,7 @@ def plan(
     ] = None,
     node_var: Annotated[
         list[str] | None,
-        typer.Option("--node-var", help="Override node var(s), e.g. `rtx5090:vram_reserve_mib=256` (repeatable)."),
+        typer.Option("--node-var", help="Override node var(s), e.g. `worker1:vram_reserve_mib=256` (repeatable)."),
     ] = None,
     var: Annotated[
         list[str] | None,
@@ -1604,7 +1637,8 @@ def plan(
     ] = False,
 ) -> None:
     """Preview multi-node schedule placement, ASCII Gantt timeline, and wall-clock ETA."""
-    cfg = load_multi_topology(resolve_path(topology))
+    topo_path = resolve_topology_path(topology, run_name=run_name)
+    cfg = load_multi_topology(topo_path)
     cfg, notes = apply_topology_overrides(
         cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, topo_vars=var, probe_live=probe_live
     )
@@ -1616,10 +1650,13 @@ def plan(
     mode_lbl = "HEFT Optimized Plan" if optimize else "Configured Preferred-Node Plan"
     _print_schedule_view(cfg, slots, makespan, title=f"Qwen4-RefinedML {mode_lbl}", speed_scale=emp_scales)
     if save_state:
+        if not run_name:
+            raise typer.BadParameter("Pass --run-name when using --save-state.", param_hint="--run-name")
+        eff_tag = tag or f"{run_name}0"
         st = ScheduleRunState(
             run_name=run_name,
             topology_name=cfg.topology.name,
-            tag=tag,
+            tag=eff_tag,
             created_utc=_utc_now(),
             updated_utc=_utc_now(),
             node_speed_scale={n.id: emp_scales.get(n.id, 1.0) for n in cfg.nodes if n.enabled},
@@ -1637,15 +1674,15 @@ def plan(
 
 @app.command()
 def nodes(
-    topology: Annotated[Path, typer.Option("--topology", help="Path to topology TOML.")] = Path(
-        "configs/topology-spark-5090.toml"
-    ),
+    topology: Annotated[
+        Path | None, typer.Option("--topology", help="Path to topology TOML (or set REFINEDML_TOPOLOGY).")
+    ] = None,
     probe: Annotated[
         bool, typer.Option("--probe/--no-probe", help="Query live GPU utilization, memory, and wattage per node.")
     ] = True,
 ) -> None:
     """Inspect portable transport resolution (`LOCAL` / `SSH` / `OFFLINE`) and live cluster nodes from this host."""
-    cfg = load_multi_topology(resolve_path(topology))
+    cfg = load_multi_topology(resolve_topology_path(topology))
     tels = {t.node_id: t for t in probe_all_nodes(cfg)} if probe else {}
     typer.echo("================================================================================")
     typer.echo(f" Cluster Nodes ({cfg.topology.name}) -- Controller-Agnostic Resolution")
@@ -1671,9 +1708,9 @@ def nodes(
 
 @app.command()
 def audit(
-    topology: Annotated[Path, typer.Option("--topology", help="Path to topology TOML.")] = Path(
-        "configs/topology-spark-5090.toml"
-    ),
+    topology: Annotated[
+        Path | None, typer.Option("--topology", help="Path to topology TOML (or set REFINEDML_TOPOLOGY).")
+    ] = None,
     use_history: Annotated[
         bool, typer.Option("--use-history/--no-history", help="Use historical run durations for audit.")
     ] = True,
@@ -1689,7 +1726,7 @@ def audit(
     ] = False,
 ) -> None:
     """Audit whether each step's multi-node placement is optimal and quantify time savings."""
-    cfg = load_multi_topology(resolve_path(topology))
+    cfg = load_multi_topology(resolve_topology_path(topology))
     cfg, notes = apply_topology_overrides(
         cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, topo_vars=var, probe_live=probe_live
     )
@@ -1749,10 +1786,10 @@ def audit(
 
 @app.command()
 def rebalance(
-    run_name: Annotated[str, typer.Option("--run-name", help="Run identifier (loads or creates state).")] = "r1a",
-    topology: Annotated[Path, typer.Option("--topology", help="Path to topology TOML.")] = Path(
-        "configs/topology-spark-5090.toml"
-    ),
+    run_name: Annotated[str, typer.Option("--run-name", help="Run identifier (loads or creates state).")],
+    topology: Annotated[
+        Path | None, typer.Option("--topology", help="Path to topology TOML (or set REFINEDML_TOPOLOGY).")
+    ] = None,
     actual: Annotated[
         list[str] | None,
         typer.Option("--actual", help="Observed duration override(s) as `task_id=minutes` (repeatable)."),
@@ -1772,7 +1809,7 @@ def rebalance(
     ] = False,
 ) -> None:
     """Re-align remaining tasks dynamically on duration drift OR topology changes (node added/removed/offline)."""
-    base_cfg = load_multi_topology(resolve_path(topology))
+    base_cfg = load_multi_topology(resolve_topology_path(topology, run_name=run_name))
     hist = _load_history_medians(topology_name=base_cfg.topology.name)
     sp = _state_path(run_name)
     if sp.is_file():
@@ -1865,11 +1902,11 @@ def rebalance(
 
 @app.command()
 def run(
-    topology: Annotated[Path, typer.Option("--topology", help="Path to topology TOML.")] = Path(
-        "configs/topology-spark-5090.toml"
-    ),
-    run_name: Annotated[str, typer.Option("--run-name", help="Run identifier.")] = "r1a",
-    tag: Annotated[str, typer.Option("--tag", help="Evaluation tag.")] = "r1a0",
+    run_name: Annotated[str, typer.Option("--run-name", help="Run identifier.")],
+    topology: Annotated[
+        Path | None, typer.Option("--topology", help="Path to topology TOML (or set REFINEDML_TOPOLOGY).")
+    ] = None,
+    tag: Annotated[str | None, typer.Option("--tag", help="Evaluation tag (defaults to `<run_name>0`).")] = None,
     optimize: Annotated[bool, typer.Option("--optimize/--no-optimize")] = True,
     auto_rebalance: Annotated[
         bool, typer.Option("--auto-rebalance/--no-auto-rebalance", help="Auto-rebalance on duration drift.")
@@ -1878,7 +1915,7 @@ def run(
     add_node: Annotated[list[str] | None, typer.Option("--add-node")] = None,
     node_var: Annotated[
         list[str] | None,
-        typer.Option("--node-var", help="Override node var(s), e.g. `rtx5090:vram_reserve_mib=256` (repeatable)."),
+        typer.Option("--node-var", help="Override node var(s), e.g. `worker1:vram_reserve_mib=256` (repeatable)."),
     ] = None,
     var: Annotated[
         list[str] | None,
@@ -1898,7 +1935,8 @@ def run(
     max_hours: Annotated[float, typer.Option("--max-hours", min=0.0)] = 0.0,
 ) -> None:
     """Execute a multi-node DAG pipeline concurrently with live drift detection, topology hot-reload, and auto-rebalancing."""
-    topo_path = resolve_path(topology)
+    topo_path = resolve_topology_path(topology, run_name=run_name if resume else None)
+    eff_tag = tag or f"{run_name}0"
     cfg = load_multi_topology(topo_path)
     cfg, notes = apply_topology_overrides(
         cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, topo_vars=var
@@ -1912,14 +1950,19 @@ def run(
     tasks = {t.id: t for t in cfg.tasks}
     hist = _load_history_medians(topology_name=cfg.topology.name)
     emp_scales = load_empirical_speed_scales(cfg)
+    try:
+        topo_rel = str(topo_path.relative_to(REPO_ROOT)).replace("\\", "/")
+    except ValueError:
+        topo_rel = str(topo_path).replace("\\", "/")
     variables = {
         "repo_root": str(REPO_ROOT),
         "python": sys.executable,
-        "topology": str(topology).replace("\\", "/"),
+        "topology": topo_rel,
         "run_name": run_name,
-        "tag": tag,
+        "tag": eff_tag,
         **cfg.vars,
     }
+    tag = eff_tag
 
     sp = _state_path(run_name)
     skipped_ids: set[str] = set()
@@ -2337,9 +2380,9 @@ def run(
 @app.command("sync-results")
 def sync_results_cmd(
     topology: Annotated[
-        Path,
-        typer.Option("--topology", help="Topology TOML (every enabled SSH node is queried)."),
-    ] = Path("configs/topology-spark-5090.toml"),
+        Path | None,
+        typer.Option("--topology", help="Topology TOML (every enabled SSH node is queried; or set REFINEDML_TOPOLOGY)."),
+    ] = None,
     tag: Annotated[
         str, typer.Option("--tag", help="Evaluation tag whose rows/artifacts to collect (exact tag match).")
     ] = "",
@@ -2354,7 +2397,7 @@ def sync_results_cmd(
     if not tag.strip():
         typer.echo("[sync-results] --tag is required (an empty tag would match unrelated ledger rows)", err=True)
         raise typer.Exit(code=2)
-    cfg = load_multi_topology(resolve_path(topology))
+    cfg = load_multi_topology(resolve_topology_path(topology, run_name=run_name or None))
     from refinedml.result_sync import sync_results_from_remote
 
     try:
@@ -2373,9 +2416,9 @@ def timeline(
     run_name: Annotated[
         str | None, typer.Option("--run-name", help="Show detailed Gantt for one scheduled run.")
     ] = None,
-    topology: Annotated[Path, typer.Option("--topology", help="Topology TOML (for node labels).")] = Path(
-        "configs/topology-spark-5090.toml"
-    ),
+    topology: Annotated[
+        Path | None, typer.Option("--topology", help="Topology TOML (for node labels; or set REFINEDML_TOPOLOGY).")
+    ] = None,
     limit: Annotated[int, typer.Option("--limit", min=1)] = 25,
 ) -> None:
     """Display active/saved schedule Gantt timeline and unified training+schedule timeline."""
@@ -2385,7 +2428,7 @@ def timeline(
             typer.echo(f"[timeline] No state file found at {sp}", err=True)
             raise typer.Exit(code=1)
         state = ScheduleRunState.model_validate_json(sp.read_text(encoding="utf-8"))
-        cfg = load_multi_topology(resolve_path(topology))
+        cfg = load_multi_topology(resolve_topology_path(topology, run_name=run_name))
         _print_schedule_view(
             cfg,
             state.slots,
@@ -2452,7 +2495,7 @@ def timeline(
 @app.command()
 def history(
     limit: Annotated[int, typer.Option("--limit", min=1)] = 30,
-    node: Annotated[str | None, typer.Option("--node", help="Filter by node id (e.g. spark, rtx5090).")] = None,
+    node: Annotated[str | None, typer.Option("--node", help="Filter by node id.")] = None,
 ) -> None:
     """Show empirical task execution history, est-vs-actual drift %, and node calibration stats."""
     hp = _history_path()
@@ -2490,14 +2533,14 @@ def history(
 
 @app.command()
 def dashboard(
-    topology: Annotated[Path, typer.Option("--topology", help="Path to topology TOML.")] = Path(
-        "configs/topology-spark-5090.toml"
-    ),
+    topology: Annotated[
+        Path | None, typer.Option("--topology", help="Path to topology TOML (or set REFINEDML_TOPOLOGY).")
+    ] = None,
     run_name: Annotated[str | None, typer.Option("--run-name", help="Track a specific saved schedule run.")] = None,
     interval: Annotated[float, typer.Option("--interval", min=1.0, help="Refresh interval in seconds.")] = 5.0,
     once: Annotated[bool, typer.Option("--once", help="Print a single live snapshot and exit.")] = False,
     web: Annotated[bool, typer.Option("--web", help="Launch live browser Web UI instead of terminal TUI.")] = False,
-    host: Annotated[str, typer.Option("--host", help="Bind host for --web.")] = "127.0.0.1",
+    host: Annotated[str, typer.Option("--host", help="Bind host for --web.")] = "0.0.0.0",
     port: Annotated[int, typer.Option("--port", min=1, max=65535, help="Bind port for --web.")] = 8765,
     kwh_rate: Annotated[float | None, typer.Option("--kwh-rate", min=0.0, help="Electricity rate per kWh.")] = None,
     currency: Annotated[str | None, typer.Option("--currency", help="Currency symbol/code (e.g. KRW, USD).")] = None,
@@ -2505,11 +2548,11 @@ def dashboard(
         bool, typer.Option("--record-energy/--no-record-energy", help="Record live wattage samples into energy.jsonl.")
     ] = True,
 ) -> None:
-    """Attach a live TUI or Web dashboard anytime to observe Spark/5090, active training, schedule, and cumulative kWh."""
+    """Attach a live TUI or Web dashboard anytime to observe cluster nodes, active training, schedule, and cumulative kWh."""
     s = get_settings()
     rate = s.energy_kwh_rate if kwh_rate is None else kwh_rate
     curr = s.energy_currency if currency is None else currency
-    topo_path = resolve_path(topology)
+    topo_path = resolve_topology_path(topology, run_name=run_name)
     cfg = load_multi_topology(topo_path)
     if web:
         run_web_dashboard(
@@ -2539,9 +2582,9 @@ def dashboard(
 @app.command()
 def meter(
     action: Annotated[str, typer.Argument(help="One of: start, stop, status, report, run")] = "status",
-    topology: Annotated[Path, typer.Option("--topology", help="Path to topology TOML.")] = Path(
-        "configs/topology-spark-5090.toml"
-    ),
+    topology: Annotated[
+        Path | None, typer.Option("--topology", help="Path to topology TOML (or set REFINEDML_TOPOLOGY).")
+    ] = None,
     interval: Annotated[float, typer.Option("--interval", min=2.0, help="Polling interval in seconds.")] = 10.0,
     kwh_rate: Annotated[float | None, typer.Option("--kwh-rate", min=0.0)] = None,
     currency: Annotated[str | None, typer.Option("--currency")] = None,
@@ -2553,13 +2596,14 @@ def meter(
     """Manage the continuous cumulative energy meter (`start`, `stop`, `status`, `report`, `run`)."""
     act = action.strip().lower()
     if act == "start":
-        pid = start_meter_daemon(topology, interval_s=interval)
+        topo_path = resolve_topology_path(topology)
+        pid = start_meter_daemon(topo_path, interval_s=interval)
         typer.echo(
             f"[meter] Background energy meter running (PID {pid}, interval={interval:.0f}s) -> {EnergyMeter().log_path}"
         )
         return
     if act == "run":
-        topo_path = resolve_path(topology)
+        topo_path = resolve_topology_path(topology)
         cfg = load_multi_topology(topo_path)
         last_mt = topo_path.stat().st_mtime if topo_path.is_file() else 0.0
         em = EnergyMeter()
@@ -2595,7 +2639,7 @@ def meter(
         s = get_settings()
         rate = s.energy_kwh_rate if kwh_rate is None else kwh_rate
         curr = s.energy_currency if currency is None else currency
-        cfg = load_multi_topology(resolve_path(topology))
+        cfg = load_multi_topology(resolve_topology_path(topology))
         tels = probe_all_nodes(cfg)
         em = EnergyMeter()
         summary = em.summarize(tels, kwh_rate=rate, currency=curr)

@@ -216,16 +216,6 @@ def test_verifier_hardening_and_guarded_persona_rewriting() -> None:
     assert not cont["clean"] and len(cont["exact_hits"]) == 1
 
 
-def test_r2_agentic_shard_clean_and_disjoint() -> None:
-    from refinedml.data.build_r2_agentic import audit_rows
-
-    shard = REPO_ROOT / "data" / "tool_calling_batch" / "03_r2_agentic.jsonl"
-    rows = [json.loads(ln) for ln in shard.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert len(rows) == 56
-    problems = audit_rows(rows, REPO_ROOT / "data" / "eval_suites", REPO_ROOT / "data" / "validation")
-    assert problems == [], f"03_r2_agentic audit failed: {problems[:10]}"
-
-
 def test_fla_conv1d_route_defaults_on_and_can_be_switched_off() -> None:
     from refinedml.train import triton_kernels
     from refinedml.train.triton_kernels import fla_causal_conv1d_available

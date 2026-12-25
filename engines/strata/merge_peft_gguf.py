@@ -94,7 +94,7 @@ def order_of(a, b):
     and whether that is B's own order), or None where the rows cannot be told apart"""
     if a.shape == b.shape and gap(a, b) < 0.05:
         return np.arange(a.shape[0]), True
-    if a.shape[1] != b.shape[1] or a.shape[0] > b.shape[0]:
+    if a.shape[1] != b.shape[1] or a.shape[0] > b.shape[0] or b.shape[0] < 2:
         return None
     p = rng.standard_normal((a.shape[1], 128)).astype(np.float32)
     fa, fb = a @ p, b @ p
@@ -116,7 +116,7 @@ def pair_rows(a, b):
     """the rows of A against the rows of B where the columns may be re-ordered too (a row's entries are the other's in
     another order): each row of A is set against every row of B with both sorted - the nearest, and that one a quantizer's
     error away while any other is a row's length away; an array with A's row i B's row order[i], or None"""
-    if a.shape != b.shape:
+    if a.shape != b.shape or b.shape[0] < 2:
         return None
     sa, sb = np.sort(a, axis=1).astype(np.float64), np.sort(b, axis=1).astype(np.float64)
     nb2 = (sb * sb).sum(axis=1)
@@ -263,6 +263,9 @@ def main():
     ap.add_argument("--out-trunk", required=True)
     ap.add_argument("--check-only", action="store_true")
     ap.add_argument("--scale", type=float, default=1.0, help="the adapter's strength on top of its own scale")
+    ap.add_argument("--base-source", choices=("auto", "bf16", "trunk"), default="auto",
+                    help="base matrix to add delta onto before re-encoding: 'bf16' uses exact HF BF16 weights to avoid Q8_0 dead-zone grid-snapping, "
+                         "'trunk' uses decoded trunk weights (for QAT-shifted trunks), 'auto' uses bf16 for Q8_0 tensors within 1.5%% of HF BF16 else trunk (default: auto)")
     ap.add_argument("--records")
     a = ap.parse_args()
     if not a.lora and not a.edit:
@@ -336,28 +339,42 @@ def main():
                 name = MG.NAMES.get(ttype)
                 if name is None:
                     raise SystemExit("%s is GGML type %d" % (gg, ttype))
+                n_cols = int(dims[0])
+                n_rows = int(dims[1]) if len(dims) >= 2 else 1
                 src.seek(data_start + offset)
-                g = MG.decode(src.read(dims[1] * MG.row_bytes_of(name, dims[0])), name, dims[1], dims[0])      # [rows, cols] as the file holds it
-                got = read(g, w)
+                g = MG.decode(src.read(n_rows * MG.row_bytes_of(name, n_cols)), name, n_rows, n_cols)      # [rows, cols] as the file holds it
+                w_2d = w.reshape(1, -1) if w.ndim == 1 else w
+                d_2d = delta0.reshape(1, -1) if delta0.ndim == 1 else delta0
+                got = read(g, w_2d)
                 if got is None or got[3] > 0.1:
                     raise SystemExit("%s (%s, %d x %d) does not lie against the checkpoint's %s (%d into %d): error %s - not merged" % (
-                        gg, name, dims[1], dims[0], module, *w.shape, None if got is None else round(got[3], 4)))
+                        gg, name, n_rows, n_cols, module, *w_2d.shape, None if got is None else round(got[3], 4)))
                 turned, rows, cols, err = got
-                delta = np.ascontiguousarray(delta0.T) if turned else delta0
-                plan.append([module, gg, name, dims, offset, g + delta[rows][:, cols]])
+                delta = np.ascontiguousarray(d_2d.T) if turned else d_2d
+                w_ord = (np.ascontiguousarray(w_2d.T) if turned else w_2d)[rows][:, cols]
+                use_bf16_base = (
+                    a.base_source == "bf16"
+                    or (a.base_source == "auto" and name == "Q8_0" and err < 0.015)
+                )
+                base_mat = w_ord if use_bf16_base else g
+                moved = (base_mat.astype(np.float64) + delta[rows][:, cols].astype(np.float64)).astype(np.float32)
+                plan.append([module, gg, name, [n_cols, n_rows], offset, moved])
                 report.append({"module": module, "tensor": gg, "format": name, "dims": list(dims), "turned": bool(turned),
                                "rows_in_order": bool((rows == np.arange(len(rows))).all()), "cols_in_order": bool((cols == np.arange(len(cols))).all()),
-                               "against_the_checkpoint": err, "rank": rank_of.get(module), "scale": scale_of.get(module), "edited": module in edited,
-                               "weight_rms": float(np.sqrt((g.astype(np.float64) ** 2).mean())), "delta_rms": float(np.sqrt((delta[rows][:, cols].astype(np.float64) ** 2).mean()))})
+                               "against_the_checkpoint": err, "base_source": "bf16" if use_bf16_base else "trunk",
+                               "rank": rank_of.get(module), "scale": scale_of.get(module), "edited": module in edited,
+                               "weight_rms": float(np.sqrt((base_mat.astype(np.float64) ** 2).mean())), "delta_rms": float(np.sqrt((delta[rows][:, cols].astype(np.float64) ** 2).mean()))})
     seen = set()
     for x in report:
         kind = (x["tensor"].split(".", 2)[-1], x["turned"], x["rows_in_order"], x["cols_in_order"], x["format"])
         if kind in seen and x is not report[0] and x is not report[-1]:
             continue
         seen.add(kind)
-        log("  %-62s %-26s %-5s %5d x %-5d %srows %s, columns %s: against the checkpoint %.4f; the change %.2f %% of the weight%s" % (
-            x["module"].removeprefix("model.language_model.").removeprefix("model."), x["tensor"], x["format"], x["dims"][1], x["dims"][0], "turned, " if x["turned"] else "",
+        log("  %-62s %-26s %-5s %5d x %-5d %srows %s, columns %s: against the checkpoint %.4f (%s); the change %.2f %% of the weight%s" % (
+            x["module"].removeprefix("model.language_model.").removeprefix("model."), x["tensor"], x["format"],
+            x["dims"][1] if len(x["dims"]) >= 2 else 1, x["dims"][0], "turned, " if x["turned"] else "",
             "in order" if x["rows_in_order"] else "re-ordered", "in order" if x["cols_in_order"] else "re-ordered", x["against_the_checkpoint"],
+            x.get("base_source", "trunk"),
             100 * x["delta_rms"] / max(1e-30, x["weight_rms"]), " (static edit)" if x["edited"] and x["rank"] is None else " (adapter + static edit)" if x["edited"] else ""))
     share = [x["delta_rms"] / max(1e-30, x["weight_rms"]) for x in report]
     log("the reading of %d tensors: the largest error against the checkpoint %.4f; %d turned, %d with rows re-ordered, %d with columns re-ordered; ranks %s; the change over all: %.1f %% of the weight rms on average, at most %.1f %%" % (

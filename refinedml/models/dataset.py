@@ -79,6 +79,7 @@ class ConversationRow(BaseModel, extra="forbid"):
     lang: str | None = None
     fresh: bool | None = None
     val: bool | str | None = None
+    kl_only: bool = False
 
     @model_validator(mode="after")
     def _validate_conversation(self) -> Self:
@@ -92,8 +93,17 @@ class ConversationRow(BaseModel, extra="forbid"):
             raise ValueError("ConversationRow has tool_calls but `tools` is False/empty")
         seen_ids: set[str] = set()
         ass_turns = [t for t in self.turns if t.role == "assistant"]
-        if all(bool(t.mask) for t in ass_turns):
-            raise ValueError("ConversationRow cannot mask every assistant turn")
+        keep_hist = (self.history or "keep") == "keep"
+        eff_learned = []
+        for idx_a, t in enumerate(ass_turns):
+            if t.mask:
+                eff_learned.append(False)
+            elif self.learn_last_n is not None:
+                eff_learned.append(idx_a >= len(ass_turns) - int(self.learn_last_n))
+            else:
+                eff_learned.append(keep_hist or idx_a == len(ass_turns) - 1)
+        if not any(eff_learned):
+            raise ValueError("ConversationRow has zero effective learned assistant turns (check mask/history/learn_last_n)")
         for t in self.turns:
             if t.role == "assistant" and t.tool_calls:
                 for c in t.tool_calls:

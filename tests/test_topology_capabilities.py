@@ -1,67 +1,89 @@
-"""Placement guards for the r2 DAG topology: a task may only land where its data and engines exist."""
+"""Generic capability-placement unit tests and dynamic config-schema invariants.
+
+Never hardcodes a concrete machine topology filename, node name, or round-specific hyperparameters.
+"""
 
 from __future__ import annotations
 
+import re
+import tomllib
+
 from refinedml.config import REPO_ROOT
-from refinedml.scheduler import eligible_nodes, load_multi_topology
-
-TOPOLOGY = REPO_ROOT / "configs/topology-spark-5090-r2-basalt.toml"
-
-
-def _tasks() -> dict:
-    cfg = load_multi_topology(TOPOLOGY)
-    return {"nodes": {n.id: n for n in cfg.nodes}, "tasks": {t.id: t for t in cfg.tasks}}
+from refinedml.models.config import TrainRecipeConfig
+from refinedml.models.scheduler import DagTaskConfig, MultiNodeTopologyConfig, MultiNodeTopologyMeta, NodeProfile
+from refinedml.scheduler import compute_schedule, eligible_nodes, load_multi_topology
 
 
-def test_external_benchmarks_only_land_where_they_are_checked_out() -> None:
-    env = _tasks()
-    nodes = env["nodes"]
-    # `pfgen-bench` and `qwen4-ja-clean` (`runs/ext`) are checked out on both hosts so HEFT can schedule
-    # Japanese evals on Spark while RTX 5090 runs teacher judging (and auto-collect via `sync-results`).
-    assert "ext-bench" in nodes["rtx5090"].capabilities
-    assert "ext-bench" in nodes["spark"].capabilities
-    for tid in ("eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp0", "eval-jaclean-pp15"):
-        assert sorted(n.id for n in eligible_nodes(env["tasks"][tid], nodes)) == ["rtx5090", "spark"], tid
+def test_capability_matching_and_exclusive_node_filtering() -> None:
+    nodes = {
+        "worker_a": NodeProfile(
+            id="worker_a",
+            label="Worker A",
+            mem_gib=128.0,
+            bw_gbs=250.0,
+            capabilities=["train", "eval", "long-ctx"],
+        ),
+        "worker_b": NodeProfile(
+            id="worker_b",
+            label="Worker B",
+            mem_gib=32.0,
+            bw_gbs=1500.0,
+            capabilities=["eval", "cpu-qe"],
+        ),
+        "worker_off": NodeProfile(
+            id="worker_off",
+            label="Disabled Worker",
+            mem_gib=64.0,
+            bw_gbs=800.0,
+            enabled=False,
+            capabilities=["train", "eval", "long-ctx", "cpu-qe"],
+        ),
+    }
+    t_shared = DagTaskConfig(id="t-eval", name="Eval", role="eval", requires=["eval"], cmd="echo eval")
+    t_train = DagTaskConfig(id="t-train", name="Train", role="train", requires=["train"], cmd="echo train")
+    t_qe = DagTaskConfig(id="t-qe", name="QE", role="eval", requires=["cpu-qe"], cmd="echo qe")
+
+    assert sorted(n.id for n in eligible_nodes(t_shared, nodes)) == ["worker_a", "worker_b"]
+    assert [n.id for n in eligible_nodes(t_train, nodes)] == ["worker_a"]
+    assert [n.id for n in eligible_nodes(t_qe, nodes)] == ["worker_b"]
+
+    cfg = MultiNodeTopologyConfig(
+        topology=MultiNodeTopologyMeta(name="cap-unit", mode="multi-node-dag"),
+        nodes=list(nodes.values()),
+        tasks=[t_train, t_shared, t_qe],
+    )
+    slots, ms = compute_schedule(cfg, optimize=True)
+    assert ms > 0 and len(slots) == 3
+    by_id = {s.task_id: s for s in slots}
+    assert by_id["t-train"].node_id == "worker_a"
+    assert by_id["t-qe"].node_id == "worker_b"
 
 
-def test_distributed_teacher_and_metricx_placement() -> None:
-    env = _tasks()
-    nodes = env["nodes"]
-    # Gemma-4 teacher pack is provisioned on both hosts so split judging distributes across Spark & RTX 5090.
-    assert "teacher" in nodes["spark"].capabilities
-    assert "teacher" in nodes["rtx5090"].capabilities
-    for tid in ("teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b"):
-        assert sorted(n.id for n in eligible_nodes(env["tasks"][tid], nodes)) == ["rtx5090", "spark"], tid
-    # MetricX-24 QE stays on the controller host only.
-    assert "metricx" not in nodes["spark"].capabilities
-    assert [n.id for n in eligible_nodes(env["tasks"]["eval-qe"], nodes)] == ["rtx5090"]
+def test_all_repo_topologies_are_valid_schedulable_dags() -> None:
+    """Any topology TOML present under `configs/` must parse, be acyclic, have >=1 eligible node per task,
+    and avoid comma-bundled multi-suite `--suites` eval tasks."""
+    topo_files = sorted((REPO_ROOT / "configs").glob("topology-*.toml"))
+    assert topo_files, "expected at least one topology TOML under configs/"
+    for path in topo_files:
+        cfg = load_multi_topology(path)
+        nodes = {n.id: n for n in cfg.nodes}
+        tasks = {t.id: t for t in cfg.tasks}
+        assert nodes and tasks, path.name
+        for tid, task in tasks.items():
+            assert eligible_nodes(task, nodes), f"{path.name}: task `{tid}` has no eligible node"
+            for dep in task.depends_on:
+                assert dep in tasks, f"{path.name}: task `{tid}` depends on unknown task `{dep}`"
+            m = re.search(r"--suites\s+([^\s]+)", task.cmd)
+            assert not (m and "," in m.group(1)), f"{path.name}: bundled multi-suite task `{tid}`: {m.group(0)}"
+        slots, ms = compute_schedule(cfg, optimize=True)
+        assert ms > 0 and len(slots) == len(cfg.tasks), path.name
 
 
-def test_every_task_still_has_an_eligible_node() -> None:
-    env = _tasks()
-    for tid, task in env["tasks"].items():
-        assert eligible_nodes(task, env["nodes"]), tid
-
-
-def test_r3_topology_and_train_recipe_are_valid_and_placed() -> None:
-    import tomllib
-
-    from refinedml.models.config import TrainRecipeConfig
-
-    recipe_raw = tomllib.loads((REPO_ROOT / "configs/train-r3a-kl-sft.toml").read_text(encoding="utf-8"))
-    recipe = TrainRecipeConfig.model_validate(recipe_raw)
-    assert recipe.run.name == "r3a"
-    assert recipe.train.lr == 2.5e-5
-    assert recipe.train.kl_anchor == 0.10
-    assert recipe.train.mask_empty_think is True
-    assert recipe.train.static_edit == ""
-
-    cfg = load_multi_topology(REPO_ROOT / "configs/topology-spark-5090-r3-basalt.toml")
-    nodes = {n.id: n for n in cfg.nodes}
-    tasks = {t.id: t for t in cfg.tasks}
-    assert "ensure-r3-shard" in tasks
-    assert "ensure-r3-shard" in tasks["data-verify"].depends_on
-    for tid, task in tasks.items():
-        assert eligible_nodes(task, nodes), tid
-    for tid in ("teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b"):
-        assert sorted(n.id for n in eligible_nodes(tasks[tid], nodes)) == ["rtx5090", "spark"], tid
+def test_all_repo_train_recipes_validate_against_schema() -> None:
+    """Any training recipe TOML present under `configs/` must validate cleanly against TrainRecipeConfig."""
+    recipe_files = sorted((REPO_ROOT / "configs").glob("train-*.toml"))
+    assert recipe_files, "expected at least one train recipe TOML under configs/"
+    for path in recipe_files:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        cfg = TrainRecipeConfig.model_validate(raw)
+        assert cfg.run.name, path.name

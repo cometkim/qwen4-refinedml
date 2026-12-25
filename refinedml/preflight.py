@@ -702,9 +702,9 @@ app = typer.Typer(
 
 @app.command()
 def preflight(
-    config: Annotated[Path, typer.Option("--config", help="Path to TOML training recipe.")] = Path(
-        "configs/train-refinedml.toml"
-    ),
+    config: Annotated[
+        Path | None, typer.Option("--config", help="Path to TOML training recipe (or set REFINEDML_TRAIN_CONFIG).")
+    ] = None,
     weights: Annotated[Path | None, typer.Option("--weights", help="Override base model directory.")] = None,
     train: Annotated[Path | None, typer.Option("--train", help="Override training JSONL path.")] = None,
     out: Annotated[Path | None, typer.Option("--out", help="Override output directory.")] = None,
@@ -717,7 +717,10 @@ def preflight(
 ) -> None:
     """Verify hardware/dataset requirements, probe bandwidth, and emit an ETA plan."""
     settings = RefinedMLSettings()
-    cfg: TrainRecipeConfig = load_typed_toml(config, TrainRecipeConfig)
+    cfg_path = config or settings.train_config
+    if cfg_path is None:
+        raise typer.BadParameter("Pass --config <path> (or set REFINEDML_TRAIN_CONFIG).", param_hint="--config")
+    cfg: TrainRecipeConfig = load_typed_toml(cfg_path, TrainRecipeConfig)
 
     weights_dir = resolve_path(weights or settings.base_model_dir or cfg.paths.weights)
     train_path = resolve_path(train or cfg.paths.train_jsonl)

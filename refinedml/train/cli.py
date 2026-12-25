@@ -110,6 +110,14 @@ def _trainer_args(
     if hp.kl_anchor > 0.0:
         args += ["--kl-anchor", str(hp.kl_anchor), "--kl-mode", hp.kl_mode]
         args.append("--kl-exempt-focus" if hp.kl_exempt_focus else "--no-kl-exempt-focus")
+    elif hp.kl_only_weight > 0.0:
+        args += ["--kl-mode", hp.kl_mode]
+    if hp.think_ce_weight != 1.0:
+        args += ["--think-ce-weight", str(hp.think_ce_weight)]
+    if hp.kl_only_weight != 0.5:
+        args += ["--kl-only-weight", str(hp.kl_only_weight)]
+    if hp.kl_only_per_step != 1:
+        args += ["--kl-only-per-step", str(hp.kl_only_per_step)]
     if hp.optimizer != "auto":
         args += ["--optimizer", hp.optimizer]
     if hp.lora_dtype != "fp32":
@@ -239,9 +247,9 @@ def _run_cmd(cmd: list[str], log_path: Path, extra_env: dict[str, str] | None = 
 
 @app.command()
 def train(
-    config: Annotated[Path, typer.Option("--config", help="TOML training recipe.")] = Path(
-        "configs/train-refinedml.toml"
-    ),
+    config: Annotated[
+        Path | None, typer.Option("--config", help="TOML training recipe (or set REFINEDML_TRAIN_CONFIG).")
+    ] = None,
     run_name: Annotated[str | None, typer.Option("--run-name", help="Override output run subdirectory name.")] = None,
     weights: Annotated[Path | None, typer.Option("--weights", help="Override base model directory.")] = None,
     train_jsonl: Annotated[Path | None, typer.Option("--train", help="Override unified training JSONL.")] = None,
@@ -280,7 +288,10 @@ def train(
             typer.echo(f"(no timeline.jsonl found yet under {train_root})")
         raise typer.Exit(code=0)
 
-    cfg: TrainRecipeConfig = load_typed_toml(config, TrainRecipeConfig)
+    cfg_path = config or settings.train_config
+    if cfg_path is None:
+        raise typer.BadParameter("Pass --config <path> (or set REFINEDML_TRAIN_CONFIG).", param_hint="--config")
+    cfg: TrainRecipeConfig = load_typed_toml(cfg_path, TrainRecipeConfig)
 
     effective_run = run_name or cfg.run.name
     weights_dir = resolve_path(weights or settings.base_model_dir or cfg.paths.weights)
@@ -292,11 +303,13 @@ def train(
     val_paths = [resolve_path(p) for p in cfg.paths.eval_vals]
     primary_val = val_paths[0] if val_paths else None
 
-    if not train_path.is_file() and list(resolve_path("data/core_translation").glob("*.jsonl")):
-        typer.echo(f"[train] {train_path} not found; assembling from data/*/*.jsonl ...")
-        from refinedml.data.assemble import assemble_dataset
-
-        assemble_dataset(resolve_path("data"), train_path)
+    if not train_path.is_file():
+        typer.echo(
+            f"[train] Missing training JSONL: {train_path}. "
+            "Run `uv run refinedml-data assemble --data-dir <dir> --mode full --out <path>` first.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
 
     plan = build_training_plan(
         cfg.train,
@@ -404,7 +417,7 @@ def train(
             str(weights_dir),
             "--eval-only",
             "--max-len",
-            "3072",
+            str(cfg.train.max_len),
             "--script-ban-eps",
             str(cfg.train.script_ban_eps),
             "--experts",

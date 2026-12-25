@@ -143,7 +143,9 @@ class RefinedMLSettings(BaseSettings, env_file=REPO_ROOT / ".env", env_file_enco
     )
     basalt_gpu: NonNegativeInt = Field(default=0, validation_alias=AliasChoices("BASALT_GPU"))
 
-    # Multi-node scheduler & live telemetry defaults (100% node-name agnostic)
+    # Multi-node scheduler & live telemetry defaults (100% topology/node-name agnostic)
+    topology: Path | None = Field(default=None, validation_alias=AliasChoices("REFINEDML_TOPOLOGY"))
+    train_config: Path | None = Field(default=None, validation_alias=AliasChoices("REFINEDML_TRAIN_CONFIG"))
     local_node_id: str = Field(default="", validation_alias=AliasChoices("REFINEDML_LOCAL_NODE"))
     energy_kwh_rate: float = Field(default=0.0, validation_alias=AliasChoices("REFINEDML_KWH_RATE"))
     energy_currency: str = Field(default="KRW", validation_alias=AliasChoices("REFINEDML_CURRENCY"))

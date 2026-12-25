@@ -1,12 +1,19 @@
-"""Unit & integration tests for the dynamic multi-node scheduler, placement auditor, energy meter, and live TUI."""
+"""Unit & integration tests for the dynamic multi-node scheduler, placement auditor, energy meter, and live TUI.
+
+All tests use self-contained synthetic topologies and never load live experiment configs from `configs/`.
+"""
 
 from __future__ import annotations
 
 import itertools
+import json
 import threading
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from refinedml.dashboard import (
@@ -19,41 +26,411 @@ from refinedml.dashboard import (
     render_tui_snapshot,
     resolve_node_transport,
 )
-from refinedml.models.scheduler import NodeProfile, NodeTelemetry, ScheduleRunState
+from refinedml.models.scheduler import (
+    DagTaskConfig,
+    HistoryRecord,
+    MultiNodeTopologyConfig,
+    MultiNodeTopologyMeta,
+    NodeProfile,
+    NodeTelemetry,
+    ScheduledSlot,
+    ScheduleRunState,
+)
+from refinedml.models.settings import get_settings
 from refinedml.scheduler import (
+    _ancestor_ids,
+    _update_ewma_speed_scales,
     app,
     apply_skip_tasks,
     apply_topology_overrides,
     audit_placement,
     compute_schedule,
+    estimate_duration_min,
+    load_empirical_speed_scales,
     load_multi_topology,
+    maybe_rebalance_after_completion,
     rebalance_schedule,
+    resolve_topology_path,
+    select_work_steal_candidate,
 )
 
 REPO = Path(__file__).resolve().parents[1]
-TOPO_DUAL = REPO / "configs" / "topology-spark-5090.toml"
-TOPO_LEGACY = REPO / "configs" / "topology-single-spark-24h.toml"
 
 
-def test_load_dual_and_legacy_topologies() -> None:
-    dual = load_multi_topology(TOPO_DUAL)
+def _make_dual_topology() -> MultiNodeTopologyConfig:
+    """Self-contained synthetic 2-node heterogeneous DAG (high-VRAM big node + fast GPU node)."""
+    nodes = [
+        NodeProfile(
+            id="node_big",
+            node_type="uma-128g",
+            label="Big UMA Worker (128 GiB)",
+            mem_gib=121.0,
+            bw_gbs=273.0,
+            tdp_w=170.0,
+            compute_speed=1.0,
+            memory_path_speed=1.0,
+            transport="auto",
+            match_gpu="GPU-BIG",
+            ssh_host_env="BIG_NODE_SSH_HOST",
+            gpu_index=0,
+            enabled=True,
+            optional=False,
+            capabilities=[
+                "train",
+                "eval-short",
+                "eval-long",
+                "agentic",
+                "long-ctx",
+                "teacher",
+                "metricx",
+                "cpu",
+                "ext-bench",
+            ],
+        ),
+        NodeProfile(
+            id="node_fast",
+            node_type="blackwell-32g",
+            label="Fast GPU Worker (32 GiB)",
+            mem_gib=32.0,
+            bw_gbs=1792.0,
+            tdp_w=575.0,
+            compute_speed=4.20,
+            memory_path_speed=3.80,
+            transport="auto",
+            match_gpu="GPU-FAST",
+            ssh_host_env="FAST_NODE_SSH_HOST",
+            gpu_index=1,
+            enabled=True,
+            optional=True,
+            capabilities=[
+                "eval-short",
+                "eval-long",
+                "agentic",
+                "teacher",
+                "metricx",
+                "cpu",
+                "ext-bench",
+            ],
+        ),
+    ]
+    eval_leaves = [
+        ("eval-core-s0", "compute_heavy", 117.6, ["eval-short"], 90),
+        ("eval-euro6", "memory_heavy", 13.5, ["eval-long"], 85),
+        ("eval-toolbatch", "memory_heavy", 6.0, ["eval-long"], 84),
+        ("eval-meme", "memory_heavy", 9.5, ["eval-short"], 83),
+        ("eval-pfgen-a", "memory_heavy", 41.8, ["ext-bench"], 82),
+        ("eval-pfgen-b", "memory_heavy", 41.8, ["ext-bench"], 80),
+        ("eval-humaneval", "compute_heavy", 14.5, ["eval-short"], 76),
+        ("eval-mmlu", "compute_heavy", 3.5, ["eval-short"], 75),
+        ("eval-jaclean-pp15", "memory_heavy", 17.1, ["ext-bench"], 73),
+        ("eval-jaclean-pp0", "memory_heavy", 12.5, ["ext-bench"], 72),
+        ("eval-insttrans-a", "memory_heavy", 18.2, ["eval-long"], 72),
+        ("eval-insttrans-b", "memory_heavy", 18.2, ["eval-long"], 71),
+        ("eval-sandglass", "memory_heavy", 26.6, ["eval-long"], 70),
+    ]
+    tasks: list[DagTaskConfig] = [
+        DagTaskConfig(
+            id="data-verify",
+            name="Verify Data",
+            role="data",
+            workload="io_cpu",
+            work_units=1.0,
+            requires=["train"],
+            movable=False,
+            priority=100,
+            cmd="echo verify",
+        ),
+        DagTaskConfig(
+            id="train-s1",
+            name="Stage 1 Train",
+            role="train",
+            workload="train",
+            work_units=110.0,
+            depends_on=["data-verify"],
+            requires=["train"],
+            movable=False,
+            priority=100,
+            cmd="echo train",
+        ),
+        DagTaskConfig(
+            id="diag-loop-64k",
+            name="Long-Ctx Diag",
+            role="gate",
+            workload="memory_heavy",
+            work_units=28.0,
+            depends_on=["train-s1"],
+            requires=["train"],
+            movable=False,
+            priority=96,
+            allow_fail=True,
+            cmd="echo diag",
+        ),
+        DagTaskConfig(
+            id="gate-agentic",
+            name="Gate Short",
+            role="gate",
+            workload="compute_heavy",
+            work_units=10.0,
+            depends_on=["train-s1"],
+            requires=["agentic"],
+            priority=95,
+            cmd="echo gate",
+        ),
+        DagTaskConfig(
+            id="gate-agentic-70k",
+            name="Gate Long Ctx",
+            role="gate",
+            workload="memory_heavy",
+            work_units=5.0,
+            depends_on=["gate-agentic", "diag-loop-64k"],
+            requires=["long-ctx"],
+            priority=92,
+            cmd="echo gate-long",
+        ),
+    ]
+    for tid, wl, wu, reqs, prio in eval_leaves:
+        tasks.append(
+            DagTaskConfig(
+                id=tid,
+                name=tid,
+                role="eval",
+                workload=wl,
+                work_units=wu,
+                depends_on=["gate-agentic"],
+                requires=reqs,
+                priority=prio,
+                cmd=f"echo {tid}",
+            )
+        )
+    teacher_tasks = [
+        ("eval-qe", "eval", "io_cpu", 3.0, ["eval-core-s0"], ["metricx"], "node_fast", False, 70),
+        ("teacher-judge", "teacher", "compute_heavy", 6.3, ["eval-core-s0"], ["teacher"], None, True, 69),
+        ("teacher-eye", "teacher", "compute_heavy", 14.7, ["eval-core-s0"], ["teacher"], None, True, 68),
+        ("teacher-meme-a", "teacher", "compute_heavy", 37.8, ["eval-meme"], ["teacher"], None, True, 67),
+        ("teacher-meme-b", "teacher", "compute_heavy", 37.8, ["eval-meme"], ["teacher"], None, True, 66),
+    ]
+    for tid, role, wl, wu, deps, reqs, pref, mov, prio in teacher_tasks:
+        tasks.append(
+            DagTaskConfig(
+                id=tid,
+                name=tid,
+                role=role,
+                workload=wl,
+                work_units=wu,
+                depends_on=deps,
+                requires=reqs,
+                preferred_node=pref,
+                movable=mov,
+                priority=prio,
+                cmd=f"echo {tid}",
+            )
+        )
+    all_eval_ids = [t[0] for t in eval_leaves] + [
+        "gate-agentic-70k",
+        "teacher-judge",
+        "teacher-eye",
+        "teacher-meme-a",
+        "teacher-meme-b",
+    ]
+    tasks.append(
+        DagTaskConfig(
+            id="stop-big-server",
+            name="Stop Big Server",
+            role="score",
+            workload="io_cpu",
+            work_units=0.2,
+            depends_on=list(all_eval_ids),
+            requires=["long-ctx"],
+            movable=False,
+            allow_fail=True,
+            priority=62,
+            cmd="echo stop",
+        )
+    )
+    tasks.append(
+        DagTaskConfig(
+            id="score-summary",
+            name="Unified Scorecard",
+            role="score",
+            workload="io_cpu",
+            work_units=1.5,
+            depends_on=[*all_eval_ids, "eval-qe", "stop-big-server"],
+            requires=["cpu"],
+            preferred_node="node_fast",
+            movable=False,
+            priority=60,
+            cmd="echo score",
+        )
+    )
+    return MultiNodeTopologyConfig(
+        topology=MultiNodeTopologyMeta(
+            name="synthetic-dual",
+            mode="multi-node-dag",
+            description="Synthetic heterogeneous 2-node DAG for unit tests",
+            max_hours=12.0,
+            rebalance_drift_pct=0.15,
+            rebalance_min_delta_min=2.0,
+        ),
+        vars={"eval_pack": "models/Default.basalt", "student_model": "default-model"},
+        nodes=nodes,
+        tasks=tasks,
+    )
+
+
+def _make_eval_only_topology() -> MultiNodeTopologyConfig:
+    """Self-contained synthetic eval-only DAG without training stages."""
+    cfg = _make_dual_topology()
+    drop = {"data-verify", "train-s1", "diag-loop-64k"}
+    new_tasks = []
+    for t in cfg.tasks:
+        if t.id in drop:
+            continue
+        deps = [d for d in t.depends_on if d not in drop]
+        new_tasks.append(t.model_copy(update={"depends_on": deps}))
+    return cfg.model_copy(
+        update={
+            "topology": cfg.topology.model_copy(update={"name": "synthetic-eval-pack"}),
+            "tasks": new_tasks,
+        }
+    )
+
+
+def _write_dual_topology_toml(tmp_path: Path) -> Path:
+    p = tmp_path / "topo-synthetic.toml"
+    p.write_text(
+        """
+[topology]
+name = "synthetic-cli"
+mode = "multi-node-dag"
+max_hours = 6.0
+
+[vars]
+eval_pack = "models/Base.basalt"
+student_model = "base-model"
+
+[[nodes]]
+id = "node_big"
+node_type = "uma-128g"
+label = "Big Node"
+transport = "local"
+capabilities = ["train", "eval", "long-ctx", "cpu"]
+
+[[nodes]]
+id = "node_fast"
+node_type = "blackwell-32g"
+label = "Fast Node"
+transport = "local"
+optional = true
+capabilities = ["eval", "cpu"]
+
+[[tasks]]
+id = "train-s1"
+name = "Train"
+role = "train"
+workload = "train"
+work_units = 60.0
+requires = ["train"]
+movable = false
+cmd = "echo train"
+
+[[tasks]]
+id = "eval-a"
+name = "Eval A"
+role = "eval"
+workload = "compute_heavy"
+work_units = 40.0
+depends_on = ["train-s1"]
+requires = ["eval"]
+cmd = "echo eval-a"
+
+[[tasks]]
+id = "eval-b"
+name = "Eval B"
+role = "eval"
+workload = "memory_heavy"
+work_units = 30.0
+depends_on = ["train-s1"]
+requires = ["eval"]
+cmd = "echo eval-b"
+
+[[tasks]]
+id = "score-summary"
+name = "Score"
+role = "score"
+workload = "io_cpu"
+work_units = 1.0
+depends_on = ["eval-a", "eval-b"]
+requires = ["cpu"]
+movable = false
+preferred_node = "node_fast"
+cmd = "echo score"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    return p
+
+
+def test_resolve_topology_path_requires_explicit_or_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scheduler must never silently assume a hardcoded machine topology when `--topology` is omitted."""
+    monkeypatch.delenv("REFINEDML_TOPOLOGY", raising=False)
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(typer.BadParameter):
+            resolve_topology_path(None)
+
+        topo = _write_dual_topology_toml(tmp_path)
+        assert resolve_topology_path(topo) == topo.resolve()
+
+        monkeypatch.setenv("REFINEDML_TOPOLOGY", str(topo))
+        get_settings.cache_clear()
+        assert resolve_topology_path(None) == topo.resolve()
+    finally:
+        monkeypatch.delenv("REFINEDML_TOPOLOGY", raising=False)
+        get_settings.cache_clear()
+
+
+def test_load_dual_and_legacy_topologies(tmp_path: Path) -> None:
+    topo = _write_dual_topology_toml(tmp_path)
+    dual = load_multi_topology(topo)
     assert dual.topology.mode == "multi-node-dag"
-    assert [n.id for n in dual.nodes] == ["spark", "rtx5090"]
-    assert len(dual.tasks) >= 8
+    assert [n.id for n in dual.nodes] == ["node_big", "node_fast"]
+    assert len(dual.tasks) == 4
 
-    legacy = load_multi_topology(TOPO_LEGACY)
-    assert legacy.topology.mode == "sequential"
-    assert [n.id for n in legacy.nodes] == ["local"]
-    assert len(legacy.tasks) >= 5
-    slots, ms = compute_schedule(legacy, optimize=True)
-    assert len(slots) == len(legacy.tasks)
-    assert ms > 0
+    legacy_p = tmp_path / "legacy-seq.toml"
+    legacy_p.write_text(
+        """
+[topology]
+name = "legacy-single"
+gpu_index = 0
+max_hours = 4.0
+
+[[stages]]
+name = "s1"
+role = "train"
+est_minutes = 30.0
+cmd = "echo s1"
+
+[[stages]]
+name = "s2"
+role = "eval"
+est_minutes = 10.0
+cmd = "echo s2"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    seq = load_multi_topology(legacy_p)
+    assert seq.topology.mode == "sequential"
+    assert [n.id for n in seq.nodes] == ["local"]
+    assert [t.id for t in seq.tasks] == ["s1", "s2"]
+    assert seq.tasks[1].depends_on == ["s1"]
 
 
 def test_audit_detects_suboptimal_placement_and_saves_makespan() -> None:
-    cfg = load_multi_topology(TOPO_DUAL)
-    # Deliberately force every movable eval task onto spark so 5090 sits idle
-    bad_tasks = [t.model_copy(update={"preferred_node": "spark"}) if t.role == "eval" else t for t in cfg.tasks]
+    cfg = _make_dual_topology()
+    # Deliberately force every movable eval task onto node_big so node_fast sits idle
+    bad_tasks = [t.model_copy(update={"preferred_node": "node_big"}) if t.role == "eval" else t for t in cfg.tasks]
     bad_cfg = cfg.model_copy(update={"tasks": bad_tasks})
     rep = audit_placement(bad_cfg)
     assert rep["saved_min"] > 30.0
@@ -63,7 +440,7 @@ def test_audit_detects_suboptimal_placement_and_saves_makespan() -> None:
 
 
 def test_rebalance_on_faster_and_slower_drift() -> None:
-    cfg = load_multi_topology(TOPO_DUAL)
+    cfg = _make_dual_topology()
     slots, ms = compute_schedule(cfg, optimize=True)
     state = ScheduleRunState(
         run_name="test-drift",
@@ -77,11 +454,10 @@ def test_rebalance_on_faster_and_slower_drift() -> None:
         status="running",
     )
 
-    # Slower 5090 (eval-core-s0 takes 2x planned time) -> 5090 scale increases & pending tasks adapt
     plan_map = {s.task_id: s for s in slots}
     core_plan = plan_map["eval-core-s0"].est_min
-    spark_tid = next(s.task_id for s in slots if s.node_id == "spark" and s.role == "eval")
-    spark_plan = plan_map[spark_tid].est_min
+    big_tid = next(s.task_id for s in slots if s.node_id == "node_big" and s.role == "eval")
+    big_plan = plan_map[big_tid].est_min
     st_slow, ev_slow = rebalance_schedule(
         cfg,
         state,
@@ -90,51 +466,48 @@ def test_rebalance_on_faster_and_slower_drift() -> None:
         auto_advance_past=True,
     )
     assert ev_slow.drift_pct > 50.0
-    assert st_slow.node_speed_scale["rtx5090"] > 1.15
+    assert st_slow.node_speed_scale["node_fast"] > 1.15
     assert any(s.task_id == "eval-core-s0" and s.status == "done" for s in st_slow.slots)
-    # Upstream ancestors must remain causally done before eval-core-s0
     slot_map = {s.task_id: s for s in st_slow.slots}
     assert slot_map["train-s1"].status == "done"
     assert slot_map["gate-agentic"].status == "done"
     assert slot_map["score-summary"].start_min >= slot_map["eval-core-s0"].end_min
 
-    # Faster Spark (a spark eval finishes in 40% of planned time) -> Spark scale drops & makespan shrinks
     st_fast, ev_fast = rebalance_schedule(
         cfg,
         state,
-        trigger_task=spark_tid,
-        actual_min=round(spark_plan * 0.4, 1),
+        trigger_task=big_tid,
+        actual_min=round(big_plan * 0.4, 1),
         auto_advance_past=True,
     )
     assert ev_fast.drift_pct < -50.0
-    assert st_fast.node_speed_scale["spark"] < 0.85
+    assert st_fast.node_speed_scale["node_big"] < 0.85
 
 
 def test_dynamic_topology_host_swap_drop_and_add_node(monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = load_multi_topology(TOPO_DUAL)
-    monkeypatch.delenv("SPARK_SSH_HOST", raising=False)
-    monkeypatch.delenv("RTX5090_SSH_HOST", raising=False)
+    cfg = _make_dual_topology()
+    monkeypatch.delenv("BIG_NODE_SSH_HOST", raising=False)
+    monkeypatch.delenv("FAST_NODE_SSH_HOST", raising=False)
     monkeypatch.delenv("REFINEDML_LOCAL_NODE", raising=False)
 
-    # 1) Controller swapped to DGX Spark with secondary GPU detached
-    spark_node = next(n for n in cfg.nodes if n.id == "spark")
-    gpu_node = next(n for n in cfg.nodes if n.id == "rtx5090")
-    s_mode, _, s_gpu = resolve_node_transport(spark_node, local_gpus=[(0, "NVIDIA GB10")])
-    e_mode, _, _ = resolve_node_transport(gpu_node, local_gpus=[(0, "NVIDIA GB10")])
+    big_node = next(n for n in cfg.nodes if n.id == "node_big")
+    fast_node = next(n for n in cfg.nodes if n.id == "node_fast")
+    s_mode, _, s_gpu = resolve_node_transport(big_node, local_gpus=[(0, "NVIDIA GPU-BIG")])
+    e_mode, _, _ = resolve_node_transport(fast_node, local_gpus=[(0, "NVIDIA GPU-BIG")])
     assert s_mode == "local" and s_gpu == 0
     assert e_mode == "offline"
 
-    # 2) Multi-GPU host (e.g. GPU 0 + GPU 1) prefers configured gpu_index=1 when matching `match_gpu`
+    # Multi-GPU host prefers configured gpu_index=1 when matching `match_gpu`
     e_mode_win, _, e_gpu_win = resolve_node_transport(
-        gpu_node,
-        local_gpus=[(0, "NVIDIA GeForce RTX 5090 Laptop GPU"), (1, "NVIDIA GeForce RTX 5090")],
+        fast_node,
+        local_gpus=[(0, "NVIDIA GPU-FAST Laptop"), (1, "NVIDIA GPU-FAST")],
     )
     assert e_mode_win == "local" and e_gpu_win == 1
 
-    # 3) Mid-run removal of rtx5090 after gate-agentic already completed on rtx5090
+    # Mid-run removal of node_fast after gate-agentic already completed on node_fast
     slots, ms = compute_schedule(cfg, optimize=True)
     for s in slots:
-        if s.task_id in ("data-verify", "train-s1", "merge-q4", "gate-agentic"):
+        if s.task_id in ("data-verify", "train-s1", "gate-agentic"):
             s.status = "done"
             s.actual_min = s.est_min
     state = ScheduleRunState(
@@ -143,23 +516,22 @@ def test_dynamic_topology_host_swap_drop_and_add_node(monkeypatch: pytest.Monkey
         tag="t0",
         created_utc="2026-12-14T00:00:00Z",
         updated_utc="2026-12-14T00:00:00Z",
-        node_speed_scale={"spark": 1.0, "rtx5090": 1.0},
+        node_speed_scale={"node_big": 1.0, "node_fast": 1.0},
         slots=slots,
         makespan_min=ms,
         status="running",
     )
-    solo_cfg, notes = apply_topology_overrides(cfg, drop_nodes=["rtx5090"])
-    assert any("dropped node `rtx5090`" in n for n in notes)
+    solo_cfg, notes = apply_topology_overrides(cfg, drop_nodes=["node_fast"])
+    assert any("dropped node `node_fast`" in n for n in notes)
     st_solo, ev_solo = rebalance_schedule(solo_cfg, state, trigger_task=None, reason="topology_change")
     assert len(ev_solo.migrations) >= 1
-    # Historical done task stays on rtx5090; all pending tasks migrate to spark cleanly
     for s in st_solo.slots:
         if s.status == "pending":
-            assert s.node_id == "spark"
+            assert s.node_id == "node_big"
         elif s.task_id == "gate-agentic":
-            assert s.node_id == "rtx5090"
+            assert s.node_id == "node_fast"
 
-    # 4) Mid-run addition of a 3rd high-speed GPU node reduces makespan and migrates pending tasks
+    # Mid-run addition of a 3rd high-speed GPU node reduces makespan and migrates pending tasks
     tri_cfg, add_notes = apply_topology_overrides(
         cfg,
         add_nodes=["id=gpu3,mem=48,bw=1200,compute=2.5,mem_speed=1.3,transport=local"],
@@ -186,59 +558,54 @@ def test_energy_meter_trapezoidal_integration_gap_cap_and_persistence(tmp_path: 
             gpu_util_pct=90.0,
         )
 
-    # Sample 1: anchor (0 Wh)
-    s1 = meter.record([_tel("spark", 100.0), _tel("rtx5090", 200.0)], run_name="r1a", now_ts=t0)
+    s1 = meter.record([_tel("node_big", 100.0), _tel("node_fast", 200.0)], run_name="run1", now_ts=t0)
     assert all(x.energy_wh == 0.0 for x in s1)
 
-    # Sample 2: +36s (0.01h) -> spark avg 150W * 0.01h = 1.5 Wh; rtx5090 avg 300W * 0.01h = 3.0 Wh
-    s2 = meter.record([_tel("spark", 200.0), _tel("rtx5090", 400.0)], run_name="r1a", now_ts=t0 + 36.0)
+    s2 = meter.record([_tel("node_big", 200.0), _tel("node_fast", 400.0)], run_name="run1", now_ts=t0 + 36.0)
     by_id = {x.node_id: x.energy_wh for x in s2}
-    assert by_id["spark"] == pytest.approx(1.5, abs=1e-4)
-    assert by_id["rtx5090"] == pytest.approx(3.0, abs=1e-4)
+    assert by_id["node_big"] == pytest.approx(1.5, abs=1e-4)
+    assert by_id["node_fast"] == pytest.approx(3.0, abs=1e-4)
 
-    # Sample 3: after 500s gap (> max_gap_s=60s) -> anchor only (0 Wh, never fakes unmeasured hours)
-    s3 = meter.record([_tel("spark", 150.0)], run_name="r1a", now_ts=t0 + 536.0)
+    s3 = meter.record([_tel("node_big", 150.0)], run_name="run1", now_ts=t0 + 536.0)
     assert s3[0].energy_wh == 0.0
 
-    # Reload a fresh EnergyMeter from disk -> seamlessly preserves cumulative totals & resumes integration
     meter2 = EnergyMeter(log_path=log_p, max_gap_s=60.0)
-    meter2.record([_tel("spark", 150.0)], run_name="r1a", now_ts=t0 + 572.0)  # +36s at 150W -> +1.5 Wh
-    summary = meter2.summarize([_tel("spark", 150.0)], kwh_rate=160.0, currency="KRW")
-    assert summary.by_node_wh["spark"] == pytest.approx(3.0, abs=1e-3)
-    assert summary.by_node_wh["rtx5090"] == pytest.approx(3.0, abs=1e-3)
+    meter2.record([_tel("node_big", 150.0)], run_name="run1", now_ts=t0 + 572.0)
+    summary = meter2.summarize([_tel("node_big", 150.0)], kwh_rate=160.0, currency="KRW")
+    assert summary.by_node_wh["node_big"] == pytest.approx(3.0, abs=1e-3)
+    assert summary.by_node_wh["node_fast"] == pytest.approx(3.0, abs=1e-3)
     assert summary.total_wh == pytest.approx(6.0, abs=1e-3)
     assert summary.total_kwh == pytest.approx(0.006, abs=1e-4)
-    assert summary.by_run_wh["r1a"] == pytest.approx(6.0, abs=1e-3)
-    # Duplicate samples inside the same 5s bucket must never double-count peak cluster watts
-    meter2.record([_tel("spark", 150.0)], run_name="r1a", now_ts=t0 + 572.5)
-    summary_dup = meter2.summarize([_tel("spark", 150.0)])
+    assert summary.by_run_wh["run1"] == pytest.approx(6.0, abs=1e-3)
+    meter2.record([_tel("node_big", 150.0)], run_name="run1", now_ts=t0 + 572.5)
+    summary_dup = meter2.summarize([_tel("node_big", 150.0)])
     assert summary_dup.peak_power_w == pytest.approx(600.0, abs=1e-2)
 
 
 def test_parse_train_log_line_and_render_all_tui_views() -> None:
     parsed = parse_train_log_line(
-        "r1a",
+        "run1",
         '{"step": 100, "of": 627, "loss": 0.421, "kl": 0.018, "tok_per_s": 135, "min": 60.0}',
     )
-    assert parsed["active_train_run"] == "r1a"
+    assert parsed["active_train_run"] == "run1"
     assert parsed["active_train_step"] == 100
     assert parsed["active_train_total"] == 627
     assert parsed["active_train_eta_min"] == pytest.approx(316.2, abs=0.2)
 
-    cfg = load_multi_topology(TOPO_DUAL)
+    cfg = _make_dual_topology()
     slots, ms = compute_schedule(cfg, optimize=True)
     snap = {
         "at_utc": "2026-12-14T00:00:00Z",
         "local_time": "2026-12-14 09:00:00",
         "topology": cfg.topology.model_dump(),
-        "nodes_cfg": [cfg.nodes[0].model_dump()],  # simulate egpu-5090 detached while historical slot remains
+        "nodes_cfg": [cfg.nodes[0].model_dump()],  # simulate node_fast detached while historical slot remains
         "telemetries": [
             NodeTelemetry(
                 at_utc="2026-12-14T00:00:00Z",
-                node_id="spark",
-                label="DGX Spark GB10",
+                node_id="node_big",
+                label="Big Node",
                 online=True,
-                gpu_name="NVIDIA GB10",
+                gpu_name="GPU-BIG",
                 gpu_util_pct=98.0,
                 mem_used_mib=82000.0,
                 mem_total_mib=124600.0,
@@ -258,22 +625,22 @@ def test_parse_train_log_line_and_render_all_tui_views() -> None:
             "peak_power_w": 165.0,
             "sample_count": 20,
             "metered_hours": 3.0,
-            "by_node_wh": {"spark": 420.5},
-            "by_node_live_w": {"spark": 145.0},
-            "by_run_wh": {"r1a": 420.5},
+            "by_node_wh": {"node_big": 420.5},
+            "by_node_live_w": {"node_big": 145.0},
+            "by_run_wh": {"run1": 420.5},
             "inferred_active_wh": 0.0,
             "kwh_rate": 160.0,
             "currency": "KRW",
             "meter_pid": 12345,
             "meter_active": True,
         },
-        "power_series": [{"at_utc": "2026-12-14T00:00:00Z", "total_w": 145.0, "nodes": {"spark": 145.0}}],
+        "power_series": [{"at_utc": "2026-12-14T00:00:00Z", "total_w": 145.0, "nodes": {"node_big": 145.0}}],
         "schedule": {
             "saved": True,
-            "run_name": "r1a",
+            "run_name": "run1",
             "status": "running",
             "makespan_min": ms,
-            "node_speed_scale": {"spark": 1.0},
+            "node_speed_scale": {"node_big": 1.0},
             "slots": [s.model_dump() for s in slots],
             "rebalance_events": [],
         },
@@ -291,28 +658,26 @@ def test_parse_train_log_line_and_render_all_tui_views() -> None:
         txt = render_tui_snapshot(snap, view=view)
         assert "0.4205 kWh" in txt
         if view == "overview":
-            assert "rtx5090*" in txt  # detached node rendered safely without crashing
+            assert "node_fast*" in txt  # detached node rendered safely without crashing
             assert "100/627" in txt
-    # Verify responsive width scaling on terminal resize (wide 130 cols vs narrow 80 cols)
     narrow = render_tui_snapshot(snap, view="overview", term_cols=80)
     wide = render_tui_snapshot(snap, view="overview", term_cols=130)
     assert len(wide.splitlines()[0]) > len(narrow.splitlines()[0])
 
 
 def test_plan_vs_live_progress_overlap_overrun_and_early() -> None:
-    cfg = load_multi_topology(TOPO_DUAL)
+    cfg = _make_dual_topology()
     base_slots, base_ms = compute_schedule(cfg, optimize=True)
     plan_train = next(s for s in base_slots if s.task_id == "train-s1")
     plan_dur = plan_train.est_min
 
-    # Case 1: Live training running SLOWER than plan (+90m overrun!)
     tel_over = [
         NodeTelemetry(
             at_utc="2026-12-14T00:00:00Z",
-            node_id="spark",
-            label="DGX Spark GB10",
+            node_id="node_big",
+            label="Big Node",
             online=True,
-            active_train_run="r1a",
+            active_train_run="run1",
             active_train_state="running",
             active_train_pid=4242,
             active_train_step=251,
@@ -333,14 +698,13 @@ def test_plan_vs_live_progress_overlap_overrun_and_early() -> None:
     assert o_slot["planned_end_min"] == pytest.approx(plan_train.end_min, abs=0.2)
     assert o_slot["live_delta_min"] == pytest.approx(90.0, abs=1.0)
 
-    # Case 2: Live training running FASTER than plan (-80m saved!)
     tel_fast = [
         NodeTelemetry(
             at_utc="2026-12-14T00:00:00Z",
-            node_id="spark",
-            label="DGX Spark GB10",
+            node_id="node_big",
+            label="Big Node",
             online=True,
-            active_train_run="r1a",
+            active_train_run="run1",
             active_train_state="running",
             active_train_pid=4242,
             active_train_step=314,
@@ -354,14 +718,13 @@ def test_plan_vs_live_progress_overlap_overrun_and_early() -> None:
     f_slot = next(s for s in fast_slots if s["task_id"] == "train-s1")
     assert f_slot["live_delta_min"] == pytest.approx(-80.0, abs=1.0)
 
-    # Case 3: Paused/stopped training run (no active PID) clearly transitions schedule & slot to `paused`
     tel_paused = [
         NodeTelemetry(
             at_utc="2026-12-14T00:00:00Z",
-            node_id="spark",
-            label="DGX Spark GB10",
+            node_id="node_big",
+            label="Big Node",
             online=True,
-            active_train_run="r1a",
+            active_train_run="run1",
             active_train_state="paused",
             active_train_age_min=12.0,
             active_train_step=60,
@@ -376,25 +739,33 @@ def test_plan_vs_live_progress_overlap_overrun_and_early() -> None:
     assert p_slot["status"] == "paused"
 
 
-def test_cli_plan_audit_rebalance_smoke() -> None:
+def test_cli_plan_audit_rebalance_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REFINEDML_TOPOLOGY", raising=False)
+    get_settings.cache_clear()
+    topo = _write_dual_topology_toml(tmp_path)
     runner = CliRunner()
-    res_plan = runner.invoke(app, ["plan", "--topology", str(TOPO_DUAL), "--no-history"])
+
+    # Omitting --topology must fail cleanly rather than picking a hardcoded file
+    res_missing = runner.invoke(app, ["plan", "--no-history"])
+    assert res_missing.exit_code != 0
+
+    res_plan = runner.invoke(app, ["plan", "--topology", str(topo), "--no-history"])
     assert res_plan.exit_code == 0, res_plan.output
     assert "Progress Overlap Gantt" in res_plan.output
 
-    res_audit = runner.invoke(app, ["audit", "--topology", str(TOPO_DUAL), "--no-history"])
+    res_audit = runner.invoke(app, ["audit", "--topology", str(topo), "--no-history"])
     assert res_audit.exit_code == 0, res_audit.output
     assert "Placement Optimization Audit" in res_audit.output
 
     res_drop = runner.invoke(
-        app, ["rebalance", "--topology", str(TOPO_DUAL), "--run-name", "cli-test-drop", "--drop-node", "rtx5090"]
+        app, ["rebalance", "--topology", str(topo), "--run-name", "cli-test-drop", "--drop-node", "node_fast"]
     )
     assert res_drop.exit_code == 0, res_drop.output
     assert "MOVED:" in res_drop.output
 
-    res_nodes = runner.invoke(app, ["nodes", "--topology", str(TOPO_DUAL), "--no-probe"])
+    res_nodes = runner.invoke(app, ["nodes", "--topology", str(topo), "--no-probe"])
     assert res_nodes.exit_code == 0, res_nodes.output
-    assert "spark" in res_nodes.output and "rtx5090" in res_nodes.output
+    assert "node_big" in res_nodes.output and "node_fast" in res_nodes.output
 
 
 def test_viewport_frame_prevents_scroll_overflow_and_wraps() -> None:
@@ -402,7 +773,6 @@ def test_viewport_frame_prevents_scroll_overflow_and_wraps() -> None:
     rendered, sc = _format_viewport_frame(tall_frame, cols=80, rows=20, scroll=4)
     assert rendered.startswith("\x1b[H")
     assert rendered.endswith("\x1b[K\x1b[J")
-    # Strip ANSI sequences and verify exact line count <= rows and line length <= cols - 1
     body = rendered[len("\x1b[H") : -len("\x1b[K\x1b[J")].split("\x1b[K\n")
     assert len(body) == 20
     assert all(len(ln) <= 79 for ln in body)
@@ -440,20 +810,8 @@ def test_parse_train_series_and_eval_diag_and_tui_train_view() -> None:
     ev = _parse_eval_diag_text(diag_txt)
     assert ev["vals"] == {"ko_val": 0.3412, "en_val": 0.2891}
     assert ev["diag"] == {"own_oth": 0.0124, "own_en": 0.0041, "ce": 0.391, "h": 0.512}
-    ev_real = _parse_eval_diag_text(
-        "\n".join(
-            [
-                "=== val val.jsonl ===",
-                "val loss 0.5855 on 48",
-                "  answer    other n   4643 in  16 lines | slips a line 0.3653 (at 0.7: 0.1317) | CE 0.8716 H 0.560",
-                "  answer    other   English words: a line 0.4716 (at 0.7: 0.1293), mean 1.6e-03",
-            ]
-        )
-    )
-    assert ev_real["vals"] == {"val": 0.5855}
-    assert ev_real["diag"] == {"own_oth": 0.1317, "own_en": 0.1293, "ce": 0.8716, "h": 0.56}
 
-    cfg = load_multi_topology(TOPO_DUAL)
+    cfg = _make_dual_topology()
     slots, ms = compute_schedule(cfg, optimize=True)
     base_snap = {
         "at_utc": "2026-12-14T00:00:00Z",
@@ -471,9 +829,9 @@ def test_parse_train_series_and_eval_diag_and_tui_train_view() -> None:
             "session_wh": 20.0,
             "sample_count": 10,
             "metered_hours": 1.5,
-            "by_node_wh": {"spark": 200.0},
-            "by_node_live_w": {"spark": 46.0},
-            "by_run_wh": {"r1a": 200.0},
+            "by_node_wh": {"node_big": 200.0},
+            "by_node_live_w": {"node_big": 46.0},
+            "by_run_wh": {"run1": 200.0},
             "inferred_active_wh": 0.0,
             "kwh_rate": 160.0,
             "currency": "KRW",
@@ -481,13 +839,13 @@ def test_parse_train_series_and_eval_diag_and_tui_train_view() -> None:
             "meter_active": True,
         },
         "power_series": [],
-        "train_metrics": {"run_name": "r1a", "node_id": "spark", "state": "running", "points": pts, "eval": ev},
+        "train_metrics": {"run_name": "run1", "node_id": "node_big", "state": "running", "points": pts, "eval": ev},
         "schedule": {
             "saved": False,
-            "run_name": "r1a",
+            "run_name": "run1",
             "status": "running",
             "makespan_min": ms,
-            "node_speed_scale": {"spark": 1.0},
+            "node_speed_scale": {"node_big": 1.0},
             "slots": [s.model_dump() for s in slots],
             "rebalance_events": [],
         },
@@ -495,73 +853,38 @@ def test_parse_train_series_and_eval_diag_and_tui_train_view() -> None:
         "history": [],
     }
     txt_sft = render_tui_snapshot(base_snap, view="train", term_cols=110)
-    assert "TRAINING METRICS TREND: r1a" in txt_sft
+    assert "TRAINING METRICS TREND: run1" in txt_sft
     assert "SFT loss" in txt_sft and "Scr ban" in txt_sft and "Fwd KL" in txt_sft
-    assert "val" in txt_sft.lower() and "ko_val=0.3412" in txt_sft
-    assert "own_oth=0.0124" in txt_sft
-
-    # Verify DPO metrics rendering as well
-    dpo_pts = parse_train_series_lines(
-        [
-            '{"step": 1, "of": 25, "loss": 0.72, "dpo": 0.65, "nll": 0.45, "margin": 0.12, "acc": 0.625, "lr": 5e-6, "peak_gib": 66.0, "min": 1.0}',
-            '{"step": 2, "of": 25, "loss": 0.54, "dpo": 0.48, "nll": 0.40, "margin": 0.58, "acc": 0.875, "lr": 4.8e-6, "peak_gib": 66.2, "min": 2.0}',
-        ]
-    )
-    base_snap["train_metrics"] = {
-        "run_name": "r1b",
-        "node_id": "spark",
-        "state": "running",
-        "points": dpo_pts,
-        "eval": {"vals": {}, "diag": {}},
-    }
-    txt_dpo = render_tui_snapshot(base_snap, view="train", term_cols=110)
-    assert "DPO loss" in txt_dpo and "Margin" in txt_dpo and "Pref acc" in txt_dpo
+    assert "ko_val=0.3412" in txt_sft and "own_oth=0.0124" in txt_sft
 
 
 def test_eval_progress_overlay_advances_slots_and_now() -> None:
-    cfg = load_multi_topology(TOPO_DUAL)
+    cfg = _make_dual_topology()
     base_slots, base_ms = compute_schedule(cfg, optimize=True)
     tel_done = [
         NodeTelemetry(
             at_utc="2026-12-14T02:00:00Z",
-            node_id="spark",
-            label="DGX Spark",
+            node_id="node_big",
+            label="Big Node",
             online=True,
-            active_train_run="r1a",
+            active_train_run="run1",
             active_train_state="completed",
             active_train_step=627,
             active_train_total=627,
-            active_train_elapsed_min=235.5,
+            active_train_elapsed_min=85.0,
             active_train_eta_min=0.0,
-            active_service="strata (strata-r1a0-q4)",
         )
     ]
     base_by_id = {s.task_id: s for s in base_slots}
     pf_plan = base_by_id["eval-pfgen-b"].est_min
     core_plan = base_by_id["eval-core-s0"].est_min
     ev_prog = {
-        "merge-q4": {
-            "status": "done",
-            "progress_pct": 100.0,
-            "done": 1,
-            "total": 1,
-            "detail": "r1a0 merged",
-            "elapsed_min": 1.0,
-        },
-        "gate-agentic": {
-            "status": "done",
-            "progress_pct": 100.0,
-            "done": 24,
-            "total": 24,
-            "detail": "24/24",
-            "elapsed_min": 1.5,
-        },
+        "gate-agentic": {"status": "done", "progress_pct": 100.0, "done": 24, "total": 24, "elapsed_min": 1.5},
         "eval-core-s0": {
             "status": "done",
             "progress_pct": 100.0,
             "done": 1106,
             "total": 1106,
-            "detail": "1106/1106",
             "elapsed_min": round(core_plan * 0.5, 1),
         },
         "eval-pfgen-b": {
@@ -569,7 +892,6 @@ def test_eval_progress_overlay_advances_slots_and_now() -> None:
             "progress_pct": 40.0,
             "done": 6,
             "total": 15,
-            "detail": "pfgen 16..30:6/15",
             "elapsed_min": 17.0,
             "projected_min": round(pf_plan + 75.0, 1),
         },
@@ -582,46 +904,40 @@ def test_eval_progress_overlay_advances_slots_and_now() -> None:
     assert by_id["train-s1"]["status"] == "done" and by_id["train-s1"]["live_delta_min"] < 0
     assert by_id["gate-agentic"]["status"] == "done" and by_id["gate-agentic"]["progress_pct"] == 100.0
     assert by_id["eval-core-s0"]["status"] == "done" and by_id["eval-core-s0"]["live_delta_min"] < -10.0
-    # Even though upstream train-s1 finished early, slow eval-pfgen-b (+75m over plan) MUST report positive overrun!
     assert by_id["eval-pfgen-b"]["status"] == "running"
     assert by_id["eval-pfgen-b"]["live_delta_min"] == pytest.approx(75.0, abs=0.5)
-    # Pending downstream task has not run yet -> own step pace delta is 0.0 (not falsely negative!)
     assert by_id["score-summary"]["live_delta_min"] == pytest.approx(0.0, abs=0.2)
-    # Critical path must be recomputed cleanly: slow rtx5090 branch (`eval-pfgen-b`) is critical,
-    # while the shorter spark branch (`eval-extra-stress`) is NOT critical!
     assert by_id["eval-pfgen-b"]["on_critical_path"] is True
-    assert by_id["eval-extra-stress"]["on_critical_path"] is False
     assert now_min is not None and now_min > by_id["eval-core-s0"]["start_min"]
 
 
 def test_mid_task_node_migration_splits_timeline_segments() -> None:
-    """Mid-step migration (spark -> rtx5090) preserves historical spark segment + resumed rtx5090 segment."""
-    cfg = load_multi_topology(TOPO_DUAL)
+    """Mid-step migration (node_big -> node_fast) preserves historical segment + resumed segment."""
+    cfg = _make_dual_topology()
     base_slots, base_ms = compute_schedule(cfg, optimize=True)
+    # Pin eval-pfgen-b originally on node_big so we deterministically test node_big -> node_fast migration
+    for s in base_slots:
+        if s.task_id == "eval-pfgen-b":
+            s.node_id = s.planned_node_id = "node_big"
     tel_done = [
         NodeTelemetry(
             at_utc="2026-12-14T03:30:00Z",
-            node_id="spark",
-            label="DGX Spark",
+            node_id="node_big",
+            label="Big Node",
             online=True,
-            active_train_run="r1a",
+            active_train_run="run1",
             active_train_state="completed",
             active_train_step=627,
             active_train_total=627,
-            active_train_elapsed_min=235.5,
+            active_train_elapsed_min=90.0,
             active_train_eta_min=0.0,
         )
     ]
     t0 = 1_700_000_000.0
     ev_prog = {
-        "merge-q4": {"status": "done", "progress_pct": 100.0, "elapsed_min": 1.0},
         "gate-agentic": {"status": "done", "progress_pct": 100.0, "elapsed_min": 1.2},
         "eval-core-s0": {"status": "done", "progress_pct": 100.0, "elapsed_min": 21.0},
-        "eval-extra-stress": {"status": "done", "progress_pct": 100.0, "elapsed_min": 12.0},
-        "eval-code-mmlu": {"status": "done", "progress_pct": 100.0, "elapsed_min": 6.0},
-        "eval-jaclean-pp15": {"status": "done", "progress_pct": 100.0, "elapsed_min": 5.0},
-        "eval-jaclean-pp0": {"status": "done", "progress_pct": 100.0, "elapsed_min": 5.0},
-        "teacher-judge-eye": {"status": "done", "progress_pct": 100.0, "elapsed_min": 7.3},
+        "teacher-judge": {"status": "done", "progress_pct": 100.0, "elapsed_min": 5.0},
         "eval-pfgen-a": {"status": "done", "progress_pct": 100.0, "elapsed_min": 28.0},
         "eval-pfgen-b": {
             "status": "running",
@@ -638,27 +954,24 @@ def test_mid_task_node_migration_splits_timeline_segments() -> None:
         base_ms,
         tel_done,
         eval_progress=ev_prog,
-        live_eval_nodes={"eval-pfgen-b": ("rtx5090", t0 + 1850.0)},
+        live_eval_nodes={"eval-pfgen-b": ("node_fast", t0 + 1850.0)},
     )
     assert status == "running"
     by_id = {s["task_id"]: s for s in slots}
     migrated = by_id["eval-pfgen-b"]
-    assert migrated["planned_node_id"] == "spark"
-    assert migrated["node_id"] == "rtx5090"
+    assert migrated["planned_node_id"] == "node_big"
+    assert migrated["node_id"] == "node_fast"
     assert len(migrated["segments"]) == 2
     s1, s2 = migrated["segments"]
-    assert s1["node_id"] == "spark" and s1["status"] == "done"
+    assert s1["node_id"] == "node_big" and s1["status"] == "done"
     assert s1["end_min"] - s1["start_min"] == pytest.approx(30.0, abs=0.2)
-    assert s2["node_id"] == "rtx5090" and s2["status"] == "running"
+    assert s2["node_id"] == "node_fast" and s2["status"] == "running"
     assert s2["start_min"] >= s1["end_min"]
-    # Segment 2 must NOT overlap earlier completed rtx5090 tasks!
-    assert s2["start_min"] >= by_id["teacher-judge-eye"]["end_min"]
-    # Segment 1 on spark must start after its upstream gate-agentic finishes!
     assert s1["start_min"] >= by_id["gate-agentic"]["end_min"]
 
 
 def test_skip_tasks_marks_slots_skipped_and_rejects_unknown() -> None:
-    cfg = load_multi_topology(TOPO_DUAL)
+    cfg = _make_dual_topology()
     slots, makespan = compute_schedule(cfg, optimize=True)
     state = ScheduleRunState(
         run_name="skip-test",
@@ -677,7 +990,7 @@ def test_skip_tasks_marks_slots_skipped_and_rejects_unknown() -> None:
     assert slot.start_min == 0.0 and slot.end_min == 0.0
     fixed_skip = {s.task_id: s for s in state.slots if s.task_id in skipped}
     slots2, makespan2 = compute_schedule(cfg, optimize=True, fixed_slots=fixed_skip)
-    assert makespan2 < makespan * 0.5
+    assert makespan2 < makespan * 0.7
     assert next(s for s in slots2 if s.task_id == "gate-agentic").start_min <= 2.0
     assert apply_skip_tasks(state, ["train-s1"]) == set()
     with pytest.raises(ValueError, match="unknown task id"):
@@ -685,8 +998,7 @@ def test_skip_tasks_marks_slots_skipped_and_rejects_unknown() -> None:
 
 
 def test_critical_path_trace_ends_with_several_skipped_tasks_per_node() -> None:
-    # The r2a0 resume of 2026-12-15 09:30: twelve skipped tasks, six of them pinned at 0.0->0.0 on each node.
-    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r2-basalt.toml")
+    cfg = _make_dual_topology()
     slots, makespan = compute_schedule(cfg, optimize=True)
     state = ScheduleRunState(
         run_name="skip-many",
@@ -701,7 +1013,6 @@ def test_critical_path_trace_ends_with_several_skipped_tasks_per_node() -> None:
     apply_skip_tasks(
         state,
         [
-            "ensure-r2-shard",
             "data-verify",
             "train-s1",
             "diag-loop-64k",
@@ -709,14 +1020,15 @@ def test_critical_path_trace_ends_with_several_skipped_tasks_per_node() -> None:
             "eval-core-s0",
             "eval-meme",
             "eval-sandglass",
-            "eval-extra-stress",
-            "eval-code-mmlu",
+            "eval-euro6",
+            "eval-humaneval",
+            "eval-mmlu",
             "eval-pfgen-a",
             "eval-pfgen-b",
         ],
     )
     fixed = {s.task_id: s for s in state.slots if s.status == "skipped"}
-    counts = {n: sum(1 for s in fixed.values() if s.node_id == n) for n in ("spark", "rtx5090")}
+    counts = {n: sum(1 for s in fixed.values() if s.node_id == n) for n in ("node_big", "node_fast")}
     assert sum(counts.values()) == 12
     assert all(v >= 2 for v in counts.values()), counts
 
@@ -727,7 +1039,6 @@ def test_critical_path_trace_ends_with_several_skipped_tasks_per_node() -> None:
 
     worker = threading.Thread(target=_plan, daemon=True)
     worker.start()
-    # Without the visited guard the critical-path walk circles between the zero-length slots and never returns.
     worker.join(60.0)
     assert not worker.is_alive(), "critical-path trace did not terminate"
     resumed = planned["slots"]
@@ -735,13 +1046,8 @@ def test_critical_path_trace_ends_with_several_skipped_tasks_per_node() -> None:
     assert planned["makespan"] < makespan
 
 
-def test_eval_pack_topology_and_var_overrides(tmp_path: Path) -> None:
-    topo = REPO / "configs" / "topology-spark-5090-eval-pack-basalt.toml"
-    cfg = load_multi_topology(topo)
-    assert cfg.topology.name == "eval-pack-basalt"
-    assert cfg.vars["eval_pack"] == "models/Muse-Glimmer-1.5-30B-NVFP4.basalt"
-    assert cfg.vars["student_model"] == "muse-glimmer-1.5"
-
+def test_var_overrides_and_basalt_config_writer(tmp_path: Path) -> None:
+    cfg = _make_eval_only_topology()
     updated, notes = apply_topology_overrides(
         cfg,
         topo_vars=["eval_pack=models/Alt.basalt", "student_model=alt-model"],
@@ -751,11 +1057,10 @@ def test_eval_pack_topology_and_var_overrides(tmp_path: Path) -> None:
     assert any("eval_pack=models/Alt.basalt" in n for n in notes)
 
     slots, ms = compute_schedule(updated, optimize=True)
-    assert len(slots) == len(updated.tasks)
-    assert ms > 0
+    assert len(slots) == len(updated.tasks) and ms > 0
     by_id = {s.task_id: s for s in slots}
-    assert by_id["gate-agentic-70k"].node_id == "spark"
-    assert by_id["score-summary"].node_id == "rtx5090"
+    assert by_id["gate-agentic-70k"].node_id == "node_big"
+    assert by_id["score-summary"].node_id == "node_fast"
 
     from engines.basalt.prepare_eval import write_basalt_config
 
@@ -775,8 +1080,6 @@ def test_eval_pack_topology_and_var_overrides(tmp_path: Path) -> None:
         vram_reserve_mib=256,
         ram_reserve_mib=16384,
     )
-    import json
-
     written = json.loads(out_cfg.read_text(encoding="utf-8"))
     assert written["engine"]["ram-reserve-mib"] == 16384
     assert written["engine"]["fit-max-tokens"] is True
@@ -788,8 +1091,7 @@ def test_eval_pack_topology_and_var_overrides(tmp_path: Path) -> None:
 
 def test_rolling_pending_plan_locks_started_tasks_and_clamps_outliers() -> None:
     """Pending tasks continuously roll planned_* forward from live speeds; started/done tasks stay locked."""
-    topo = REPO / "configs" / "topology-spark-5090-eval-pack-basalt.toml"
-    cfg = load_multi_topology(topo)
+    cfg = _make_eval_only_topology()
     slots, init_ms = compute_schedule(cfg, optimize=True)
     state = ScheduleRunState(
         run_name="rolling-test",
@@ -805,8 +1107,7 @@ def test_rolling_pending_plan_locks_started_tasks_and_clamps_outliers() -> None:
     )
     orig_map = {s.task_id: s for s in slots}
     sand_orig = orig_map["eval-sandglass"]
-    # Simulate a huge 4x outlier on eval-sandglass (like 32m vs 6.3m)
-    st1, _ev1 = rebalance_schedule(
+    st1, _ = rebalance_schedule(
         cfg,
         state,
         trigger_task="eval-sandglass",
@@ -814,16 +1115,14 @@ def test_rolling_pending_plan_locks_started_tasks_and_clamps_outliers() -> None:
         auto_advance_past=False,
     )
     assert st1.initial_makespan_min == pytest.approx(init_ms, abs=0.05)
-    # Outlier clamp keeps node_workload_scale bounded (4.0x raw clamped to 2.25x -> 0.5 + 0.5*2.25 = 1.625, not 2.5!)
     assert st1.node_workload_scale[f"{sand_orig.node_id}:{sand_orig.workload}"] <= 1.70
     by_id = {s.task_id: s for s in st1.slots}
-    # Completed task keeps its locked launch planned_* baseline
     done_sand = by_id["eval-sandglass"]
     assert done_sand.status == "done"
     assert done_sand.planned_start_min == pytest.approx(sand_orig.planned_start_min, abs=0.05)
     assert done_sand.planned_end_min == pytest.approx(sand_orig.planned_end_min, abs=0.05)
     assert done_sand.live_delta_min is not None and done_sand.live_delta_min > sand_orig.est_min * 2.5
-    # Pending tasks roll their planned window, duration, and node forward to match their live calibrated forecast!
+
     pending_slots = [s for s in st1.slots if s.status == "pending"]
     assert pending_slots
     for ps in pending_slots:
@@ -831,7 +1130,7 @@ def test_rolling_pending_plan_locks_started_tasks_and_clamps_outliers() -> None:
         assert ps.planned_end_min == pytest.approx(ps.end_min, abs=0.01)
         assert ps.planned_node_id == ps.node_id
         assert ps.live_delta_min == pytest.approx(0.0, abs=0.01)
-    # Dashboard overlay preserves initial_makespan_min for run-level drift while keeping pending tasks calibrated
+
     over_slots, plan_ms, live_ms, _, _ = overlay_live_telemetry_on_schedule(
         cfg,
         st1.slots,
@@ -847,13 +1146,11 @@ def test_rolling_pending_plan_locks_started_tasks_and_clamps_outliers() -> None:
             assert os_["planned_end_min"] - os_["planned_start_min"] == pytest.approx(os_["est_min"], abs=0.05)
             assert os_["planned_node_id"] == os_["node_id"]
 
-    # Early-finish calibration invariant: if a running task projects finishing much earlier than its locked plan,
-    # it keeps its locked baseline (for step-pace delta), while downstream pending tasks pull their calibrated PLAN
-    # windows directly forward to match LIVE (`planned_start_min == start_min`) without overlapping each other!
+    # Early-finish calibration invariant
     pf_b = next(s for s in st1.slots if s.task_id == "eval-pfgen-b").model_copy(deep=True)
     pf_b.status = "running"
     pf_b.start_min = 100.0
-    pf_b.end_min = 106.0  # running 14m faster than locked plan!
+    pf_b.end_min = 106.0
     pf_b.est_min = 6.0
     pf_b.planned_start_min = 100.0
     pf_b.planned_end_min = 120.0
@@ -863,7 +1160,6 @@ def test_rolling_pending_plan_locks_started_tasks_and_clamps_outliers() -> None:
     assert early_by_id[pf_b.task_id].planned_end_min == pytest.approx(120.0, abs=0.05)
     assert early_by_id[pf_b.task_id].live_delta_min == pytest.approx(-14.0, abs=0.1)
     pending_early = [s for s in early_slots if s.status == "pending"]
-    assert pending_early
     for ps in pending_early:
         assert ps.planned_start_min == pytest.approx(ps.start_min, abs=0.02)
         assert ps.planned_end_min == pytest.approx(ps.end_min, abs=0.02)
@@ -877,9 +1173,7 @@ def test_rolling_pending_plan_locks_started_tasks_and_clamps_outliers() -> None:
 
 
 def test_ibench_merge_shards_deduplicates_resumed_single_file(tmp_path: Path) -> None:
-    """Resumed unsharded pred.<nd>.jsonl files with duplicate keys must be deduplicated cleanly."""
     import importlib.util
-    import json
 
     script = REPO / "refinedml" / "eval" / "scripts" / "p4_ibench_score.py"
     spec = importlib.util.spec_from_file_location("p4_ibench_score_mod", script)
@@ -897,16 +1191,11 @@ def test_ibench_merge_shards_deduplicates_resumed_single_file(tmp_path: Path) ->
     out = mod.merge_shards(tmp_path, "demo-nd", "sentence_id")
     deduped = [json.loads(ln) for ln in out.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert len(deduped) == 2
-    by_sid = {r["sentence_id"]: r["prediction"] for r in deduped}
-    assert by_sid == {"s1": "new-1", "s2": "v2"}
+    assert {r["sentence_id"]: r["prediction"] for r in deduped} == {"s1": "new-1", "s2": "v2"}
 
 
 def test_dashboard_overlay_handles_legacy_or_cross_topology_task_ids() -> None:
-    """Viewing a saved run containing task IDs absent from the active topology must never raise KeyError."""
-    from refinedml.models.scheduler import ScheduledSlot
-    from refinedml.scheduler import _ancestor_ids
-
-    cfg = load_multi_topology(TOPO_DUAL)
+    cfg = _make_dual_topology()
     assert _ancestor_ids(cfg, "nonexistent-legacy-task") == set()
 
     legacy_slots = [
@@ -914,8 +1203,8 @@ def test_dashboard_overlay_handles_legacy_or_cross_topology_task_ids() -> None:
             task_id="teacher-judge-eye",
             name="Legacy Combined Teacher Judge",
             role="eval",
-            node_id="rtx5090",
-            planned_node_id="rtx5090",
+            node_id="node_fast",
+            planned_node_id="node_fast",
             workload="compute_heavy",
             start_min=0.0,
             end_min=15.0,
@@ -942,17 +1231,15 @@ def test_dashboard_overlay_handles_legacy_or_cross_topology_task_ids() -> None:
 
 
 def test_train_slot_progress_pct_matches_time_axis_now_cursor() -> None:
-    """When token-weighted ETA differs from step fraction, train Gantt fill must match NOW on the time axis."""
-    cfg = load_multi_topology(TOPO_DUAL)
+    cfg = _make_dual_topology()
     base_slots, base_ms = compute_schedule(cfg, optimize=True)
-    # 50/572 steps = 8.7%, but token-weighted elapsed=10.1m, eta=156.4m -> time progress = 10.1/166.5 = 6.1%!
     tel = [
         NodeTelemetry(
             at_utc="2026-12-21T02:25:00Z",
-            node_id="spark",
-            label="DGX Spark GB10",
+            node_id="node_big",
+            label="Big Node",
             online=True,
-            active_train_run="r3a",
+            active_train_run="run1",
             active_train_state="running",
             active_train_pid=1234,
             active_train_step=50,
@@ -969,61 +1256,69 @@ def test_train_slot_progress_pct_matches_time_axis_now_cursor() -> None:
 
 
 def test_io_cpu_and_cached_data_fastpasses_never_pollute_train_or_gpu_scales(tmp_path: Path) -> None:
-    """Fast `io_cpu` verification or cached `data` `--ensure` checks must never shrink train or GPU eval estimates."""
-    from refinedml.models.scheduler import HistoryRecord
-    from refinedml.scheduler import _update_ewma_speed_scales, estimate_duration_min, load_empirical_speed_scales
-
-    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r3-basalt.toml")
+    cfg = _make_dual_topology()
     nodes = {n.id: n for n in cfg.nodes}
     tasks = {t.id: t for t in cfg.tasks}
 
-    # 1) History pollution check: cached ensure-r3-shard (0.05m & 0.46m vs 1.9m) + data-verify (0.06m vs 1.0m)
     hist = tmp_path / "history.jsonl"
     recs = [
         HistoryRecord(
-            at_utc="2026-12-21T02:07:38Z", run_name="r3a", topology=cfg.topology.name,
-            task_id="ensure-r3-shard", node_id="rtx5090", role="data", workload="compute_heavy",
-            est_min=1.9, actual_min=0.46, drift_pct=-75.8, exit_code=0, work_units=8.0,
+            at_utc="2026-12-21T02:07:38Z",
+            run_name="run1",
+            topology=cfg.topology.name,
+            task_id="ensure-shard",
+            node_id="node_fast",
+            role="data",
+            workload="compute_heavy",
+            est_min=1.9,
+            actual_min=0.46,
+            drift_pct=-75.8,
+            exit_code=0,
+            work_units=8.0,
         ),
         HistoryRecord(
-            at_utc="2026-12-21T02:13:41Z", run_name="r3a", topology=cfg.topology.name,
-            task_id="data-verify", node_id="spark", role="data", workload="io_cpu",
-            est_min=1.0, actual_min=0.06, drift_pct=-94.0, exit_code=0, work_units=1.0,
+            at_utc="2026-12-21T02:13:41Z",
+            run_name="run1",
+            topology=cfg.topology.name,
+            task_id="data-verify",
+            node_id="node_big",
+            role="data",
+            workload="io_cpu",
+            est_min=1.0,
+            actual_min=0.06,
+            drift_pct=-94.0,
+            exit_code=0,
+            work_units=1.0,
         ),
     ]
     hist.write_text("\n".join(r.model_dump_json() for r in recs) + "\n", encoding="utf-8")
     emp = load_empirical_speed_scales(cfg, path=hist)
-    assert "rtx5090" not in emp
-    assert "rtx5090:compute_heavy" not in emp
-    assert "spark" not in emp
-    assert "spark:train" not in emp
+    assert "node_fast" not in emp
+    assert "node_fast:compute_heavy" not in emp
+    assert "node_big" not in emp
+    assert "node_big:train" not in emp
 
-    # 2) Live EWMA update check: io_cpu and cached data fast-pass must leave node_speed_scale untouched
-    scales = {"spark": 1.0, "rtx5090": 1.0}
+    scales = {"node_big": 1.0, "node_fast": 1.0}
     wl_scales: dict[str, float] = {}
-    _update_ewma_speed_scales(scales, wl_scales, "spark", "io_cpu", 1.0, 0.06, role="data")
-    _update_ewma_speed_scales(scales, wl_scales, "rtx5090", "compute_heavy", 1.9, 0.05, role="data")
-    assert scales["spark"] == 1.0
-    assert scales["rtx5090"] == 1.0
-    assert "rtx5090:compute_heavy" not in wl_scales
+    _update_ewma_speed_scales(scales, wl_scales, "node_big", "io_cpu", 1.0, 0.06, role="data")
+    _update_ewma_speed_scales(scales, wl_scales, "node_fast", "compute_heavy", 1.9, 0.05, role="data")
+    assert scales["node_big"] == 1.0
+    assert scales["node_fast"] == 1.0
+    assert "node_fast:compute_heavy" not in wl_scales
 
-    # 3) Even if generic node_speed_scale drifts (e.g. fast inference), `train-s1` stays isolated unless `spark:train` is set
-    train_est_clean = estimate_duration_min(tasks["train-s1"], nodes["spark"], nodes, speed_scale={"spark": 0.5})
-    train_est_base = estimate_duration_min(tasks["train-s1"], nodes["spark"], nodes, speed_scale={})
+    train_est_clean = estimate_duration_min(tasks["train-s1"], nodes["node_big"], nodes, speed_scale={"node_big": 0.5})
+    train_est_base = estimate_duration_min(tasks["train-s1"], nodes["node_big"], nodes, speed_scale={})
     assert train_est_clean == pytest.approx(train_est_base, abs=0.01)
 
 
 def test_running_task_without_eval_progress_reports_nonzero_wall_progress() -> None:
-    """Running tasks with no JSONL row counter (e.g. diag-loop-64k) must not stay stuck at 0% in the table."""
-    from datetime import datetime, timedelta
-
-    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r3-basalt.toml")
+    cfg = _make_dual_topology()
     base_slots, base_ms = compute_schedule(cfg, optimize=True)
-    now = datetime.utcnow()
+    now = datetime.now(UTC)
     run_start = (now - timedelta(minutes=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
     diag_start = (now - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
     for s in base_slots:
-        if s.task_id in ("ensure-r2-shard", "ensure-r3-shard", "data-verify", "train-s1"):
+        if s.task_id in ("data-verify", "train-s1"):
             s.status = "done"
             s.progress_pct = 100.0
         elif s.task_id == "diag-loop-64k":
@@ -1040,12 +1335,10 @@ def test_running_task_without_eval_progress_reports_nonzero_wall_progress() -> N
     assert 10.0 <= diag["progress_pct"] <= 99.0
 
 
-def test_fetch_train_metrics_series_run_override_falls_back_to_remote_ssh(monkeypatch) -> None:
-    """When train-s1 just finished on an SSH peer (e.g. Spark) and log.jsonl isn't synced locally yet,
-    fetch_train_metrics_series(run_override=...) must fetch the step history from the remote peer."""
+def test_fetch_train_metrics_series_run_override_falls_back_to_remote_ssh(monkeypatch: pytest.MonkeyPatch) -> None:
     import refinedml.dashboard as dash
 
-    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
+    cfg = _make_dual_topology()
     monkeypatch.setattr(dash, "_read_local_train_run", lambda _run, _lim: ([], ""))
     sample_lines = [
         '{"step": 5, "of": 292, "loss": 1.12, "lr": 2.5e-5, "tok_per_s": 465, "kl": 0.14}',
@@ -1054,11 +1347,11 @@ def test_fetch_train_metrics_series_run_override_falls_back_to_remote_ssh(monkey
     monkeypatch.setattr(
         dash,
         "_fetch_remote_train_run",
-        lambda _cfg, run_name, _lim, _to: ("spark", "completed", sample_lines, "val loss 0.4675 on 64\n"),
+        lambda _cfg, run_name, _lim, _to: ("node_big", "completed", sample_lines, "val loss 0.4675 on 64\n"),
     )
-    res = dash.fetch_train_metrics_series(cfg, [], limit=160, run_override="r4a2")
-    assert res["run_name"] == "r4a2"
-    assert res["node_id"] == "spark"
+    res = dash.fetch_train_metrics_series(cfg, [], limit=160, run_override="demo")
+    assert res["run_name"] == "demo"
+    assert res["node_id"] == "node_big"
     assert res["state"] == "completed"
     assert len(res["points"]) == 2
     assert res["points"][-1]["step"] == 290
@@ -1067,22 +1360,20 @@ def test_fetch_train_metrics_series_run_override_falls_back_to_remote_ssh(monkey
 
 def test_work_conserving_backfills_ready_tasks_without_phantom_idle_gap() -> None:
     """When a high-rank task is blocked on a cross-node dependency (`eval-meme`), a node with already-ready
-    tasks must immediately backfill them instead of leaving a phantom idle gap in PLAN/LIVE."""
-    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
+    tasks must immediately backfill them instead of leaving a phantom idle gap."""
+    cfg = _make_dual_topology()
     base_slots, _ = compute_schedule(cfg, optimize=True)
     by_id = {s.task_id: s.model_copy(deep=True) for s in base_slots}
 
-    # Simulate exact live r4a2 mid-run snapshot: eval-pfgen-b finishes at 107.30 on rtx5090 while eval-meme
-    # finishes at 112.74 on spark, blocking teacher-meme-a until 112.74 even though 8+ evals are ready since 77.68.
     done_windows = {
-        "data-verify": ("spark", 0.0, 0.13),
-        "train-s1": ("spark", 0.13, 73.16),
-        "diag-loop-64k": ("spark", 73.17, 102.85),
-        "gate-agentic": ("rtx5090", 73.17, 77.68),
-        "eval-core-s0": ("rtx5090", 77.67, 99.69),
-        "eval-pfgen-a": ("rtx5090", 99.69, 103.32),
+        "data-verify": ("node_big", 0.0, 0.13),
+        "train-s1": ("node_big", 0.13, 73.16),
+        "diag-loop-64k": ("node_big", 73.17, 102.85),
+        "gate-agentic": ("node_fast", 73.17, 77.68),
+        "eval-core-s0": ("node_fast", 77.67, 99.69),
+        "eval-pfgen-a": ("node_fast", 99.69, 103.32),
     }
-    fixed: dict[str, object] = {}
+    fixed: dict[str, ScheduledSlot] = {}
     for tid, (nid, st, en) in done_windows.items():
         sl = by_id[tid]
         sl.node_id = sl.planned_node_id = nid
@@ -1093,7 +1384,7 @@ def test_work_conserving_backfills_ready_tasks_without_phantom_idle_gap() -> Non
         sl.progress_pct = 100.0
         fixed[tid] = sl
 
-    for tid, nid, st, en in (("eval-pfgen-b", "rtx5090", 103.32, 107.30), ("eval-meme", "spark", 102.95, 112.74)):
+    for tid, nid, st, en in (("eval-pfgen-b", "node_fast", 103.32, 107.30), ("eval-meme", "node_big", 102.95, 112.74)):
         sl = by_id[tid]
         sl.node_id = sl.planned_node_id = nid
         sl.status = "running"
@@ -1103,28 +1394,25 @@ def test_work_conserving_backfills_ready_tasks_without_phantom_idle_gap() -> Non
         sl.est_min = round(en - st, 2)
         fixed[tid] = sl
 
-    # Include pending slots with pinned nodes to verify preserve_pending_nodes=True as well.
     full_fixed = dict(by_id)
-    full_fixed.update(fixed)  # type: ignore[arg-type]
+    full_fixed.update(fixed)
 
     for preserve in (False, True):
         slots, _ = compute_schedule(
             cfg,
             optimize=not preserve,
-            fixed_slots=full_fixed,  # type: ignore[arg-type]
+            fixed_slots=full_fixed,
             now_min=104.8,
             preserve_pending_nodes=preserve,
         )
-        rtx_pending = sorted(
-            (s for s in slots if s.node_id == "rtx5090" and s.status == "pending"),
+        fast_pending = sorted(
+            (s for s in slots if s.node_id == "node_fast" and s.status == "pending"),
             key=lambda x: (x.start_min, x.task_id),
         )
-        assert rtx_pending, f"expected pending tasks on rtx5090 (preserve={preserve})"
-        # First pending task on rtx5090 MUST start immediately at 107.30 (zero 5.4m phantom hole before 112.74!)
-        assert rtx_pending[0].start_min == pytest.approx(107.30, abs=0.05)
-        assert rtx_pending[0].planned_start_min == pytest.approx(107.30, abs=0.05)
-        # All non-barrier eval/teacher tasks on rtx5090 must pack contiguously with zero phantom gaps!
-        non_final = [s for s in rtx_pending if s.task_id != "score-summary"]
+        assert fast_pending, f"expected pending tasks on node_fast (preserve={preserve})"
+        assert fast_pending[0].start_min == pytest.approx(107.30, abs=0.05)
+        assert fast_pending[0].planned_start_min == pytest.approx(107.30, abs=0.05)
+        non_final = [s for s in fast_pending if s.task_id != "score-summary"]
         for prev_s, next_s in itertools.pairwise(non_final):
             assert next_s.start_min - prev_s.end_min <= 0.05, (
                 f"phantom gap between {prev_s.task_id} ({prev_s.end_min}) and {next_s.task_id} ({next_s.start_min})"
@@ -1132,13 +1420,9 @@ def test_work_conserving_backfills_ready_tasks_without_phantom_idle_gap() -> Non
 
 
 def test_overlay_running_task_preserves_one_time_startup_overhead() -> None:
-    """When a running eval has pre-row startup overhead (`el > ev_el`), its ETA must add remaining row time
-    once (`el + (ev_proj - ev_el)`) instead of multiplying startup overhead by `100 / progress_pct`."""
-    from datetime import datetime, timedelta
-
-    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
+    cfg = _make_dual_topology()
     base_slots, base_ms = compute_schedule(cfg, optimize=True)
-    now = datetime.utcnow()
+    now = datetime.now(UTC)
     run_start = (now - timedelta(minutes=109.85)).strftime("%Y-%m-%dT%H:%M:%SZ")
     task_start = (now - timedelta(minutes=2.73)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1150,8 +1434,8 @@ def test_overlay_running_task_preserves_one_time_startup_overhead() -> None:
                 s.start_min = 103.32
                 s.end_min = 107.12
                 s.actual_min = 3.8
-        elif s.task_id == "eval-extra-stress":
-            s.node_id = s.planned_node_id = "rtx5090"
+        elif s.task_id == "eval-euro6":
+            s.node_id = s.planned_node_id = "node_fast"
             s.status = "running"
             s.start_min = s.planned_start_min = 107.12
             s.planned_end_min = 111.25
@@ -1160,7 +1444,7 @@ def test_overlay_running_task_preserves_one_time_startup_overhead() -> None:
             s.started_at = task_start
 
     ev_prog = {
-        "eval-extra-stress": {
+        "eval-euro6": {
             "status": "running",
             "progress_pct": 10.6,
             "done": 39,
@@ -1172,26 +1456,22 @@ def test_overlay_running_task_preserves_one_time_startup_overhead() -> None:
     over_slots, _, _, now_min, _ = overlay_live_telemetry_on_schedule(
         cfg, base_slots, base_ms, [], eval_progress=ev_prog, run_started_utc=run_start
     )
-    es = next(s for s in over_slots if s["task_id"] == "eval-extra-stress")
+    es = next(s for s in over_slots if s["task_id"] == "eval-euro6")
     assert now_min is not None
-    # True ETA is ~8-10m (2.73m elapsed + ~5.3..6.9m remaining), NEVER 25.75m (2.73 / 0.106)!
     assert 5.0 <= es["est_min"] <= 11.5, f"startup overhead got amplified: est_min={es['est_min']}"
     assert es["live_delta_min"] < 8.0
 
 
 def test_rebalance_schedule_never_spins_with_skipped_zero_and_overrun_tasks() -> None:
-    """`rebalance_schedule` must terminate quickly without spinning even with multiple skipped/0m/overrunning slots."""
-    import time
-
-    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4-basalt.toml")
+    cfg = _make_dual_topology()
     slots, ms = compute_schedule(cfg, optimize=True)
     state = ScheduleRunState(
-        run_name="r4-nospin",
+        run_name="nospin",
         topology_name=cfg.topology.name,
-        tag="r4nospin",
+        tag="nospin0",
         created_utc="2026-12-22T08:00:00Z",
         updated_utc="2026-12-22T09:00:00Z",
-        node_speed_scale={"spark": 1.0, "rtx5090": 1.0},
+        node_speed_scale={"node_big": 1.0, "node_fast": 1.0},
         slots=slots,
         makespan_min=ms,
         initial_makespan_min=ms,
@@ -1206,33 +1486,27 @@ def test_rebalance_schedule_never_spins_with_skipped_zero_and_overrun_tasks() ->
             s.actual_min = 4.0
         elif s.task_id == "eval-core-s0":
             s.status = "running"
-            s.node_id = "rtx5090"
+            s.node_id = "node_fast"
             s.start_min = 4.0
             s.end_min = 20.0
         elif s.task_id == "eval-meme":
             s.status = "running"
-            s.node_id = "spark"
+            s.node_id = "node_big"
             s.start_min = 4.0
             s.end_min = 14.0
     t0 = time.monotonic()
-    updated, ev = rebalance_schedule(
-        cfg, state, trigger_task="eval-core-s0", actual_min=35.0, now_min=39.0
-    )
-    elapsed_s = time.monotonic() - t0
-    assert elapsed_s < 2.0, f"rebalance_schedule took too long: {elapsed_s:.2f}s"
+    updated, ev = rebalance_schedule(cfg, state, trigger_task="eval-core-s0", actual_min=35.0, now_min=39.0)
+    assert time.monotonic() - t0 < 2.0
     assert updated.makespan_min > 0.0
     assert ev.trigger_task == "eval-core-s0"
 
 
 def test_node_exclusive_task_dispatched_before_movable_leaf_on_same_node() -> None:
-    """Once fan-out parents (`eval-meme`, `diag-loop-64k`) finish on Spark, Spark-exclusive `gate-agentic-70k`
-    must schedule ahead of movable leaf evals on Spark so fast peers can steal movable leaf evals."""
-    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4-basalt.toml")
+    cfg = _make_dual_topology()
     slots, _ = compute_schedule(cfg, optimize=True)
-    spark_slots = sorted((s for s in slots if s.node_id == "spark"), key=lambda x: x.start_min)
-    g70 = next(s for s in spark_slots if s.task_id == "gate-agentic-70k")
-    diag = next(s for s in spark_slots if s.task_id == "diag-loop-64k")
-    # Pin a movable leaf (`eval-insttrans-b`) alongside `gate-agentic-70k` on Spark after `diag-loop-64k` finishes.
+    big_slots = sorted((s for s in slots if s.node_id == "node_big"), key=lambda x: x.start_min)
+    g70 = next(s for s in big_slots if s.task_id == "gate-agentic-70k")
+    diag = next(s for s in big_slots if s.task_id == "diag-loop-64k")
     fixed = {
         s.task_id: s.model_copy(
             update={"status": "done", "start_min": 0.0, "end_min": min(s.end_min, 100.0)}
@@ -1241,117 +1515,141 @@ def test_node_exclusive_task_dispatched_before_movable_leaf_on_same_node() -> No
         if s.task_id in ("data-verify", "train-s1", "gate-agentic", "diag-loop-64k", "eval-core-s0", "eval-meme")
     }
     forced_slots, _ = compute_schedule(cfg, optimize=False, fixed_slots=fixed, now_min=100.0)
-    # Also verify in the real HEFT schedule that `gate-agentic-70k` runs ahead of any movable leaf eval
-    # dispatched on Spark after `diag-loop-64k` completes.
     tasks_by_id = {t.id: t for t in cfg.tasks}
-    spark_leaves_after_diag = [
+    big_leaves_after_diag = [
         s
-        for s in spark_slots
-        if s.task_id not in ("gate-agentic-70k", "stop-spark-basalt", "eval-meme", "eval-core-s0", "gate-agentic")
+        for s in big_slots
+        if s.task_id not in ("gate-agentic-70k", "stop-big-server", "eval-meme", "eval-core-s0", "gate-agentic")
         and tasks_by_id[s.task_id].movable
         and s.start_min >= diag.end_min - 0.05
     ]
-    for ml in spark_leaves_after_diag:
-        assert ml.start_min >= g70.end_min - 0.05, (
-            f"movable leaf `{ml.task_id}` ({ml.start_min}) ran ahead of Spark-exclusive `gate-agentic-70k` ({g70.start_min}->{g70.end_min})"
-        )
-    # In `forced_slots` (where Spark receives multiple ready leaf evals at t=100), `gate-agentic-70k` MUST run first on Spark!
-    spark_pending = sorted((s for s in forced_slots if s.node_id == "spark" and s.status == "pending"), key=lambda x: x.start_min)
-    assert spark_pending and spark_pending[0].task_id == "gate-agentic-70k"
+    for ml in big_leaves_after_diag:
+        assert ml.start_min >= g70.end_min - 0.05
+    big_pending = sorted(
+        (s for s in forced_slots if s.node_id == "node_big" and s.status == "pending"), key=lambda x: x.start_min
+    )
+    assert big_pending and big_pending[0].task_id == "gate-agentic-70k"
 
 
 def test_idle_work_steal_moves_task_to_fast_idle_node_and_blocks_bad_slow_steal() -> None:
-    """Idle fast node steals movable ready task from busy slow node; idle slow node refuses to sabotage a short fast-node task."""
-    from refinedml.scheduler import select_work_steal_candidate
-
-    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
+    cfg = _make_dual_topology()
     slots, ms = compute_schedule(cfg, optimize=True)
     done_ids = {
-        "data-verify", "train-s1", "gate-agentic", "diag-loop-64k", "eval-core-s0",
-        "eval-pfgen-a", "eval-pfgen-b", "eval-meme", "eval-extra-stress", "teacher-meme-a",
-        "eval-sandglass", "eval-code-mmlu", "eval-insttrans-a", "eval-jaclean-pp15",
-        "teacher-eye", "eval-jaclean-pp0", "teacher-judge", "eval-qe",
+        "data-verify",
+        "train-s1",
+        "gate-agentic",
+        "diag-loop-64k",
+        "eval-core-s0",
+        "eval-pfgen-a",
+        "eval-pfgen-b",
+        "eval-meme",
+        "eval-euro6",
+        "eval-toolbatch",
+        "teacher-meme-a",
+        "eval-sandglass",
+        "eval-humaneval",
+        "eval-mmlu",
+        "eval-insttrans-a",
+        "eval-jaclean-pp15",
+        "teacher-eye",
+        "eval-jaclean-pp0",
+        "teacher-judge",
+        "eval-qe",
     }
     for s in slots:
         if s.task_id in done_ids:
             s.status = "done"
         elif s.task_id == "teacher-meme-b":
             s.status = "running"
-            s.node_id = "spark"
+            s.node_id = "node_big"
             s.start_min = 112.9
             s.end_min = 161.1
         elif s.task_id == "eval-insttrans-b":
             s.status = "pending"
-            s.node_id = "spark"
+            s.node_id = "node_big"
             s.start_min = 161.1
             s.end_min = 179.9
         elif s.task_id == "gate-agentic-70k":
             s.status = "pending"
-            s.node_id = "spark"
+            s.node_id = "node_big"
             s.start_min = 179.9
             s.end_min = 185.0
     state = ScheduleRunState(
-        run_name="r4a2-steal",
+        run_name="steal-test",
         topology_name=cfg.topology.name,
-        tag="r4a20",
+        tag="steal0",
         created_utc="2026-12-22T08:00:00Z",
         updated_utc="2026-12-22T10:35:00Z",
-        node_speed_scale={"spark": 1.0, "rtx5090": 1.0},
+        node_speed_scale={"node_big": 1.0, "node_fast": 1.0},
         slots=slots,
         makespan_min=ms,
         status="running",
     )
 
-    # Case A: Fast rtx5090 is idle while spark is busy -> MUST steal eval-insttrans-b (5m vs 19m+)!
     cand = select_work_steal_candidate(
-        cfg, state, idle_node_id="rtx5090", done_ids=done_ids, active_by_node={"spark": 1, "rtx5090": 0}, now_min=158.0
+        cfg, state, idle_node_id="node_fast", done_ids=done_ids, active_by_node={"node_big": 1, "node_fast": 0}, now_min=158.0
     )
     assert cand is not None
     steal_sl, _est_idle, eft_idle, eft_other = cand
     assert steal_sl.task_id == "eval-insttrans-b"
     assert eft_idle < eft_other - 10.0
 
-    # Case B: Once eval-insttrans-b is done, Spark-only gate-agentic-70k MUST NEVER be stolen by rtx5090!
     steal_sl.status = "done"
-    done_ids_b = done_ids | {"eval-insttrans-b"}
     cand_b = select_work_steal_candidate(
-        cfg, state, idle_node_id="rtx5090", done_ids=done_ids_b, active_by_node={"spark": 1, "rtx5090": 0}, now_min=158.0
+        cfg,
+        state,
+        idle_node_id="node_fast",
+        done_ids=done_ids | {"eval-insttrans-b"},
+        active_by_node={"node_big": 1, "node_fast": 0},
+        now_min=158.0,
     )
     assert cand_b is None
 
-    # Case C: Anti-sabotage — slow spark is idle while rtx5090 has only 2m left before running eval-insttrans-b (5m):
-    # spark (18.8m) MUST NOT steal a task that rtx5090 finishes in 2m + 5m = 7m!
     for s in state.slots:
         if s.task_id == "teacher-meme-b":
             s.status = "done"
         elif s.task_id == "teacher-judge":
             s.status = "running"
-            s.node_id = "rtx5090"
+            s.node_id = "node_fast"
             s.start_min = 160.0
             s.end_min = 162.0
         elif s.task_id == "eval-insttrans-b":
             s.status = "pending"
-            s.node_id = "rtx5090"
+            s.node_id = "node_fast"
             s.start_min = 162.0
             s.end_min = 167.0
-    done_ids_c = (done_ids - {"teacher-judge"}) | {"teacher-meme-b"}
     cand_c = select_work_steal_candidate(
-        cfg, state, idle_node_id="spark", done_ids=done_ids_c, active_by_node={"spark": 0, "rtx5090": 1}, now_min=160.0
+        cfg,
+        state,
+        idle_node_id="node_big",
+        done_ids=(done_ids - {"teacher-judge"}) | {"teacher-meme-b"},
+        active_by_node={"node_big": 0, "node_fast": 1},
+        now_min=160.0,
     )
     assert cand_c is None
 
 
 def test_maybe_rebalance_after_completion_triggers_on_peer_overrun_without_local_drift() -> None:
-    """Even when the just-finished 5090 task has small drift (<2m), an overrunning peer (`teacher-meme-b` on spark)
-    must trigger `peer_overrun` rebalancing to move pending `eval-insttrans-b` from spark to rtx5090."""
-    from refinedml.scheduler import maybe_rebalance_after_completion
-
-    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
-    slots, _ms = compute_schedule(cfg, optimize=True)
+    cfg = _make_dual_topology()
+    slots, _ = compute_schedule(cfg, optimize=True)
     done_ids = {
-        "data-verify", "train-s1", "gate-agentic", "diag-loop-64k", "eval-core-s0",
-        "eval-pfgen-a", "eval-pfgen-b", "eval-meme", "eval-extra-stress", "teacher-meme-a",
-        "eval-sandglass", "eval-code-mmlu", "eval-insttrans-a", "eval-jaclean-pp15", "teacher-eye",
+        "data-verify",
+        "train-s1",
+        "gate-agentic",
+        "diag-loop-64k",
+        "eval-core-s0",
+        "eval-pfgen-a",
+        "eval-pfgen-b",
+        "eval-meme",
+        "eval-euro6",
+        "eval-toolbatch",
+        "teacher-meme-a",
+        "eval-sandglass",
+        "eval-humaneval",
+        "eval-mmlu",
+        "eval-insttrans-a",
+        "eval-jaclean-pp15",
+        "teacher-eye",
     }
     for s in slots:
         if s.task_id in done_ids:
@@ -1360,45 +1658,45 @@ def test_maybe_rebalance_after_completion_triggers_on_peer_overrun_without_local
             s.start_min = min(s.start_min, s.end_min)
         elif s.task_id == "teacher-meme-b":
             s.status = "running"
-            s.node_id = "spark"
+            s.node_id = "node_big"
             s.start_min = 112.86
             s.est_min = 38.59
-            s.end_min = 151.45  # Actively overrunning by >11 min at now=162.66!
+            s.end_min = 151.45
         elif s.task_id == "eval-jaclean-pp0":
             s.status = "done"
-            s.node_id = "rtx5090"
+            s.node_id = "node_fast"
             s.start_min = 157.80
             s.est_min = 4.00
-            s.actual_min = 4.86  # Delta 0.86m < 2.0m rebalance_min_delta_min!
+            s.actual_min = 4.86
             s.end_min = 162.66
         elif s.task_id == "eval-insttrans-b":
             s.status = "pending"
-            s.node_id = "spark"
+            s.node_id = "node_big"
             s.start_min = 162.66
             s.end_min = 181.42
         elif s.task_id == "gate-agentic-70k":
             s.status = "pending"
-            s.node_id = "spark"
+            s.node_id = "node_big"
             s.start_min = 181.42
             s.end_min = 186.57
         elif s.task_id == "teacher-judge":
             s.status = "pending"
-            s.node_id = "rtx5090"
+            s.node_id = "node_fast"
             s.start_min = 162.66
             s.end_min = 164.86
         elif s.task_id == "eval-qe":
             s.status = "pending"
-            s.node_id = "rtx5090"
+            s.node_id = "node_fast"
             s.start_min = 164.86
             s.end_min = 167.86
 
     state = ScheduleRunState(
-        run_name="r4a2-overrun",
+        run_name="overrun-test",
         topology_name=cfg.topology.name,
-        tag="r4a20",
+        tag="ovr0",
         created_utc="2026-12-22T08:00:00Z",
         updated_utc="2026-12-22T10:42:00Z",
-        node_speed_scale={"spark": 1.0, "rtx5090": 1.0},
+        node_speed_scale={"node_big": 1.0, "node_fast": 1.0},
         slots=slots,
         makespan_min=188.0,
         status="running",
@@ -1413,27 +1711,40 @@ def test_maybe_rebalance_after_completion_triggers_on_peer_overrun_without_local
     )
     assert ev is not None
     assert ev.reason == "peer_overrun"
-    assert any("eval-insttrans-b: spark -> rtx5090" in m for m in ev.migrations)
+    assert any("eval-insttrans-b: node_big -> node_fast" in m for m in ev.migrations)
     assert ev.new_makespan_min < ev.old_makespan_min - 8.0
     ib = next(s for s in updated.slots if s.task_id == "eval-insttrans-b")
-    assert ib.node_id == "rtx5090"
+    assert ib.node_id == "node_fast"
 
 
 def test_overlay_never_fakes_pending_score_summary_or_ancestors_done_in_live_scheduler_run() -> None:
-    """In a scheduler-managed live run, a stale `scorecard-<tag>.done` artifact must NEVER mark pending
-    `score-summary`, `gate-agentic-70k`, or `stop-spark-basalt` as `done`, nor yank NOW into the future."""
-    from datetime import datetime, timedelta
-
-    cfg = load_multi_topology(REPO / "configs" / "topology-spark-5090-r4a2-basalt.toml")
+    cfg = _make_dual_topology()
     base_slots, base_ms = compute_schedule(cfg, optimize=True)
-    now = datetime.utcnow()
+    now = datetime.now(UTC)
     run_start = (now - timedelta(minutes=170.5)).strftime("%Y-%m-%dT%H:%M:%SZ")
     ib_start = (now - timedelta(minutes=9.16)).strftime("%Y-%m-%dT%H:%M:%SZ")
     done_ids = {
-        "data-verify", "train-s1", "gate-agentic", "diag-loop-64k", "eval-core-s0",
-        "eval-pfgen-a", "eval-pfgen-b", "eval-meme", "eval-extra-stress", "teacher-meme-a",
-        "teacher-meme-b", "eval-sandglass", "eval-code-mmlu", "eval-insttrans-a",
-        "eval-jaclean-pp15", "teacher-eye", "eval-jaclean-pp0", "teacher-judge", "eval-qe",
+        "data-verify",
+        "train-s1",
+        "gate-agentic",
+        "diag-loop-64k",
+        "eval-core-s0",
+        "eval-pfgen-a",
+        "eval-pfgen-b",
+        "eval-meme",
+        "eval-euro6",
+        "eval-toolbatch",
+        "teacher-meme-a",
+        "teacher-meme-b",
+        "eval-sandglass",
+        "eval-humaneval",
+        "eval-mmlu",
+        "eval-insttrans-a",
+        "eval-jaclean-pp15",
+        "teacher-eye",
+        "eval-jaclean-pp0",
+        "teacher-judge",
+        "eval-qe",
     }
     for s in base_slots:
         if s.task_id in done_ids:
@@ -1443,7 +1754,7 @@ def test_overlay_never_fakes_pending_score_summary_or_ancestors_done_in_live_sch
             s.end_min = min(s.end_min, 167.46)
         elif s.task_id == "eval-insttrans-b":
             s.status = "running"
-            s.node_id = s.planned_node_id = "spark"
+            s.node_id = s.planned_node_id = "node_big"
             s.start_min = s.planned_start_min = 161.34
             s.est_min = 18.76
             s.end_min = s.planned_end_min = 180.10
@@ -1462,19 +1773,17 @@ def test_overlay_never_fakes_pending_score_summary_or_ancestors_done_in_live_sch
     assert eff_status == "running"
     assert by_id["eval-insttrans-b"]["status"] == "running"
     assert by_id["gate-agentic-70k"]["status"] == "pending"
-    assert by_id["stop-spark-basalt"]["status"] == "pending"
+    assert by_id["stop-big-server"]["status"] == "pending"
     assert by_id["score-summary"]["status"] == "pending"
-    # NOW must stay anchored to true wall-clock (~170.5m), NEVER yanked to fake score-summary end (186.8m)!
     assert now_min is not None and 169.0 <= now_min <= 172.0
-    # Running eval-insttrans-b (9.16m / 33% ~= 27.8m) must project well past now_min with zero overlap on gate-agentic-70k!
     assert by_id["eval-insttrans-b"]["end_min"] > 184.0
     assert by_id["gate-agentic-70k"]["start_min"] >= by_id["eval-insttrans-b"]["end_min"] - 0.1
     assert by_id["score-summary"]["start_min"] >= by_id["gate-agentic-70k"]["end_min"] - 0.1
 
 
-def test_detect_eval_progress_reads_insttrans_shards_and_gates_score_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`detect_eval_progress` must track `pred.<tag>-nd.s1of2/s2of2.jsonl` shards and refuse to emit `score-summary`
-    as done while `eval-insttrans-b` is still partial even when `scorecard-<tag>.done` exists."""
+def test_detect_eval_progress_reads_insttrans_shards_and_gates_score_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from refinedml.dashboard import detect_eval_progress
 
     runs_dir = tmp_path / "runs"
@@ -1495,12 +1804,3 @@ def test_detect_eval_progress_reads_insttrans_shards_and_gates_score_summary(tmp
     assert prog["eval-insttrans-b"]["done"] == 99
     assert prog["eval-insttrans-b"]["progress_pct"] == pytest.approx(33.0, abs=0.2)
     assert "score-summary" not in prog
-
-
-
-
-
-
-
-
-

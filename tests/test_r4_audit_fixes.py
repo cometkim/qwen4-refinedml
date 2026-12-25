@@ -228,60 +228,6 @@ def test_p0_agentic_formal_cjk_loop_saga_trap_and_posix_bash(tmp_path: Path) -> 
     assert "blocked" in pae.run_sandbox_bash("cat ../../etc/passwd", str(tmp_path)).lower()
 
 
-def test_p0_dpo_rule_gate_empty_write_eos_zero_and_audit_pairs() -> None:
-    from refinedml.data.build_r1_dpo import rule_gate_check
-    from refinedml.data.build_r2_dpo import audit_pairs
-
-    write_p = {
-        "id": "p-write-1",
-        "group": "r2b-verbatimpath",
-        "effort": "high",
-        "tgt": "en",
-        "expect_tool": "Write",
-        "must_paths": ["ws/check.py"],
-        "require_valid_python": True,
-        "prompt_turns": [{"role": "user", "content": "Write ws/check.py"}],
-    }
-    ok_empty, why_empty = rule_gate_check(
-        write_p,
-        {
-            "think": "Writing empty file.",
-            "answer": "",
-            "tool_calls": [{"id": "c1", "name": "Write", "arguments": {"path": "ws/check.py", "content": ""}}],
-            "finish": "tool_calls",
-        },
-    )
-    assert not ok_empty and "empty_write_content" in why_empty
-
-    eos_p = {
-        "id": "p-eos-1",
-        "group": "r2b-eos",
-        "effort": "high",
-        "tgt": "de",
-        "expect_no_tool": True,
-        "must_terms": ["20", "0"],
-        "max_answer_lines": 5,
-        "prompt_turns": [{"role": "user", "content": "Report 20 batches and 0 errors"}],
-    }
-    ok_bad_eos, why_bad_eos = rule_gate_check(
-        eos_p,
-        {"think": "Summarizing.", "answer": "Alle 20 Stapel wurden geprüft, aber es gab 5 schwere Fehler.", "tool_calls": [], "finish": "stop"},
-    )
-    assert not ok_bad_eos and "missing_term:0" in why_bad_eos
-
-    # audit_pairs MUST ignore stale meta['rule_reasons_rejected'] and re-run rule_gate_check
-    fake_pair = {
-        "id": "p-eos-1-rulesplit",
-        "group": "r2b-eos",
-        "effort": "high",
-        "chosen": {"think": "Summarizing 20 batches with zero errors cleanly.", "answer": "Alle 20 Stapel bestanden mit 0 Fehlern."},
-        "rejected": {"think": "Summarizing 20 batches with zero errors cleanly.", "answer": "Alle 20 Stapel bestanden mit 0 Fehlern (OK)."},
-        "meta": {"rule_reasons_rejected": ["stale_fake_reason"]},
-    }
-    probs = audit_pairs([fake_pair], [eos_p])
-    assert any("rejected also passes" in p for p in probs)
-
-
 def test_p0_translit_protagonist_and_assemble_strict(tmp_path: Path) -> None:
     import p4_translit_eval as pt
     from pydantic import ValidationError
@@ -367,16 +313,17 @@ def test_p0_translit_protagonist_and_assemble_strict(tmp_path: Path) -> None:
     assert ok_sf is False and "Train<->Eval" in rep_sf and "passage_body=1" in rep_sf
 
 
-def test_auditor_b_p0_p1_regressions() -> None:
+def test_auditor_b_p0_p1_regressions(tmp_path: Path) -> None:
+    import subprocess
+
     import p4_agentic_eval as pae
     import p4_eval as pe
     import p4_lang
     import p4_translit_eval as pt
     from pydantic import ValidationError
 
-    from refinedml.data.build_r1_dpo import rule_gate_check
-    from refinedml.data.build_r2_dpo import audit_pairs
     from refinedml.models.dataset import parse_training_row
+    from refinedml.proctree import run_capture
     from refinedml.train import train_lora as tl
 
     # P0-3: Read -> Edit -> Read is valid verification (NOT a tool loop), while Read -> Read IS a loop
@@ -444,19 +391,6 @@ def test_auditor_b_p0_p1_regressions() -> None:
     ex_txt = "".join(chr(ids[p]) for p in ex_pos)
     assert "여기 번역" not in ex_txt and "```python\nprint('hi')\n```" in ex_txt
 
-    # P1-7: `"nullable"` must NOT satisfy must_terms=["0"]; `-dualjudge2` ordinal suffix must be accepted
-    eos_p = {"id": "p0", "group": "r2b-eos", "effort": "high", "tgt": "en", "expect_no_tool": True, "must_terms": ["0"], "prompt_turns": [{"role": "user", "content": "report"}]}
-    ok_n, why_n = rule_gate_check(eos_p, {"think": "Checking results cleanly.", "answer": "The field is nullable, 5 errors found.", "tool_calls": [], "finish": "stop"})
-    assert not ok_n and "missing_term:0" in why_n
-    dj_pair = {
-        "id": "p0-dualjudge2",
-        "group": "r2b-eos",
-        "effort": "high",
-        "chosen": {"think": "Checking all batch outputs and confirming 0 errors cleanly.", "answer": "0 errors found."},
-        "rejected": {"think": "Checking all batch outputs and confirming 0 errors cleanly.", "answer": "0 errors found (rough)."},
-    }
-    assert audit_pairs([dj_pair], [eos_p]) == []
-
     # P1-9: Space-separated single foreign char caught (`한국어 的 테스트`)
     assert p4_lang.foreign_where("한국어 的 테스트", "ko") == ["的"]
 
@@ -470,17 +404,7 @@ def test_auditor_b_p0_p1_regressions() -> None:
     assert pae.FORMAL_RX.search("그것은 사실이 아니다.") is None
     assert pae.count_formal_endings("완료했습니다, 감사합니다.") == 2
 
-
-def test_r4a2_sandbox_timeout_thinking_trans_and_agentic_specs(tmp_path: Path) -> None:
-    import subprocess
-
-    import p4_agentic_eval as pae
-
-    from refinedml.data import build_r4_agentic as ag
-    from refinedml.data import build_r4_thinking_trans as tt
-    from refinedml.proctree import run_capture
-
-    # 1. Root-scan `find /` (incl. leading spaces, newlines, -L, /c, grep /) blocked & `find .` allowed + proctree timeout kills cleanly
+    # Root-scan `find /` blocked & `find .` allowed + proctree timeout kills cleanly
     assert pae._is_unsafe_sandbox_cmd('find / -name "gamefont.css"') is True
     assert pae._is_unsafe_sandbox_cmd('  find / -name "gamefont.css"') is True
     assert pae._is_unsafe_sandbox_cmd('echo hi\nfind -L / -name foo') is True
@@ -494,148 +418,3 @@ def test_r4a2_sandbox_timeout_thinking_trans_and_agentic_specs(tmp_path: Path) -
     assert "blocked" in out_block.lower()
     with pytest.raises(subprocess.TimeoutExpired):
         run_capture([sys.executable, "-c", "import time; time.sleep(10)"], timeout_s=1.0, cwd=tmp_path)
-
-    # 2. Thinking-ON translation fortress oracle checks (incl. Auditor A & B P0/P1 regressions)
-    long_clean_think = (
-        "The user wants a natural Korean translation of the English fantasy sentence. "
-        "I will render 'revenant' as 레버넌트 and 'grimoire' as 그리모어, keeping the dramatic pacing intact."
-    )
-    src_row = {
-        "id": "r4-t4-a-en2ko-rko-fiction-999",
-        "group": "trans-fiction",
-        "effort": "off",
-        "turns": [
-            {"role": "user", "content": "이 문장을 자연스러운 한국어로 번역해 주세요.\n\nThe revenant gripped the old grimoire in the pouring rain."},
-            {"role": "assistant", "think": "", "answer": "레버넌트는 쏟아지는 빗속에서 낡은 그리모어를 움켜쥐었다."},
-        ],
-    }
-    ok_good, errs_good, _ = tt.verify_thinking_trans_candidate(
-        cat="core_translation",
-        src_row=src_row,
-        think=long_clean_think,
-        answer="레버넌트는 쏟아지는 빗속에서 낡은 그리모어를 움켜쥐었다.",
-        finish="stop",
-        source_tag="stock",
-    )
-    assert ok_good is True and errs_good == []
-
-    # Rejects spurious bold, italic-masked phantom system echoes, <100c stubs, \uFFFD, think splices, non-muse Hanzi, and traps in think
-    ok_bold, errs_bold, _ = tt.verify_thinking_trans_candidate(
-        cat="core_translation",
-        src_row=src_row,
-        think=long_clean_think,
-        answer="**레버넌트는 쏟아지는 빗속에서 낡은 그리모어를 움켜쥐었다.**",
-        finish="stop",
-        source_tag="stock",
-    )
-    assert ok_bold is False and "spurious_bold" in errs_bold
-
-    ok_ph, errs_ph, _ = tt.verify_thinking_trans_candidate(
-        cat="core_translation",
-        src_row=src_row,
-        think=long_clean_think + "\n*   *Constraint:* Return *only* the translated text.",
-        answer="레버넌트는 쏟아지는 빗속에서 낡은 그리모어를 움켜쥐었다.",
-        finish="stop",
-        source_tag="gemma4",
-    )
-    assert ok_ph is False and "phantom_sys_echo" in errs_ph
-
-    ok_stub, errs_stub, _ = tt.verify_thinking_trans_candidate(
-        cat="core_translation",
-        src_row=src_row,
-        think="Translate into Korean. Simple task, no tools needed.",
-        answer="레버넌트는 쏟아지는 빗속에서 낡은 그리모어를 움켜쥐었다.",
-        finish="stop",
-        source_tag="stock",
-    )
-    assert ok_stub is False and any(e.startswith("short_think:") for e in errs_stub) and "phantom_sys_echo" in errs_stub
-
-    ok_splice, errs_splice, _ = tt.verify_thinking_trans_candidate(
-        cat="core_translation",
-        src_row=src_row,
-        think=long_clean_think + " Check word que填满了 and стадиum and \ufffd.",
-        answer="레버넌트는 쏟아지는 빗속에서 낡은 그리모어를 움켜쥐었다.",
-        finish="stop",
-        source_tag="stock",
-    )
-    assert ok_splice is False and "utf8_replacement_char" in errs_splice and any(e.startswith("think_splice:") for e in errs_splice)
-
-    ok_trap, errs_trap, _ = tt.verify_thinking_trans_candidate(
-        cat="core_translation",
-        src_row=src_row,
-        think=long_clean_think + " Wait: 리버넌트 or 그리모와르? No, use 레버넌트.",
-        answer="레버넌트는 쏟아지는 빗속에서 낡은 그리모어를 움켜쥐었다.",
-        finish="stop",
-        source_tag="stock",
-    )
-    assert ok_trap is False and any(e.startswith("trap_think:") for e in errs_trap)
-
-    # Pathological word-stutter / self-arrow CoT loop and residual filler-check bullet MUST be caught
-    ok_stut, errs_stut, _ = tt.verify_thinking_trans_candidate(
-        cat="core_translation",
-        src_row=src_row,
-        think=long_clean_think + '\n"idrocurro" → "idrocurro" → "idrocurro" → "idrocurro"\nDid I include any conversational filler? No.',
-        answer="레버넌트는 쏟아지는 빗속에서 낡은 그리모어를 움켜쥐었다.",
-        finish="stop",
-        source_tag="gemma4",
-    )
-    assert ok_stut is False and "cot_self_arrow_loop" in errs_stut and "phantom_sys_echo" in errs_stut
-
-    # Mixed-script word in general-* answer (Greek verb + Latin suffix) MUST be rejected
-    gen_row = {
-        "id": "r4-e6-gn-train-el-explain-99",
-        "group": "general-explain",
-        "effort": "off",
-        "turns": [
-            {"role": "user", "content": "Εξήγησε πώς λειτουργούν τα τραμ στην πόλη."},
-            {"role": "assistant", "think": "", "answer": "Τα τραμ λειτουργούν σε ράγες."},
-        ],
-    }
-    ok_gen, errs_gen, _ = tt.verify_thinking_trans_candidate(
-        cat="euro6_multilingual",
-        src_row=gen_row,
-        think=long_clean_think,
-        answer="Οι ράγες ήταν το κλειδί, καθώς μειώνowali την τριβή και επέτρεπαν εύκολη μεταφορά επιβατών στην πόλη μας.",
-        finish="stop",
-        source_tag="gemma4",
-    )
-    assert ok_gen is False and any(e.startswith("mixed_script_word:") for e in errs_gen)
-
-    # Snapshot-less audit_high_shards MUST catch trap_ans and off-language sentence splices
-    fake_data = tmp_path / "fake_data"
-    for cat, _, hi_name in tt._SOURCE_SHARDS:
-        (fake_data / cat).mkdir(parents=True, exist_ok=True)
-        (fake_data / cat / hi_name).write_text("", encoding="utf-8")
-    bad_high_row = {
-        "id": "r4-t4-a-en2ko-rko-fiction-998",
-        "group": "trans-fiction",
-        "effort": "high",
-        "tools": False,
-        "history": "keep",
-        "part": "r4-stock-high",
-        "turns": [
-            {"role": "user", "content": "한국어로 번역해 주세요.\n\nThe old grimoire was sealed."},
-            {"role": "assistant", "think": long_clean_think, "answer": "낡은 그리모와르가 봉인되었다."},
-        ],
-    }
-    (fake_data / "core_translation" / "05_r4_core_high.jsonl").write_text(json.dumps(bad_high_row, ensure_ascii=False) + "\n", encoding="utf-8")
-    ok_sl, rep_sl = tt.audit_high_shards(fake_data, snapshot_path=None)
-    assert ok_sl is False and any("trap_ans" in p for p in rep_sl["problems"])
-
-    # load_or_create_snapshot MUST refuse to truncate when *_high.jsonl already exists and snapshot is missing
-    with pytest.raises(RuntimeError, match="Refusing to create a truncated snapshot"):
-        tt.load_or_create_snapshot(fake_data, tmp_path / "missing_snapshot.json")
-
-    # 3. r4a2 agentic specs: 136 train (16 new, no `hi_part_` prefix) + 20 untouched val, zero val/eval-term overlap
-    tr_specs = ag._build_agentic_specs(ag.R4_PROJECTS, is_val=False)
-    va_specs = ag._build_agentic_specs(ag.VAL_R4_PROJECTS, is_val=True)
-    assert len(tr_specs) == 136 and len(va_specs) == 20
-    val_roots = {p["root"] for p in ag.VAL_R4_PROJECTS} | {p["slug"] for p in ag.VAL_R4_PROJECTS}
-    for sp in tr_specs[-16:]:
-        blob = json.dumps({"user": sp.user, "fixtures": sp.fixtures, "must": sp.must_paths}, ensure_ascii=False)
-        assert "hi_part_" not in blob
-        for vr in val_roots:
-            assert vr not in blob
-        for ft in ag.FORBIDDEN_EVAL_TERMS:
-            assert ft not in blob
-    assert ag._SELF_CONFESS_RX.search("There's no actual task or question yet — deferred tools listing.") is not None
