@@ -407,7 +407,7 @@ def run(
                 rc |= _run_script("p4_ibench_score.py", mj_args, env_extra)
             elif s in ("metricx", "metricx-trans", "metricx-ldoc"):
                 t_args = [t.strip() for t in tag_list.split(",") if t.strip()]
-                qe_args = [*t_args, "--device", "cpu"]
+                qe_args = [",".join(t_args), "--device", "cpu"]
                 if s == "metricx-trans":
                     qe_args += ["--kinds", "trans,instr"]
                 elif s == "metricx-ldoc":
