@@ -351,17 +351,18 @@ def _sample_wiki_passages(
 
     def extract_clean_passages(pq_path: Path, need: int, src_lang: str) -> list[tuple[str, str]]:
         pf = pq.ParquetFile(pq_path)
-        n_groups = pf.num_row_groups
-        rg_order = list(range(n_groups))
-        rng.shuffle(rg_order)
         found: list[tuple[str, str]] = []
         seen_titles: set[str] = set()
-        for rg in rg_order:
+        min_ch = 1100 if src_lang in ("ja", "zh", "ko", "th") else 1800
+        max_ch = 2400 if src_lang in ("ja", "zh", "ko", "th") else 3800
+        skip_batches = rng.randint(0, max(0, min(8, (pf.metadata.num_rows // 256) - 2)))
+        for b_idx, batch in enumerate(pf.iter_batches(batch_size=256, columns=["title", "text"])):
+            if b_idx < skip_batches:
+                continue
             if len(found) >= need:
                 break
-            tbl = pf.read_row_group(rg, columns=["title", "text"])
-            titles = tbl["title"].to_pylist()
-            texts = tbl["text"].to_pylist()
+            titles = batch.column("title").to_pylist()
+            texts = batch.column("text").to_pylist()
             idxs = list(range(len(texts)))
             rng.shuffle(idxs)
             for i in idxs:
@@ -371,7 +372,6 @@ def _sample_wiki_passages(
                 raw = str(texts[i] or "").strip()
                 if not title or title in seen_titles or len(raw) < 1600:
                     continue
-                # Extract 3-6 clean narrative paragraphs without wiki tables/references/stub lists
                 paras = [
                     p.strip()
                     for p in re.split(r"\n{2,}", raw)
@@ -383,8 +383,6 @@ def _sample_wiki_passages(
                     continue
                 chosen: list[str] = []
                 total_ch = 0
-                min_ch = 1100 if src_lang in ("ja", "zh", "ko", "th") else 1800
-                max_ch = 2400 if src_lang in ("ja", "zh", "ko", "th") else 3800
                 for p in paras:
                     if total_ch + len(p) > max_ch and len(chosen) >= 3:
                         break
@@ -465,13 +463,22 @@ def draft_t2_ldoc(
     cg = ContaminationGuard.load_all(eval_dir=resolve_path(eval_dir), val_dir=resolve_path(val_dir))
 
     per_lang = {lang: (en_count if lang == "en" else per_lang_default) for lang in ALL_22_LANGS}
-    jobs = _sample_wiki_passages(wiki_root, per_lang=per_lang, cg=cg, seed=seed)
+    jobs_cache = out_path.with_suffix(".jobs.json")
+    if jobs_cache.is_file():
+        jobs = json.loads(jobs_cache.read_text(encoding="utf-8"))
+    else:
+        t_s = time.time()
+        jobs = _sample_wiki_passages(wiki_root, per_lang=per_lang, cg=cg, seed=seed)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        jobs_cache.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
+        print(f"[draft-t2-ldoc] Sampled & cached {len(jobs)} wiki passages in {time.time() - t_s:.1f}s -> {jobs_cache}", flush=True)
     existing = _read_jsonl(out_path)
     done_ids = {r["id"] for r in existing}
     todo = [j for j in jobs if f"r6-t2-ldoc-{j['src']}2{j['tgt']}-{j['idx']:04d}" not in done_ids]
-    typer.echo(
-        f"[draft-t2-ldoc] Sampled {len(jobs)} clean wiki passages ({len(existing)} already drafted, {len(todo)} todo) "
-        f"via {teacher_model} @ {teacher_api} (workers={workers})"
+    print(
+        f"[draft-t2-ldoc] {len(jobs)} total passages ({len(existing)} already drafted, {len(todo)} todo) "
+        f"via {teacher_model} @ {teacher_api} (workers={workers})",
+        flush=True,
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -614,11 +621,11 @@ def draft_t2_ldoc(
                     stats["ok"] += 1
             if k % 25 == 0 or k == len(todo):
                 el = time.time() - t0
-                typer.echo(
+                print(
                     f"[draft-t2-ldoc] {k}/{len(todo)} ({written} kept, {el/60:.1f}m) | top_stats={dict(stats.most_common(6))}",
                     flush=True,
                 )
-    typer.echo(f"[draft-t2-ldoc] DONE: +{written} new rows (total={len(existing) + written}) -> {out_path}")
+    print(f"[draft-t2-ldoc] DONE: +{written} new rows (total={len(existing) + written}) -> {out_path}", flush=True)
 
 
 @app.command("build-t2")
