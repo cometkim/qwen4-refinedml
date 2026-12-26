@@ -18,6 +18,7 @@ Subcommands:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import os
@@ -1542,14 +1543,9 @@ def _abort_active_runs(
         killed.append(tid)
         if ssh_host and remote_pid_file:
             kill_cmd = (
-                f"if [ -f {remote_pid_file} ]; then "
-                f"p=$(cat {remote_pid_file}); "
-                f"kill -TERM -$p $p 2>/dev/null || true; "
-                f"pkill -TERM -P $p 2>/dev/null || true; "
-                f"sleep 0.5; "
-                f"kill -KILL -$p $p 2>/dev/null || true; "
-                f"pkill -KILL -P $p 2>/dev/null || true; "
-                f"rm -f {remote_pid_file}; fi"
+                f"bash -c 'if [ -f {remote_pid_file} ]; then "
+                f"kt() {{ for c in $(pgrep -P \"$1\" 2>/dev/null); do kt \"$c\"; done; kill -\"$2\" \"$1\" 2>/dev/null || true; }}; "
+                f"p=$(cat {remote_pid_file}); kt \"$p\" TERM; sleep 0.5; kt \"$p\" KILL; rm -f {remote_pid_file}; fi'"
             )
             with contextlib.suppress(Exception):
                 run_capture([ssh_bin, "-o", "BatchMode=yes", ssh_host, kill_cmd], timeout_s=10.0)
@@ -1591,17 +1587,13 @@ def _run_on_node(
         )
         safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{run_name}_{task_id}_{os.getpid()}")
         remote_pid_file = f"/tmp/rml_task_{safe_tag}.pid"
-        q_inner = inner_sh.replace("'", "'\"'\"'")
-        wrapped = (
-            f"echo $$ > {remote_pid_file}; "
-            f"trap 'rm -f {remote_pid_file}' EXIT; "
-            f"{q_inner}"
+        script_body = (
+            f"echo $$ > {remote_pid_file}\n"
+            f'trap "rm -f {remote_pid_file}" EXIT\n'
+            f"{inner_sh}\n"
         )
-        remote_cmd = (
-            f"if command -v setsid >/dev/null 2>&1; then "
-            f"setsid bash -c '{wrapped}'; "
-            f"else bash -c '{wrapped}'; fi"
-        )
+        b64 = base64.b64encode(script_body.encode("utf-8")).decode("ascii")
+        remote_cmd = f"printf '%s' '{b64}' | base64 -d | bash"
         popen_kwargs: dict[str, Any] = {"creationflags": no_win} if os.name == "nt" else {"start_new_session": True}
         proc = subprocess.Popen([resolve_ssh_bin(), ssh_host, remote_cmd], **popen_kwargs)
     else:
