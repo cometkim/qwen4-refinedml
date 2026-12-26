@@ -83,6 +83,15 @@ def load_model(device):
             return self.lm_head(out)[:, 0, SCORE_TOKEN].clamp(0, 25)
 
     config = m.MT5Config.from_pretrained(MODEL)
+    # transformers 5.x silently forces MT5Config.tie_word_embeddings=True even when the checkpoint's config.json
+    # explicitly sets `"tie_word_embeddings": false` (as google/metricx-24-hybrid-*-v2p6 does), which wrongly
+    # rescales decoder outputs by d_model**-0.5 (1/32 for Large) and collapses the 0..25 MQM scale to ~0..0.78.
+    cfg_json_path = os.path.join(MODEL, "config.json")
+    if os.path.isfile(cfg_json_path):
+        with open(cfg_json_path, encoding="utf-8") as cfh:
+            raw_cfg = json.load(cfh)
+        if "tie_word_embeddings" in raw_cfg:
+            config.tie_word_embeddings = bool(raw_cfg["tie_word_embeddings"])
     state = torch.load(os.path.join(MODEL, "pytorch_model.bin"), map_location="cpu", weights_only=True)
     if not isinstance(state, dict) or not all(hasattr(v, "shape") for v in state.values()):
         raise SystemExit("the weights are not a plain state dictionary: not loaded")
@@ -101,10 +110,10 @@ def load_model(device):
     return model, tokenizer
 
 
-def score_pairs(pairs, device, batch):
+def score_pairs(pairs, device, batch, loaded=None):
     """pairs: [(source, hypothesis)] -> their scores, in order"""
     import torch
-    model, tok = load_model(device)
+    model, tok = loaded if loaded is not None else load_model(device)
     enc = []
     for src, hyp in pairs:
         ids = tok("source: " + src + " candidate: " + hyp, max_length=MAX_INPUT, truncation=True)["input_ids"]
@@ -159,6 +168,7 @@ def main():
     old = [json.loads(l) for l in open(a.out, encoding="utf-8") if l.strip()] if os.path.isfile(a.out) else []
     have = {(r["tag"], r["id"]) for r in old if r["kind"] in kinds}
     rows = []
+    loaded = None
     t0 = time.time()
     for tag in ([] if a.summary_only else tags):
         if tag not in runs:
@@ -192,7 +202,9 @@ def main():
             mine.append((i, task, source, said))
         if a.limit:
             mine = sorted(mine, key=lambda x: len(x[2]) + len(x[3]))[:a.limit]
-        scores = score_pairs([(s, h) for _, _, s, h in mine], device, a.batch) if mine else []
+        if mine and loaded is None:
+            loaded = load_model(device)
+        scores = score_pairs([(s, h) for _, _, s, h in mine], device, a.batch, loaded=loaded) if mine else []
         for (i, task, _, _), s in zip(mine, scores):
             rows.append({"tag": tag, "id": i, "kind": task["kind"], "src": task.get("src"), "tgt": task["tgt"], "score": s})
         print("%s: %d pairs scored in %.0f s on %s%s" % (tag, len(mine), time.time() - t0, device, "" if mine or tag not in runs else " (every one of them was scored before: --again scores them again)"))

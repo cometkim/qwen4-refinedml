@@ -564,6 +564,19 @@ def test_p4_qe_mt5_regression_ties_shared_embeddings(tmp_path: Path, monkeypatch
     assert loaded.decoder.embed_tokens.weight is loaded.shared.weight
     assert torch.allclose(loaded.encoder.embed_tokens.weight, torch.full_like(loaded.shared.weight, 3.25))
 
+    # Also guard against transformers 5 silently forcing tie_word_embeddings=True when config.json sets it to false
+    # (which divides MetricX-24 MQM scores by sqrt(d_model) = 32 on Large!).
+    import json
+
+    cfg_path = model_dir / "config.json"
+    raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw_cfg["tie_word_embeddings"] = False
+    cfg_path.write_text(json.dumps(raw_cfg), encoding="utf-8")
+    loaded_untied, _ = p4_qe.load_model("cpu")
+    assert loaded_untied.config.tie_word_embeddings is False
+    assert loaded_untied.encoder.embed_tokens.weight is loaded_untied.shared.weight
+    assert loaded_untied.decoder.embed_tokens.weight is loaded_untied.shared.weight
+
 
 def test_remote_merge_tagged_script_merges_multiple_tags(tmp_path: Path) -> None:
     """P0-2 guard: _remote_merge_tagged_script must merge multiple tags (e.g., [tag, stock]) with (tag, id) dedup."""
