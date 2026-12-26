@@ -124,12 +124,17 @@ def int8_experts_forward(self, hidden_states, top_k_index, top_k_weights):
     """the experts forward of transformers: with bf16 weights on CUDA (training), runs zero-sync Triton grouped GEMM
     on Blackwell SM120/SM121 (or torch._grouped_mm elsewhere) over the sorted live token-expert rows; otherwise falls
     back to the padded bmm slab.  Precomputed `live_rows` (1-D int64 indices set once per pass in loss_of) eliminates
-    per-layer `aten::nonzero` host synchronizations."""
+    per-layer `aten::nonzero` host synchronizations.  Expert outputs are unsorted via `argsort(order)` and reduced in
+    FP32 along dim=1 (zero CUDA BF16 atomicAdd non-determinism across the 40 MoE layers)."""
     from refinedml.train.triton_kernels import TritonFrozenGroupedMM, should_use_triton_grouped_mm
 
     n, k = hidden_states.shape[0], top_k_index.shape[-1]
     experts = (self.gate_up_q if hasattr(self, "gate_up_q") else self.gate_up_w).shape[0]
     live_rows = getattr(self, "live_rows", None)
+    if live_rows is None:
+        pad = getattr(self, "pad_rows", None)  # legacy fallback when live_rows is not precomputed
+        if pad is not None:
+            live_rows = (~pad).nonzero(as_tuple=False).squeeze(-1)
     if live_rows is not None:
         if live_rows.numel() == 0:
             return torch.zeros_like(hidden_states)
@@ -139,18 +144,13 @@ def int8_experts_forward(self, hidden_states, top_k_index, top_k_weights):
         order = torch.argsort(idx_use.reshape(-1), stable=True)
         e = idx_use.reshape(-1)[order].long()
         t = live_rows[torch.arange(n_live, device=e.device).repeat_interleave(k)[order]]
-        weight = wt_use.reshape(-1)[order].to(hidden_states.dtype)
     else:
-        order = torch.argsort(top_k_index.reshape(-1), stable=True)
-        e = top_k_index.reshape(-1)[order].long()
+        idx_use = top_k_index
+        wt_use = top_k_weights
+        n_live = n
+        order = torch.argsort(idx_use.reshape(-1), stable=True)
+        e = idx_use.reshape(-1)[order].long()
         t = torch.arange(n, device=e.device).repeat_interleave(k)[order]
-        weight = top_k_weights.reshape(-1)[order].to(hidden_states.dtype)
-        pad = getattr(self, "pad_rows", None)             # legacy fallback when live_rows is not precomputed
-        if pad is not None:
-            live = ~pad[t]      # padded rows all route the same way and would crowd a few experts; they earn nothing
-            e, t, weight = e[live], t[live], weight[live]
-        if e.numel() == 0:
-            return torch.zeros_like(hidden_states)
     counts = torch.bincount(e, minlength=experts)
     w1, s1 = self.parts("gate_up")
     w2, s2 = self.parts("down")
@@ -163,28 +163,32 @@ def int8_experts_forward(self, hidden_states, top_k_index, top_k_weights):
         if use_triton_gmm:
             h = TritonFrozenGroupedMM.apply(x, w1, offs)
             gate, up = h.chunk(2, dim=-1)
-            y = TritonFrozenGroupedMM.apply(self.act_fn(gate) * up, w2, offs)
+            y_sorted = TritonFrozenGroupedMM.apply(self.act_fn(gate) * up, w2, offs)
         else:
             h = FrozenGroupedMM.apply(x, w1.transpose(1, 2), offs)
             gate, up = h.chunk(2, dim=-1)
-            y = FrozenGroupedMM.apply(self.act_fn(gate) * up, w2.transpose(1, 2), offs)
-        final_hidden_states = torch.zeros_like(hidden_states)
-        return final_hidden_states.index_add(0, t, y.to(hidden_states.dtype) * weight[:, None])
-    start = torch.cumsum(counts, 0) - counts
-    most = int(counts.max())                         # the one read back to the host a layer (int8 fallback only)
-    slot = e * most + (torch.arange(e.shape[0], device=e.device) - start[e])
-    x = torch.zeros(experts * most, hidden_states.shape[1], device=e.device, dtype=torch.bfloat16)
-    x[slot] = hidden_states[t].to(torch.bfloat16)
-    x = x.view(experts, most, -1)
-    h = torch.bmm(x, w1.transpose(1, 2))
-    if s1 is not None:
-        h = h.float() * s1
-    gate, up = h.chunk(2, dim=-1)
-    y = torch.bmm((self.act_fn(gate) * up).to(w2.dtype), w2.transpose(1, 2))
-    if s2 is not None:
-        y = y.float() * s2
-    final_hidden_states = torch.zeros_like(hidden_states)
-    return final_hidden_states.index_add(0, t, y.reshape(-1, y.shape[-1])[slot].to(hidden_states.dtype) * weight[:, None])
+            y_sorted = FrozenGroupedMM.apply(self.act_fn(gate) * up, w2.transpose(1, 2), offs)
+    else:
+        start = torch.cumsum(counts, 0) - counts
+        most = int(counts.max())                         # the one read back to the host a layer (int8 fallback only)
+        slot = e * most + (torch.arange(e.shape[0], device=e.device) - start[e])
+        x = torch.zeros(experts * most, hidden_states.shape[1], device=e.device, dtype=torch.bfloat16)
+        x[slot] = hidden_states[t].to(torch.bfloat16)
+        x = x.view(experts, most, -1)
+        h = torch.bmm(x, w1.transpose(1, 2))
+        if s1 is not None:
+            h = h.float() * s1
+        gate, up = h.chunk(2, dim=-1)
+        y = torch.bmm((self.act_fn(gate) * up).to(w2.dtype), w2.transpose(1, 2))
+        if s2 is not None:
+            y = y.float() * s2
+        y_sorted = y.reshape(-1, y.shape[-1])[slot]
+    inv = torch.argsort(order)
+    y_tok = y_sorted[inv].view(n_live, k, -1)
+    out_live = (y_tok.float() * wt_use.float().unsqueeze(-1)).sum(dim=1).to(hidden_states.dtype)
+    if live_rows is None:
+        return out_live
+    return torch.zeros_like(hidden_states).index_copy(0, live_rows, out_live)
 
 
 def selftest():

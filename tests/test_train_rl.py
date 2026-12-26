@@ -229,6 +229,6 @@ def test_old_logp_cache_key_and_sequence_logp_disables_cache(tmp_path) -> None:
             sys.modules.pop("transformers.models.qwen4_moe.modeling_qwen4_moe", None)
     assert seen_kwargs == [{"use_cache": False}]
     assert n_tok == 2
-    assert float(a_lp) == pytest.approx(-math.log(8.0), abs=1e-5)
-    assert float(s_lp) == pytest.approx(-2.0 * math.log(8.0), abs=1e-5)
-    assert float(ent) == pytest.approx(math.log(8.0), abs=1e-5)
+    assert float(a_lp.detach()) == pytest.approx(-math.log(8.0), abs=1e-5)
+    assert float(s_lp.detach()) == pytest.approx(-2.0 * math.log(8.0), abs=1e-5)
+    assert float(ent.detach()) == pytest.approx(math.log(8.0), abs=1e-5)
