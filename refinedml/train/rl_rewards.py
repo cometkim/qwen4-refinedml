@@ -15,6 +15,7 @@ Design principles:
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import sys
@@ -22,15 +23,20 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-# Reuse battle-tested script & English-leakage detectors from the eval suite
+# Reuse battle-tested script & English-leakage detectors from the eval suite.
+# Preserve CWD because legacy p4_* scripts call os.chdir() at import time.
 _SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "eval" / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from p4_english_slips import NOT_LATIN as _BASE_NOT_LATIN  # noqa: E402
-from p4_english_slips import SPACED as _BASE_SPACED  # noqa: E402
-from p4_english_slips import WORD, bare, mixed_words, words_of  # noqa: E402
-from p4_lang import foreign_where  # noqa: E402
+_ORIG_CWD = os.getcwd()
+try:
+    from p4_english_slips import NOT_LATIN as _BASE_NOT_LATIN  # noqa: E402
+    from p4_english_slips import SPACED as _BASE_SPACED  # noqa: E402
+    from p4_english_slips import WORD, bare, mixed_words, words_of  # noqa: E402
+    from p4_lang import foreign_where  # noqa: E402
+finally:
+    os.chdir(_ORIG_CWD)
 
 NOT_LATIN_EXT = set(_BASE_NOT_LATIN) | {"uk", "el"}
 SPACED_EXT = {

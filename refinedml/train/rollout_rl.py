@@ -178,8 +178,8 @@ def main() -> None:
 
     if a.build_from is not None:
         built = build_pilot_prompts(
-            a.build_from,
-            a.prompts,
+            a.build_from.resolve(),
+            a.prompts.resolve(),
             n_trans=a.n_trans,
             n_ja=a.n_ja,
             n_translit=a.n_translit,
