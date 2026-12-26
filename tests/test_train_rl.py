@@ -1,0 +1,181 @@
+"""Unit tests for Stage 2 RL rewards (`rl_rewards.py`) and GSPO / OAPL trainers (`train_rl.py`)."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from refinedml.train.rl_rewards import detect_repetition_loop, score_rollout, strip_harmless_wrapper
+from refinedml.train.train_rl import (
+    compute_gspo_advantages,
+    compute_oapl_vstar_and_advantages,
+    gspo_item_loss,
+    oapl_item_loss,
+)
+
+
+def test_wrapper_invariant_translation_reward_does_not_penalize_chat_heading() -> None:
+    """Harmless `**Translation:**` wrappers must NOT be penalized (no score-hacking reward)."""
+    prompt = {
+        "slice": "trans_high",
+        "lang": "ko",
+        "effort": "high",
+        "prompt_turns": [{"role": "user", "content": "Translate to Korean:\n\nThe weather is sunny and warm today."}],
+        "reference": "오늘 날씨는 맑고 따뜻합니다.",
+    }
+    bare_rollout = {"think": "Keep tone natural.", "answer": "오늘 날씨는 맑고 따뜻합니다.", "finish": "stop", "reasoning_tokens": 20}
+    wrapped_rollout = {
+        "think": "Keep tone natural.",
+        "answer": "**한국어 번역:**\n\n오늘 날씨는 맑고 따뜻합니다.\n\n---\n### Notes\n- Natural tone.",
+        "finish": "stop",
+        "reasoning_tokens": 20,
+    }
+    r_bare = score_rollout(prompt, bare_rollout)
+    r_wrap = score_rollout(prompt, wrapped_rollout)
+    assert strip_harmless_wrapper(wrapped_rollout["answer"]) == bare_rollout["answer"]
+    assert r_bare["passed"] and r_wrap["passed"]
+    assert r_bare["reward"] == pytest.approx(r_wrap["reward"], abs=1e-4)
+
+    # Real faults (English leakage, Chinese script bleed, repetition loop) MUST get hard 0.0
+    r_en = score_rollout(prompt, {**bare_rollout, "answer": "오늘 weather 날씨는 맑고 따뜻합니다."})
+    assert not r_en["passed"] and r_en["reward"] == 0.0
+    assert any(x.startswith("en_leak:") for x in r_en["reasons"])
+
+    r_zh = score_rollout(prompt, {**bare_rollout, "answer": "오늘 날씨는 맑고 温暖합니다."})
+    assert not r_zh["passed"] and r_zh["reward"] == 0.0
+    assert any(x.startswith("other_script:") for x in r_zh["reasons"])
+
+
+def test_repetition_loop_detector_catches_ja_pp0_sentence_and_ngram_loops() -> None:
+    ja_loop = (
+        "成人式の未来は、若者の参加率を向上させることである。"
+        "成人式の未来は、若者の参加率を向上させることである。"
+        "成人式の未来は、若者の参加率を向上させることである。"
+    )
+    hit, why = detect_repetition_loop(ja_loop)
+    assert hit and "rep" in why
+
+    clean_ja = "自宅の防音対策には、厚手のカーテンやラグを敷くのが手軽で効果的です。壁に吸音パネルを貼る方法もあります。"
+    hit2, _ = detect_repetition_loop(clean_ja)
+    assert not hit2
+
+
+def test_preserve_reward_checks_verbatim_paths_and_cot_collapse() -> None:
+    prompt = {
+        "slice": "preserve",
+        "lang": None,
+        "effort": "high",
+        "prompt_turns": [
+            {"role": "user", "content": "Inspect `projects/星屑の記録_v2/work/armors_batch.json` and patch it."}
+        ],
+        "reference": "",
+    }
+    ok = score_rollout(
+        prompt,
+        {
+            "think": "Need to read the exact path without altering Japanese characters.",
+            "answer": "Patched `projects/星屑の記録_v2/work/armors_batch.json`.",
+            "finish": "stop",
+            "reasoning_tokens": 64,
+        },
+    )
+    assert ok["passed"] and ok["reward"] == 1.0
+
+    # Mutated path (simplified Chinese 记 instead of 記) must fail
+    bad_path = score_rollout(
+        prompt,
+        {
+            "think": "Let me read the path.",
+            "answer": "Patched `projects/星屑の记录_v2/work/armors_batch.json`.",
+            "finish": "stop",
+            "reasoning_tokens": 64,
+        },
+    )
+    assert not bad_path["passed"] and bad_path["reward"] == 0.0
+    assert any(x.startswith("path_mutated:") for x in bad_path["reasons"])
+
+    # Collapsed CoT (<24 tokens on high effort) must fail
+    collapsed = score_rollout(
+        prompt,
+        {
+            "think": "ok",
+            "answer": "Patched `projects/星屑の記録_v2/work/armors_batch.json`.",
+            "finish": "stop",
+            "reasoning_tokens": 3,
+        },
+    )
+    assert not collapsed["passed"] and collapsed["reward"] == 0.0
+    assert any(x.startswith("cot_collapsed:") for x in collapsed["reasons"])
+
+
+def test_gspo_loss_gradient_direction_clipping_and_k3_kl_anchor() -> None:
+    # 1. Positive advantage pushes pol_avg_lp UP; negative advantage pushes pol_avg_lp DOWN
+    old_lp = torch.tensor(-1.5)
+    ent = torch.tensor(0.5)
+
+    p_pos = torch.tensor(-1.5, requires_grad=True)
+    loss_pos, m_pos = gspo_item_loss(p_pos, old_lp, adv=+1.0, ent=ent, kl_beta=0.0, entropy_coef=0.0)
+    loss_pos.backward()
+    assert p_pos.grad is not None and float(p_pos.grad) < 0.0  # descending loss increases p_pos!
+    assert m_pos["clipped"] == 0.0
+
+    p_neg = torch.tensor(-1.5, requires_grad=True)
+    loss_neg, _ = gspo_item_loss(p_neg, old_lp, adv=-1.0, ent=ent, kl_beta=0.0, entropy_coef=0.0)
+    loss_neg.backward()
+    assert p_neg.grad is not None and float(p_neg.grad) > 0.0  # descending loss decreases p_neg!
+
+    # 2. Tight GSPO upper clip (4e-4): once ratio > 1 + 4e-4 with adv > 0, PG gradient clips to 0
+    p_over = torch.tensor(-1.5 + 0.01, requires_grad=True)  # exp(0.01) ~ 1.01 > 1.0004
+    loss_over, m_over = gspo_item_loss(p_over, old_lp, adv=+1.0, ent=ent, eps_high=4e-4, kl_beta=0.0, entropy_coef=0.0)
+    loss_over.backward()
+    assert m_over["clipped"] == 1.0
+    assert float(p_over.grad) == pytest.approx(0.0, abs=1e-7)
+
+    # 3. Zero-advantage preservation item still gets exact restoring KL gradient toward old_lp
+    p_drift = torch.tensor(-1.4, requires_grad=True)  # drifted +0.1 above old_lp
+    loss_kl, m_kl = gspo_item_loss(p_drift, old_lp, adv=0.0, ent=ent, kl_beta=0.05, entropy_coef=0.0)
+    loss_kl.backward()
+    assert m_kl["kl"] > 0.0
+    assert float(p_drift.grad) > 0.0  # pulls p_drift back DOWN toward old_lp!
+
+    # 4. Zero-variance reward group returns exact zero advantages
+    assert compute_gspo_advantages([1.0, 1.0, 1.0, 1.0]) == [0.0, 0.0, 0.0, 0.0]
+
+
+def test_oapl_vstar_and_self_quenching_restoring_force() -> None:
+    # 1. Binary mixed group (50/50) with beta1=1.0: V* = ln((e + 1)/2) ~ 0.6201 > 0.5 -> negative mean advantage
+    v_star, advs = compute_oapl_vstar_and_advantages([1.0, 1.0, 0.0, 0.0], beta1=1.0)
+    expected_v = math.log((math.e + 1.0) / 2.0)
+    assert v_star == pytest.approx(expected_v, rel=1e-6)
+    assert sum(advs) / len(advs) < 0.0
+
+    # All-1 preservation group: V* = 1.0, A* = 0.0 -> automatic KL anchor!
+    v_all1, advs_all1 = compute_oapl_vstar_and_advantages([1.0, 1.0, 1.0, 1.0], beta1=1.0)
+    assert v_all1 == pytest.approx(1.0, abs=1e-6)
+    assert all(abs(a) < 1e-6 for a in advs_all1)
+
+    # 2. Self-quenching equilibrium & restoring force:
+    # Target equilibrium is beta2 * delta = adv_star -> delta* = 0.5 / 0.01 = +50.0
+    old_sum = torch.tensor(-500.0)
+    old_avg = torch.tensor(-1.0)
+    ent = torch.tensor(0.5)
+
+    # Below target (delta = 0 < 50): pushes pol_sum UP (grad < 0)
+    p_under = torch.tensor(-500.0, requires_grad=True)
+    loss_u, _ = oapl_item_loss(p_under, old_sum, old_avg, old_avg, adv_star=0.5, ent=ent, beta2=0.01, entropy_coef=0.0)
+    loss_u.backward()
+    assert float(p_under.grad) < 0.0
+
+    # Exactly at equilibrium (delta = +50): grad == 0
+    p_eq = torch.tensor(-450.0, requires_grad=True)
+    loss_e, _ = oapl_item_loss(p_eq, old_sum, old_avg, old_avg, adv_star=0.5, ent=ent, beta2=0.01, entropy_coef=0.0)
+    loss_e.backward()
+    assert float(p_eq.grad) == pytest.approx(0.0, abs=1e-6)
+
+    # Overshoot (delta = +80 > 50): sign flips -> restoring force pulls pol_sum BACK DOWN (grad > 0)!
+    p_over = torch.tensor(-420.0, requires_grad=True)
+    loss_o, _ = oapl_item_loss(p_over, old_sum, old_avg, old_avg, adv_star=0.5, ent=ent, beta2=0.01, entropy_coef=0.0)
+    loss_o.backward()
+    assert float(p_over.grad) > 0.0
