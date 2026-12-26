@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import math
 import os
@@ -154,7 +155,7 @@ def sequence_logp_and_entropy(
     lab = torch.tensor([labels], dtype=torch.long, device=device)
     take = lab[:, 1:] != -100
     q4m.Qwen4MoeTextExperts.pad_rows = None
-    hidden = inner.model(input_ids=inp).last_hidden_state
+    hidden = inner.model(input_ids=inp, use_cache=False).last_hidden_state
     states = hidden[:, :-1][take]
     want = lab[:, 1:][take]
     n_tok = int(want.numel())
@@ -189,6 +190,26 @@ def sequence_logp_and_entropy(
     avg_lp = sum_lp / float(n_tok)
     mean_ent = tok_ent.mean()
     return sum_lp, avg_lp, mean_ent, n_tok
+
+
+def _item_cache_key(group_id: str, item_idx: int, ids: list[int], labels: list[int]) -> str:
+    """Stable cryptographic key verifying exact token & label match for an old_logp cache entry."""
+    h = hashlib.sha256()
+    h.update(f"{group_id}:{item_idx}:{len(ids)}:".encode())
+    h.update(",".join(map(str, ids)).encode("ascii"))
+    h.update(b"|")
+    h.update(",".join(map(str, labels)).encode("ascii"))
+    return h.hexdigest()[:24]
+
+
+def _adapter_fingerprint(resume_dir: str) -> str:
+    """SHA-256 prefix of adapter_model.safetensors so old_logp cache never crosses checkpoints."""
+    path = os.path.join(resume_dir, "adapter_model.safetensors")
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while chunk := fh.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()[:16]
 
 
 def encode_rollout_candidate(
@@ -241,6 +262,8 @@ def main() -> None:
     ap.add_argument("--log-every", type=int, default=2)
     ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--eval-vals", default="", help="Comma-separated val JSONLs to evaluate after training")
+    ap.add_argument("--old-logp-cache", default="", help="Optional JSON cache path to share exact BF16 old_logp across A/B runs")
+    ap.add_argument("--parity-tol", type=float, default=1e-4, help="Max allowed |train - eval| avg_logp diff at step 0")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--experts", choices=("bf16", "int8"), default="bf16")
     ap.add_argument("--ngram", choices=("cuda", "cpu", "file"), default="file")
@@ -411,29 +434,80 @@ def main() -> None:
                 if p.requires_grad and id(p) not in rtr_set and p.dtype != torch.bfloat16:
                     p.data = p.data.to(torch.bfloat16)
 
-    # Step 1: Precompute exact BF16 old_logp & baseline entropy under --resume once (zero extra ref VRAM)
+    # Step 1: Precompute (or load verified cached) exact BF16 old_logp & baseline entropy under --resume once
     t_ref = time.time()
+    resume_fp = _adapter_fingerprint(a.resume)
+    cache_entries: dict[str, dict[str, Any]] = {}
+    cache_loaded = False
+    if a.old_logp_cache and os.path.isfile(a.old_logp_cache):
+        with open(a.old_logp_cache, encoding="utf-8") as cfh:
+            cdata = json.loads(cfh.read())
+        if cdata.get("resume_fp") == resume_fp and isinstance(cdata.get("items"), dict):
+            cache_entries = cdata["items"]
+            cache_loaded = True
+
     model.eval()
     init_ents: list[float] = []
+    cache_hits = 0
     with torch.no_grad():
         done_cnt = 0
         for g in groups:
-            for item in g["items"]:
-                s_lp, a_lp, m_ent, n_tok = sequence_logp_and_entropy(
-                    inner, item["ids"], item["labels"], device=a.device, head_chunk=a.head_chunk
-                )
-                item["old_sum_lp"] = float(s_lp.item())
-                item["old_avg_lp"] = float(a_lp.item())
-                item["old_ent"] = float(m_ent.item())
-                item["n_tok"] = n_tok
+            for item_idx, item in enumerate(g["items"]):
+                ckey = _item_cache_key(g["id"], item_idx, item["ids"], item["labels"])
+                cached = cache_entries.get(ckey) if cache_loaded else None
+                if cached is not None:
+                    item["old_sum_lp"] = float(cached["old_sum_lp"])
+                    item["old_avg_lp"] = float(cached["old_avg_lp"])
+                    item["old_ent"] = float(cached["old_ent"])
+                    item["n_tok"] = int(cached["n_tok"])
+                    cache_hits += 1
+                else:
+                    s_lp, a_lp, m_ent, n_tok = sequence_logp_and_entropy(
+                        inner, item["ids"], item["labels"], device=a.device, head_chunk=a.head_chunk
+                    )
+                    item["old_sum_lp"] = float(s_lp.item())
+                    item["old_avg_lp"] = float(a_lp.item())
+                    item["old_ent"] = float(m_ent.item())
+                    item["n_tok"] = n_tok
+                    cache_entries[ckey] = {
+                        "old_sum_lp": item["old_sum_lp"],
+                        "old_avg_lp": item["old_avg_lp"],
+                        "old_ent": item["old_ent"],
+                        "n_tok": item["n_tok"],
+                    }
                 init_ents.append(item["old_ent"])
                 done_cnt += 1
                 if done_cnt % 100 == 0 or done_cnt == n_items:
                     print(
                         f"[rl:{a.algo}] Precomputed BF16 old_logp: {done_cnt}/{n_items} "
-                        f"({time.time() - t_ref:.1f}s, mean_init_ent={sum(init_ents)/len(init_ents):.3f})",
+                        f"(hits={cache_hits}, {time.time() - t_ref:.1f}s, mean_init_ent={sum(init_ents)/len(init_ents):.3f})",
                         flush=True,
                     )
+    if a.old_logp_cache and cache_hits < n_items:
+        cache_dir = os.path.dirname(os.path.abspath(a.old_logp_cache))
+        if cache_dir:
+            os.makedirs(cache_dir, exist_ok=True)
+        tmp_cache = a.old_logp_cache + ".tmp"
+        with open(tmp_cache, "w", encoding="utf-8") as cfh:
+            json.dump({"resume_fp": resume_fp, "n_items": len(cache_entries), "items": cache_entries}, cfh)
+        os.replace(tmp_cache, a.old_logp_cache)
+        print(f"[rl:{a.algo}] Saved BF16 old_logp cache ({len(cache_entries)} items) -> {a.old_logp_cache}", flush=True)
+
+    # Step 1b: Fail-fast step-0 train-vs-eval logp parity check (guards GSPO tight eps_low/eps_high against forward drift)
+    probe_item = groups[0]["items"][0]
+    model.train(True)
+    with torch.enable_grad():
+        p_sum, p_avg, _, _ = sequence_logp_and_entropy(
+            inner, probe_item["ids"], probe_item["labels"], device=a.device, head_chunk=a.head_chunk
+        )
+        avg_diff = abs(float(p_avg.detach().item()) - probe_item["old_avg_lp"])
+        sum_diff = abs(float(p_sum.detach().item()) - probe_item["old_sum_lp"])
+        del p_sum, p_avg
+    print(f"[rl:{a.algo}] step0_logp_parity: |train - old| avg={avg_diff:.6f} sum={sum_diff:.6f}", flush=True)
+    if a.parity_tol > 0.0 and avg_diff > a.parity_tol:
+        sys.exit(
+            f"[rl:{a.algo}] FATAL step0_logp_parity mismatch: |train - old| avg={avg_diff:.6f} > tol={a.parity_tol}"
+        )
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -579,7 +653,16 @@ def main() -> None:
         model.eval()
         for vp in [p.strip() for p in a.eval_vals.split(",") if p.strip()]:
             if os.path.isfile(vp):
-                TL.evaluate(model, inner, tok, vp, a.device, a.max_len, a.head_chunk)
+                print(f"[rl:{a.algo}] === BF16 val: {os.path.basename(vp)} ===", flush=True)
+                eval_ns = argparse.Namespace(
+                    eval_only=True,
+                    resume=a.resume,
+                    device=a.device,
+                    max_len=a.max_len,
+                    head_chunk=a.head_chunk,
+                    val=vp,
+                )
+                TL.evaluate(eval_ns, tok, model, path=vp)
 
 
 if __name__ == "__main__":

@@ -179,3 +179,56 @@ def test_oapl_vstar_and_self_quenching_restoring_force() -> None:
     loss_o, _ = oapl_item_loss(p_over, old_sum, old_avg, old_avg, adv_star=0.5, ent=ent, beta2=0.01, entropy_coef=0.0)
     loss_o.backward()
     assert float(p_over.grad) > 0.0
+
+
+def test_old_logp_cache_key_and_sequence_logp_disables_cache(tmp_path) -> None:
+    """Verify sequence_logp_and_entropy passes use_cache=False (eval/train FLA parity) and cache keys distinguish edits."""
+    import types
+
+    from refinedml.train.train_rl import _adapter_fingerprint, _item_cache_key, sequence_logp_and_entropy
+
+    k1 = _item_cache_key("g1", 0, [1, 2, 3], [-100, 2, 3])
+    k2 = _item_cache_key("g1", 0, [1, 2, 4], [-100, 2, 4])
+    k3 = _item_cache_key("g1", 0, [1, 2, 3], [-100, -100, 3])
+    assert len({k1, k2, k3}) == 3
+
+    ad_dir = tmp_path / "ad"
+    ad_dir.mkdir()
+    (ad_dir / "adapter_model.safetensors").write_bytes(b"v1")
+    fp1 = _adapter_fingerprint(str(ad_dir))
+    (ad_dir / "adapter_model.safetensors").write_bytes(b"v2")
+    fp2 = _adapter_fingerprint(str(ad_dir))
+    assert fp1 != fp2
+
+    seen_kwargs: list[dict] = []
+
+    class DummyBackbone(torch.nn.Module):
+        def forward(self, input_ids: torch.Tensor, **kwargs):
+            seen_kwargs.append(kwargs)
+            return types.SimpleNamespace(last_hidden_state=torch.zeros((1, input_ids.shape[1], 4), dtype=torch.float32))
+
+    class DummyInner(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = DummyBackbone()
+            self.lm_head = torch.nn.Linear(4, 8, bias=False)
+
+    # Ensure transformers qwen4_moe module stub exists if running on CPU-only test env
+    import sys
+
+    fake_q4m = types.SimpleNamespace(Qwen4MoeTextExperts=types.SimpleNamespace(pad_rows=None))
+    orig = sys.modules.get("transformers.models.qwen4_moe.modeling_qwen4_moe")
+    if orig is None:
+        sys.modules["transformers.models.qwen4_moe.modeling_qwen4_moe"] = fake_q4m  # type: ignore[assignment]
+        pkg = sys.modules.setdefault("transformers.models.qwen4_moe", types.ModuleType("transformers.models.qwen4_moe"))
+        pkg.modeling_qwen4_moe = fake_q4m  # type: ignore[attr-defined]
+    try:
+        s_lp, a_lp, ent, n_tok = sequence_logp_and_entropy(DummyInner(), [1, 2, 3], [-100, 2, 3], device="cpu", head_chunk=2)
+    finally:
+        if orig is None:
+            sys.modules.pop("transformers.models.qwen4_moe.modeling_qwen4_moe", None)
+    assert seen_kwargs == [{"use_cache": False}]
+    assert n_tok == 2
+    assert float(a_lp) == pytest.approx(-math.log(8.0), abs=1e-5)
+    assert float(s_lp) == pytest.approx(-2.0 * math.log(8.0), abs=1e-5)
+    assert float(ent) == pytest.approx(math.log(8.0), abs=1e-5)
