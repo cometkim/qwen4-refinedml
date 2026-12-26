@@ -483,3 +483,121 @@ def build_pilot_prompts(
         for p in prompts:
             fh.write(json.dumps(p, ensure_ascii=False) + "\n")
     return prompts
+
+
+def build_r6_mopd_prompts(
+    t1_dir: Path,
+    t2_dir: Path,
+    r5_dir: Path,
+    out_path: Path,
+    *,
+    n_t1: int = 168,
+    n_t2: int = 168,
+    n_t3: int = 144,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Build balanced 3-domain on-policy prompt set (`t1`, `t2`, `t3`) for Stage-2 MOPD 3-teacher fusion."""
+    rng = random.Random(seed)
+    prompts: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _add(
+        row: dict[str, Any],
+        *,
+        domain: str,
+        slice_name: str,
+        effort: str,
+        max_tokens: int,
+    ) -> None:
+        rid = str(row["id"])
+        if rid in seen_ids:
+            return
+        pt, ref = _extract_prompt_and_ref(row)
+        if not pt:
+            return
+        seen_ids.add(rid)
+        prompts.append(
+            {
+                "id": f"mopd-{domain}-{rid}",
+                "source_id": rid,
+                "domain": domain,
+                "slice": slice_name,
+                "lang": row.get("lang"),
+                "effort": effort,
+                "tools": row.get("tools", False),
+                "presence_penalty": 0.0,
+                "max_tokens": max_tokens,
+                "prompt_turns": pt,
+                "reference": ref,
+            }
+        )
+
+    # Domain t1: Short 22-lang translations + transliteration/SFX + JA clean + light format
+    t1_short = (
+        _load_jsonl(t1_dir / "core_translation" / "05_r5_curated_core_off.jsonl")
+        + _load_jsonl(t1_dir / "core_translation" / "05_r5_starved_core_high.jsonl")
+        + _load_jsonl(t1_dir / "euro6_multilingual" / "05_r5_starved_euro6_high.jsonl")
+    )
+    t1_tr = (
+        _load_jsonl(t1_dir / "transliteration_sfx" / "06_t1_translit_off.jsonl")
+        + _load_jsonl(t1_dir / "transliteration_sfx" / "06_t1_translit_high.jsonl")
+        + _load_jsonl(t1_dir / "transliteration_sfx" / "06_t1_translit_extra_off.jsonl")
+    )
+    t1_ja = _load_jsonl(t1_dir / "core_translation" / "05_r5_ja_clean_conv.jsonl")
+    t1_fmt = _load_jsonl(t1_dir / "core_translation" / "06_t1_format_light_off.jsonl")
+    rng.shuffle(t1_ja)
+    rng.shuffle(t1_fmt)
+    n_t1_tr = int(n_t1 * 0.30)
+    n_t1_ja = int(n_t1 * 0.15)
+    n_t1_fmt = int(n_t1 * 0.10)
+    n_t1_core = n_t1 - n_t1_tr - n_t1_ja - n_t1_fmt
+    for idx, r in enumerate(_stratified_sample_by_lang(t1_short, n_t1_core, rng)):
+        eff = "high" if (idx % 3 == 0) else "off"
+        _add(r, domain="t1", slice_name="trans_high", effort=eff, max_tokens=1536 if eff == "high" else 1024)
+    for idx, r in enumerate(_stratified_sample_by_lang(t1_tr, n_t1_tr, rng)):
+        eff = "high" if (idx % 2 == 0) else "off"
+        _add(r, domain="t1", slice_name="translit", effort=eff, max_tokens=1536 if eff == "high" else 1024)
+    for r in t1_ja[:n_t1_ja]:
+        _add(r, domain="t1", slice_name="ja_conv_pp0", effort="off", max_tokens=1024)
+    for r in t1_fmt[:n_t1_fmt]:
+        _add(r, domain="t1", slice_name="trans_high", effort="off", max_tokens=768)
+
+    # Domain t2: Long-document 22-lang translations + structured batch localization + multiturn
+    t2_ldoc = _load_jsonl(t2_dir / "core_translation" / "06_t2_ldoc_train.jsonl")
+    t2_batch = _load_jsonl(t2_dir / "tool_calling_batch" / "06_t2_batch_curated.jsonl")
+    t2_mt = _load_jsonl(t2_dir / "multiturn_conversation" / "06_t2_multiturn.jsonl")
+    rng.shuffle(t2_batch)
+    rng.shuffle(t2_mt)
+    n_t2_ldoc = int(n_t2 * 0.55)
+    n_t2_batch = int(n_t2 * 0.30)
+    n_t2_mt = n_t2 - n_t2_ldoc - n_t2_batch
+    for r in _stratified_sample_by_lang(t2_ldoc, n_t2_ldoc, rng):
+        eff = str(r.get("effort") or "high")
+        _add(r, domain="t2", slice_name="trans_long", effort=eff, max_tokens=3072)
+    for r in t2_batch[:n_t2_batch]:
+        _add(r, domain="t2", slice_name="batch", effort=str(r.get("effort") or "high"), max_tokens=3072)
+    for r in t2_mt[:n_t2_mt]:
+        _add(r, domain="t2", slice_name="trans_high", effort=str(r.get("effort") or "off"), max_tokens=1536)
+
+    # Domain t3: Unmodified stock self (coding, math, reasoning, general, agentic)
+    t3_gen = _load_jsonl(r5_dir / "capability_anchors" / "05_r5_preserve_general_kl.jsonl")
+    t3_ag = [
+        r
+        for r in _load_jsonl(r5_dir / "tool_calling_batch" / "05_r5_preserve_agentic_kl.jsonl")
+        if len(json.dumps(r.get("turns") or [], ensure_ascii=False)) < 16000
+    ]
+    rng.shuffle(t3_gen)
+    rng.shuffle(t3_ag)
+    n_t3_ag = min(len(t3_ag), n_t3 // 3)
+    n_t3_gen = n_t3 - n_t3_ag
+    for r in t3_gen[:n_t3_gen]:
+        _add(r, domain="t3", slice_name="preserve", effort=str(r.get("effort") or "high"), max_tokens=2048)
+    for r in t3_ag[:n_t3_ag]:
+        _add(r, domain="t3", slice_name="preserve", effort=str(r.get("effort") or "high"), max_tokens=2048)
+
+    rng.shuffle(prompts)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8", newline="\n") as fh:
+        for p in prompts:
+            fh.write(json.dumps(p, ensure_ascii=False) + "\n")
+    return prompts
