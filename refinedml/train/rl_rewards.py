@@ -31,10 +31,10 @@ if _SCRIPTS_DIR not in sys.path:
 
 _ORIG_CWD = os.getcwd()
 try:
-    from p4_english_slips import NOT_LATIN as _BASE_NOT_LATIN  # noqa: E402
-    from p4_english_slips import SPACED as _BASE_SPACED  # noqa: E402
-    from p4_english_slips import WORD, bare, mixed_words, words_of  # noqa: E402
-    from p4_lang import foreign_where  # noqa: E402
+    from p4_english_slips import NOT_LATIN as _BASE_NOT_LATIN
+    from p4_english_slips import SPACED as _BASE_SPACED
+    from p4_english_slips import WORD, bare, mixed_words, words_of
+    from p4_lang import foreign_where
 finally:
     os.chdir(_ORIG_CWD)
 
