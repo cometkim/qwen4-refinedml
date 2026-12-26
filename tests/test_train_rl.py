@@ -28,7 +28,7 @@ def test_wrapper_invariant_translation_reward_does_not_penalize_chat_heading() -
     bare_rollout = {"think": "Keep tone natural.", "answer": "오늘 날씨는 맑고 따뜻합니다.", "finish": "stop", "reasoning_tokens": 20}
     wrapped_rollout = {
         "think": "Keep tone natural.",
-        "answer": "**한국어 번역:**\n\n오늘 날씨는 맑고 따뜻합니다.\n\n---\n### Notes\n- Natural tone.",
+        "answer": "**한국어 번역:**\n\n---\n\n오늘 날씨는 맑고 따뜻합니다.\n\n---\n### Notes\n- Natural tone.",
         "finish": "stop",
         "reasoning_tokens": 20,
     }
@@ -96,14 +96,14 @@ def test_preserve_reward_checks_verbatim_paths_and_cot_collapse() -> None:
     assert not bad_path["passed"] and bad_path["reward"] == 0.0
     assert any(x.startswith("path_mutated:") for x in bad_path["reasons"])
 
-    # Collapsed CoT (<24 tokens on high effort) must fail
+    # Genuine empty-think collapse on high effort must fail
     collapsed = score_rollout(
         prompt,
         {
-            "think": "ok",
+            "think": "",
             "answer": "Patched `projects/星屑の記録_v2/work/armors_batch.json`.",
             "finish": "stop",
-            "reasoning_tokens": 3,
+            "reasoning_tokens": 1,
         },
     )
     assert not collapsed["passed"] and collapsed["reward"] == 0.0

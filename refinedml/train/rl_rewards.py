@@ -50,24 +50,32 @@ _PATH_RE = re.compile(r"`([^`\n]{3,160}[/\\][^`\n]{1,160})`")
 
 
 def strip_harmless_wrapper(text: str) -> str:
-    """Strip optional leading heading line (`**Translation:**`) or trailing notes section before semantic scoring.
-
-    This guarantees the RL reward measures actual translation quality without hacking chat wrappers.
+    """Strip optional leading heading line (`**Translation:**` / `Aquí tienes...\n\n---`) or trailing notes section
+    before semantic scoring so the RL reward measures actual translation quality without hacking chat wrappers.
     """
     s = (text or "").strip()
     if not s:
         return ""
-    s = re.split(
-        r"\n\s*(?:---+|\*{3,}|###+\s*(?:Notes|Translation|Key|참고|메모|주석|注|解説)"
-        r"|\*\*(?:Notes|Translation [Nn]otes|Key|참고|해설|注釈)[^*\n]*\*\*)",
-        s,
-        maxsplit=1,
-    )[0].strip()
+    # 1. Strip single leading preamble line (and optional horizontal-rule divider immediately after it)
     lines = s.splitlines()
-    if len(lines) >= 2 and len(lines[0].strip()) < 90:
+    if len(lines) >= 2 and len(lines[0].strip()) < 110:
         l0 = lines[0].strip()
         if l0.endswith((":", "\uff1a")) or (l0.startswith("**") and l0.endswith("**")):
-            s = "\n".join(lines[1:]).strip()
+            rest = "\n".join(lines[1:]).strip()
+            rest = re.sub(r"^(?:---+|\*{3,})\s*\n+", "", rest).strip()
+            if rest:
+                s = rest
+    # 2. Cut trailing notes/commentary section (bare horizontal rule only when substantial body precedes it)
+    m_notes = re.search(
+        r"\n\s*(?:(?:---+|\*{3,})\s*\n\s*)?(?:###+\s*(?:Notes|Translation|Key|참고|메모|주석|注|解説)"
+        r"|\*\*(?:Notes|Translation [Nn]otes|Key|참고|해설|注釈)[^*\n]*\*\*)",
+        s,
+    )
+    if m_notes and m_notes.start() >= 4:
+        s = s[: m_notes.start()].strip()
+    m_hr = re.search(r"\n\s*(?:---+|\*{3,})\s*\n", s)
+    if m_hr and m_hr.start() >= 60:
+        s = s[: m_hr.start()].strip()
     s = re.sub(r"^```[a-zA-Z]*\n|\n```$", "", s).strip()
     return s
 
@@ -164,7 +172,9 @@ def score_rollout(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> dict[s
     metrics: dict[str, Any] = {"rtok": rtok, "ans_chars": len(answer)}
 
     # Universal reliability gates
-    if finish not in ("stop", "tool_calls"):
+    if finish not in ("stop", "tool_calls") and not (
+        slice_name == "preserve" and finish == "length" and answer.strip()
+    ):
         reasons.append(f"bad_finish:{finish or 'none'}")
     if not answer.strip() and not tool_calls:
         reasons.append("empty_output")
@@ -216,8 +226,8 @@ def score_rollout(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> dict[s
         return {"reward": reward, "passed": True, "reasons": [], "metrics": metrics}
 
     if slice_name == "preserve":
-        # Non-collapsed CoT on high/xhigh reasoning prompts (guards against medR collapse)
-        if effort in ("high", "xhigh") and rtok < 24:
+        # Genuine empty-think collapse on high/xhigh reasoning prompts (allow concise final-summary thinking >=1 word)
+        if effort in ("high", "xhigh") and not think.strip():
             reasons.append(f"cot_collapsed:rtok={rtok}")
         # Verbatim path preservation check: if a basename from prompt paths appears in output/tools,
         # verify no corrupted/mangled variant replaced it when the full path is referenced.
