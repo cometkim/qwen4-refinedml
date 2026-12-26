@@ -1868,3 +1868,104 @@ def test_dashboard_failed_bar_never_painted_green_and_eval_strip_shows_failed() 
     assert "if (sl && sl.status === 'failed')" in _WEB_HTML
     assert "s.status === 'failed' ? '<span class=\"pill off\">failed</span>'" in _WEB_HTML
 
+
+def test_teacher_pre_dispatch_imports_real_sync_symbols_and_handles_worker_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Teacher pre-dispatch must resolve real refinedml.result_sync symbols (sync_results_from_remote,
+    push_tag_inputs_to_remote) and an unexpected worker exception must fail cleanly instead of crashing uncaught."""
+    import refinedml.result_sync as rs
+    from refinedml.scheduler import run as run_schedule
+
+    assert callable(rs.sync_results_from_remote)
+    assert callable(rs.push_tag_inputs_to_remote)
+
+    topo_file = tmp_path / "topo.toml"
+    topo_file.write_text(
+        """
+[topology]
+name = "teacher-sync-test"
+max_hours = 1.0
+
+[vars]
+tag = "t0"
+
+[[nodes]]
+id = "ctrl"
+label = "Controller"
+transport = "local"
+max_concurrent = 1
+capabilities = ["teacher"]
+
+[[nodes]]
+id = "peer"
+label = "Remote Peer"
+transport = "ssh"
+ssh_host_env = "TEST_PEER_SSH_HOST"
+max_concurrent = 1
+capabilities = ["eval"]
+
+[[tasks]]
+id = "teacher-step"
+name = "Teacher Step"
+role = "teacher"
+workload = "compute_heavy"
+est_minutes = 1.0
+requires = ["teacher"]
+cmd = "echo ok"
+""",
+        encoding="utf-8",
+    )
+
+    pulled: list[tuple[str, str]] = []
+    monkeypatch.setenv("TEST_PEER_SSH_HOST", "example-peer")
+    monkeypatch.setattr("refinedml.scheduler._state_path", lambda rn: tmp_path / f"{rn}.state.json")
+    monkeypatch.setattr("refinedml.scheduler._load_history_medians", lambda **kw: {})
+    monkeypatch.setattr("refinedml.scheduler._append_history", lambda rec: None)
+    monkeypatch.setattr("refinedml.scheduler.EnergyMeterThread.start", lambda self: None)
+    monkeypatch.setattr("refinedml.scheduler.EnergyMeterThread.stop", lambda self: None)
+    monkeypatch.setattr("refinedml.scheduler.EnergyMeterThread.join", lambda self, timeout=None: None)
+    monkeypatch.setattr(
+        rs,
+        "sync_results_from_remote",
+        lambda cfg, *, tag, run_name="", dry_run=False, emit=None: (
+            pulled.append((tag, run_name)),
+            {"rows_added": 0, "files_copied": 0},
+        )[1],
+    )
+    monkeypatch.setattr("refinedml.scheduler._run_on_node", lambda *a, **kw: 0)
+
+    run_schedule(
+        topology=topo_file,
+        run_name="t-sync",
+        tag="t0",
+        dry_run=False,
+        resume=False,
+        optimize=False,
+        auto_rebalance=False,
+    )
+    assert pulled == [("t0", "t-sync")]
+    state_ok = ScheduleRunState.model_validate_json((tmp_path / "t-sync.state.json").read_text(encoding="utf-8"))
+    assert state_ok.status == "completed"
+
+    # Now verify an unexpected worker exception marks state='failed' instead of crashing uncaught.
+    def _boom(*a, **kw):
+        raise RuntimeError("simulated worker boom")
+
+    monkeypatch.setattr("refinedml.scheduler._run_on_node", _boom)
+    with pytest.raises(typer.Exit) as exc_info:
+        run_schedule(
+            topology=topo_file,
+            run_name="t-boom",
+            tag="t0",
+            dry_run=False,
+            resume=False,
+            optimize=False,
+            auto_rebalance=False,
+        )
+    assert exc_info.value.exit_code == 1
+    state_fail = ScheduleRunState.model_validate_json((tmp_path / "t-boom.state.json").read_text(encoding="utf-8"))
+    assert state_fail.status == "failed"
+    assert state_fail.slots[0].status == "failed"
+
+
