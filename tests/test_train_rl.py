@@ -232,3 +232,95 @@ def test_old_logp_cache_key_and_sequence_logp_disables_cache(tmp_path) -> None:
     assert float(a_lp.detach()) == pytest.approx(-math.log(8.0), abs=1e-5)
     assert float(s_lp.detach()) == pytest.approx(-2.0 * math.log(8.0), abs=1e-5)
     assert float(ent.detach()) == pytest.approx(math.log(8.0), abs=1e-5)
+
+
+def test_reinforced_verifier_penalties_hierarchy_and_metricx_reward() -> None:
+    """Verify R6 Stage-3 OAPL reinforced verifier: loop=-1.0 floor, healthy long CoT unpenalized,
+    script/leak/placeholder/trap penalties, and wrapper-stripped MetricX-24 QE reward ordering."""
+    from refinedml.train.rl_rewards import score_rollout_reinforced
+
+    prompt = {
+        "slice": "trans_high",
+        "lang": "ko",
+        "effort": "high",
+        "prompt_turns": [
+            {
+                "role": "user",
+                "content": "Translate to Korean:\n\nChrono Saga {hero} found the Grimoire \\C[1] inside the temple.",
+            }
+        ],
+        "reference": "크로노 사가의 {hero}은 사원 안에서 마도서 \\C[1]을 발견했다.",
+    }
+    # 1. Clean answer with genuinely long healthy non-repetitive CoT and low MQM -> high positive reward (~0.90)!
+    long_healthy_think = (
+        "Let us examine every proper noun and placeholder carefully before drafting. "
+        "First, Chrono Saga is a fantasy title that maps naturally to 크로노 사가 in Korean rather than 서가. "
+        "Second, the variable token {hero} must remain byte-exact with its braces intact so runtime interpolation succeeds. "
+        "Third, Grimoire should be rendered idiomatically as 마도서 instead of a stiff phonetic loanword. "
+        "Fourth, the RPG Maker color control code \\C[1] must appear in the exact clause position without spaces added. "
+        "Fifth, inside the temple corresponds smoothly to 사원 안에서 with natural Korean past-tense ending 발견했다. "
+        "Sixth, check script purity across all clauses so no stray Hanzi, Japanese kana, or leftover English words appear."
+    )
+    clean_good = score_rollout_reinforced(
+        prompt,
+        {
+            "think": long_healthy_think,
+            "answer": "**번역:**\n\n크로노 사가의 {hero}은 사원 안에서 마도서 \\C[1]을 발견했다.",
+            "finish": "stop",
+            "reasoning_tokens": 500,
+            "metricx_mqm": 3.0,
+        },
+    )
+    clean_mid = score_rollout_reinforced(
+        prompt,
+        {
+            "think": "Plan.",
+            "answer": "크로노 사가의 {hero}은 사원 안에서 마도서 \\C[1]을 발견했다.",
+            "finish": "stop",
+            "reasoning_tokens": 20,
+            "metricx_mqm": 9.0,
+        },
+    )
+    assert clean_good["passed"] and clean_mid["passed"]
+    assert clean_good["reward"] == pytest.approx(0.90, abs=1e-4)
+    assert clean_mid["reward"] == pytest.approx(0.70, abs=1e-4)
+    assert clean_good["reward"] > clean_mid["reward"]
+
+    # 2. Single EN leak -> mild negative penalty (-0.15)
+    en_leak = score_rollout_reinforced(
+        prompt,
+        {
+            "think": "Plan.",
+            "answer": "크로노 사가의 {hero}은 temple 안에서 마도서 \\C[1]을 발견했다.",
+            "finish": "stop",
+            "reasoning_tokens": 20,
+        },
+    )
+    assert not en_leak["passed"] and -0.50 < en_leak["reward"] < 0.0
+
+    # 3. Dropped placeholder or transliteration trap -> strong negative penalty
+    trap_hit = score_rollout_reinforced(
+        prompt,
+        {
+            "think": "Plan.",
+            "answer": "크로노 서가의 {hero}은 사원 안에서 그리모와르를 발견했다.",
+            "finish": "stop",
+            "reasoning_tokens": 20,
+        },
+    )
+    assert not trap_hit["passed"] and trap_hit["reward"] <= -0.45
+    assert any(r.startswith("placeholder_lost:") for r in trap_hit["reasons"])
+    assert any(r.startswith("translit_trap:") for r in trap_hit["reasons"])
+
+    # 4. Repetition loop or think_open_echo -> HARD -1.00 floor!
+    loop_hit = score_rollout_reinforced(
+        prompt,
+        {
+            "think": "Wait — I need to re-check the path.\n" * 6,
+            "answer": "크로노 사가의 {hero}은 사원 안에서 마도서 \\C[1]을 발견했다.",
+            "finish": "stop",
+            "reasoning_tokens": 60,
+        },
+    )
+    assert not loop_hit["passed"] and loop_hit["reward"] == -1.0
+    assert any(r.startswith("loop:think_open_echo") for r in loop_hit["reasons"])

@@ -444,6 +444,7 @@ def _sample_wiki_passages(
 @app.command("draft-t2-ldoc")
 def draft_t2_ldoc(
     out_file: Annotated[Path, typer.Option("--out")] = Path("data_r6/t2_long_doc/06_t2_ldoc_wiki.jsonl"),
+    wiki_dir: Annotated[Path | None, typer.Option("--wiki-dir", help="Optional Wikipedia parquet directory override")] = None,
     eval_dir: Annotated[Path, typer.Option("--eval-dir")] = Path("data/eval_suites"),
     val_dir: Annotated[Path, typer.Option("--val-dir")] = Path("data_r5/validation"),
     teacher_api: Annotated[str, typer.Option("--teacher-api")] = "http://127.0.0.1:8086/v1",
@@ -455,7 +456,11 @@ def draft_t2_ldoc(
 ) -> None:
     """Synthesize clean 22-language multi-paragraph long-document translations via Gemma-4-31B (50% planning high / 50% off)."""
     s = get_settings()
-    wiki_root = s.resolve(s.wiki_dir)
+    wiki_root = resolve_path(wiki_dir) if wiki_dir is not None else s.resolve(s.wiki_dir)
+    if not (wiki_root / "en.parquet").is_file():
+        alt = s.resolve(s.datasets_dir) / "pilot-raw" / "wikipedia"
+        if (alt / "en.parquet").is_file():
+            wiki_root = alt
     out_path = resolve_path(out_file)
     cg = ContaminationGuard.load_all(eval_dir=resolve_path(eval_dir), val_dir=resolve_path(val_dir))
 

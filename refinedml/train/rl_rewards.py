@@ -45,8 +45,34 @@ SPACED_EXT = {
     "el": "\u0370-\u03ff",
 }
 _SPACELESS_LANGS = {"ja", "zh", "th"}
-_SENT_SPLIT = re.compile(r"[.!?\u3002\uff01\uff1f\n]+")
+_SENT_SPLIT = re.compile(r"[.!?\u3002\uff1f\uff01\n]+")
 _PATH_RE = re.compile(r"`([^`\n]{3,160}[/\\][^`\n]{1,160})`")
+_PLACEHOLDER_RE = re.compile(r"(?:\\[CVNIGP]\[\d+\]|%[-+0-9.]*[sdif]|(?<!\{)\{[a-zA-Z_][a-zA-Z0-9_]{0,30}\}(?!\}))")
+_THINK_ECHO_RE = re.compile(
+    r"(?:^|\n)\s*(?:Wait\s*[\u2014\u2013\-:]\s*I\s+need\s+to\s+re-?check|Let\s+me\s+double-?check\s+the\s+path|"
+    r"Wait,\s*let\s+me\s+check\s+again)",
+    re.I,
+)
+_GLUED_MIXED_RX = re.compile(
+    r"(?:[A-Za-z]{2,}[\u0370-\u03ff\u0400-\u052f]{2,}|[\u0370-\u03ff\u0400-\u052f]{2,}[A-Za-z]{2,})"
+)
+_UK_RU_ONLY_RX = re.compile(r"[ыэъёЫЭЪЁ]")
+_KNOWN_TRANSLIT_TRAPS: tuple[tuple[str, str], ...] = (
+    ("saga", "서가"),
+    ("grimoire", "그리모와르"),
+    ("グリモワール", "그리모와르"),
+    ("revenant", "리버넌트"),
+    ("berserker", "베르세르커"),
+    ("chiaroscuro", "키아로스크로"),
+    ("ザアザア", "자아자아"),
+)
+
+try:
+    from p4_lang import _load_zh_simp_only as _load_simp_hanzi
+
+    _SIMP_HANZI: set[str] = _load_simp_hanzi()
+except Exception:
+    _SIMP_HANZI = set()
 
 
 def strip_harmless_wrapper(text: str) -> str:
@@ -81,7 +107,14 @@ def strip_harmless_wrapper(text: str) -> str:
 
 
 def detect_repetition_loop(answer: str, think: str = "") -> tuple[bool, str]:
-    """Detect word n-gram, CJK/spaceless char n-gram, or sentence-level repetition loops."""
+    """Detect word n-gram, CJK/spaceless char n-gram, sentence-level, or think-echo repetition loops.
+
+    Never penalizes healthy long reasoning — strictly detects genuine repetitive loops/tics.
+    """
+    if think:
+        echo_hits = len(_THINK_ECHO_RE.findall(think))
+        if echo_hits >= 5:
+            return True, f"think_open_echo>={echo_hits}"
     for label, txt in (("ans", answer or ""), ("think", think or "")):
         if not txt:
             continue
@@ -107,6 +140,24 @@ def detect_repetition_loop(answer: str, think: str = "") -> tuple[bool, str]:
                 if sc.most_common(1)[0][1] >= 3:
                     return True, f"ans_sent_rep>={sc.most_common(1)[0][1]}"
     return False, ""
+
+
+def _missing_placeholders(source_text: str, output_text: str) -> list[str]:
+    """Return structural placeholders/RPG control codes present in source/prompt but dropped from output."""
+    src_ph = set(_PLACEHOLDER_RE.findall(source_text or ""))
+    if not src_ph:
+        return []
+    return sorted(ph for ph in src_ph if ph not in (output_text or ""))
+
+
+def _detect_translit_traps(user_text: str, body: str, ref: str) -> list[str]:
+    """Detect known literal-transliteration traps when source contains the trigger and clean reference avoids it."""
+    u_low = (user_text or "").casefold()
+    hits: list[str] = []
+    for src_trig, bad_ko in _KNOWN_TRANSLIT_TRAPS:
+        if src_trig.casefold() in u_low and bad_ko in body and bad_ko not in (ref or ""):
+            hits.append(f"{src_trig}->{bad_ko}")
+    return hits
 
 
 def _mixed_words_ext(text: str, tgt: str) -> list[str]:
@@ -149,10 +200,14 @@ def _sentence_chrf(hyp: str, ref: str) -> float:
     return float(sacrebleu.sentence_chrf(hyp, [ref]).score)
 
 
-def score_rollout(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> dict[str, Any]:
-    """Deterministically score one candidate rollout for a pilot prompt.
+def score_rollout(prompt_rec: dict[str, Any], rollout: dict[str, Any], *, reinforced: bool = False) -> dict[str, Any]:
+    """Deterministically score one candidate rollout for a prompt.
 
-    Returns dict with keys: `reward` (float in [0, 1]), `passed` (bool), `reasons` (list[str]), `metrics` (dict).
+    - `reinforced=False` (legacy pilot): binary pass/fail gate in `[0, 1]`.
+    - `reinforced=True` (R6 Stage-3 OAPL reinforced verifier): graded penalty hierarchy in `[-1.0, +1.0]` with
+      severe loop/stall floor (`-1.00`), script-mixing penalty (`-0.65`), EN/3rd-lang leakage penalty (`-0.45..-0.70`),
+      path/placeholder/translit-trap penalty (`-0.75`), and wrapper-stripped MetricX-24 QE quality reward (`[0.50, 1.00]`).
+      Never penalizes healthy long CoT or harmless `**Translation:**` chat wrappers.
     """
     slice_name = str(prompt_rec.get("slice", "trans_high"))
     effort = str(prompt_rec.get("effort", "high"))
@@ -170,32 +225,52 @@ def score_rollout(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> dict[s
 
     reasons: list[str] = []
     metrics: dict[str, Any] = {"rtok": rtok, "ans_chars": len(answer)}
+    penalty = 0.0
+    hard_loop_floor = False
 
-    # Universal reliability gates
+    # 1. Universal reliability & heavy loop gates (NEVER penalizes healthy long CoT!)
     if finish not in ("stop", "tool_calls") and not (
         slice_name == "preserve" and finish == "length" and answer.strip()
     ):
         reasons.append(f"bad_finish:{finish or 'none'}")
+        hard_loop_floor = True
     if not answer.strip() and not tool_calls:
         reasons.append("empty_output")
+        penalty += 0.90
     if "</think>" in answer or "<think>" in answer:
         reasons.append("stray_think_tag")
+        penalty += 0.75
     looped, loop_why = detect_repetition_loop(answer, think)
     if looped:
         reasons.append(f"loop:{loop_why}")
+        hard_loop_floor = True
 
-    if slice_name in ("trans_high", "translit", "ja_conv_pp0"):
-        body = strip_harmless_wrapper(answer) if slice_name in ("trans_high", "translit") else answer
-        if not body.strip():
+    if slice_name in ("trans_high", "trans_long", "translit", "ja_conv_pp0", "batch"):
+        is_trans = slice_name in ("trans_high", "trans_long", "translit")
+        body = strip_harmless_wrapper(answer) if is_trans else answer
+        if not body.strip() and not tool_calls:
             reasons.append("empty_body")
-        if tgt:
+            penalty += 0.90
+        if tgt and body.strip():
+            # 2. Script mixing penalty (문자 혼입 감점)
             f_runs = [r for r in foreign_where(body, tgt, user_text) if len(r) >= 2]
             metrics["foreign_runs"] = len(f_runs)
             if f_runs:
                 reasons.append(f"other_script:{f_runs[0][:24]}")
+                penalty += 0.65
+            if tgt == "ja" and _SIMP_HANZI and any(ch in _SIMP_HANZI for ch in body if ch not in user_text):
+                reasons.append("ja_simp_hanzi")
+                penalty += 0.65
+            if tgt == "uk" and _UK_RU_ONLY_RX.search(body) and not _UK_RU_ONLY_RX.search(user_text):
+                reasons.append("uk_ru_letters")
+                penalty += 0.65
+            glued = _GLUED_MIXED_RX.search(body)
+            if glued and glued.group(0) not in user_text:
+                reasons.append(f"glued_script:{glued.group(0)[:24]}")
+                penalty += 0.65
+
+            # 3. Leakage penalty (누수 감점: untranslated EN on non-Latin + mixed words)
             if tgt in NOT_LATIN_EXT:
-                # For translations into non-Latin scripts, do NOT whitelist every English source word — only allow
-                # lowercase Latin words that legitimately appear in the clean reference (or user text for ja_conv).
                 ref_words = {w.lower() for w in WORD.findall(bare(ref))}
                 allowed_latin = (user_words | ref_words) if slice_name == "ja_conv_pp0" else ref_words
                 en_slips = sorted(words_of(body, allowed_latin))
@@ -204,21 +279,43 @@ def score_rollout(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> dict[s
                 metrics["mixed_words"] = len(mx)
                 if en_slips:
                     reasons.append(f"en_leak:{en_slips[0]}")
+                    penalty += 0.45 if len(en_slips) == 1 else 0.70
                 if mx:
                     reasons.append(f"mixed_word:{mx[0][:24]}")
+                    penalty += 0.65
+
+            # 4. Placeholder / control-code & transliteration-trap penalty (구조·음차 함정 감점)
+            if reinforced:
+                out_blob = body + "\n" + json.dumps(tool_calls, ensure_ascii=False)
+                miss_ph = _missing_placeholders(user_text, out_blob)
+                if miss_ph:
+                    reasons.append(f"placeholder_lost:{miss_ph[0]}")
+                    penalty += 0.75
+                traps = _detect_translit_traps(user_text, body, ref)
+                if traps:
+                    reasons.append(f"translit_trap:{traps[0]}")
+                    penalty += 0.75
 
         if reasons:
-            return {"reward": 0.0, "passed": False, "reasons": reasons, "metrics": metrics}
+            if not reinforced:
+                return {"reward": 0.0, "passed": False, "reasons": reasons, "metrics": metrics}
+            rew = -1.0 if hard_loop_floor else round(max(-0.65, 0.30 - penalty), 4)
+            return {"reward": rew, "passed": False, "reasons": reasons, "metrics": metrics}
 
-        if slice_name == "ja_conv_pp0":
-            # Pure binary RLVR for Japanese pp=0 prose purity & non-repetition
+        if slice_name in ("ja_conv_pp0", "batch"):
             return {"reward": 1.0, "passed": True, "reasons": [], "metrics": metrics}
 
-        # Wrapper-invariant semantic fidelity bonus in [0.50, 1.00]
-        if ref.strip():
+        # 5. Wrapper-invariant true translation quality bonus in [0.50, 1.00]:
+        # Prefer wrapper-stripped MetricX-24 QE (`metricx_mqm` in [0, 25], lower=better) when scored!
+        mqm = rollout.get("metricx_mqm")
+        if mqm is not None:
+            mqm_f = max(0.0, min(25.0, float(mqm)))
+            metrics["metricx_mqm"] = round(mqm_f, 3)
+            # Linear quality map: mqm 0 -> 1.00, mqm 5 -> 0.833, mqm 10 -> 0.667, mqm >= 15 -> 0.50
+            reward = round(1.0 - min(1.0, mqm_f / 15.0) * 0.50, 4)
+        elif ref.strip():
             chrf = _sentence_chrf(body, ref)
             metrics["stripped_chrf"] = round(chrf, 2)
-            # Soft linear scaling on [30, 80] -> [0.50, 1.00]; clean answers always beat any failed rollout (0.0)
             bonus = max(0.0, min(1.0, (chrf - 30.0) / 50.0))
             reward = round(0.50 + 0.50 * bonus, 4)
         else:
@@ -226,17 +323,14 @@ def score_rollout(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> dict[s
         return {"reward": reward, "passed": True, "reasons": [], "metrics": metrics}
 
     if slice_name == "preserve":
-        # Genuine empty-think collapse on high/xhigh reasoning prompts (allow concise final-summary thinking >=1 word)
         if effort in ("high", "xhigh") and not think.strip():
             reasons.append(f"cot_collapsed:rtok={rtok}")
-        # Verbatim path preservation check: if a basename from prompt paths appears in output/tools,
-        # verify no corrupted/mangled variant replaced it when the full path is referenced.
+            penalty += 0.75
         prompt_paths = extract_prompt_paths(prompt_turns)
         if prompt_paths:
             out_blob = answer + "\n" + json.dumps(tool_calls, ensure_ascii=False)
             for pp in prompt_paths:
                 base = pp.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-                # Only flag if the exact path is missing while another path with the same basename was invented
                 if (
                     len(base) >= 5
                     and base in out_blob
@@ -245,12 +339,21 @@ def score_rollout(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> dict[s
                     and re.search(r"[^\s`\"']/" + re.escape(base), out_blob)
                 ):
                     reasons.append(f"path_mutated:{pp[:48]}")
+                    penalty += 0.75
                     break
         if reasons:
-            return {"reward": 0.0, "passed": False, "reasons": reasons, "metrics": metrics}
+            if not reinforced:
+                return {"reward": 0.0, "passed": False, "reasons": reasons, "metrics": metrics}
+            rew = -1.0 if hard_loop_floor else round(max(-0.65, 0.30 - penalty), 4)
+            return {"reward": rew, "passed": False, "reasons": reasons, "metrics": metrics}
         return {"reward": 1.0, "passed": True, "reasons": [], "metrics": metrics}
 
-    raise ValueError(f"Unknown RL pilot slice: {slice_name}")
+    raise ValueError(f"Unknown RL slice: {slice_name}")
+
+
+def score_rollout_reinforced(prompt_rec: dict[str, Any], rollout: dict[str, Any]) -> dict[str, Any]:
+    """Convenience wrapper for R6 Stage-3 OAPL reinforced verifier scoring (`[-1.0, +1.0]`)."""
+    return score_rollout(prompt_rec, rollout, reinforced=True)
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:

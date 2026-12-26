@@ -21,7 +21,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from refinedml.train.rl_rewards import build_pilot_prompts, score_rollout
+from refinedml.train.rl_rewards import build_pilot_prompts, score_rollout, strip_harmless_wrapper
 from refinedml.train.train_lora import WRITE as DEFAULT_WRITE_TOOL
 
 
@@ -174,6 +174,10 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--limit", type=int, default=0, help="Optional cap on number of prompts")
+    ap.add_argument("--reinforced", action="store_true", help="Use R6 reinforced verifier [-1.0, +1.0] penalties")
+    ap.add_argument("--metricx", action="store_true", help="Attach wrapper-stripped MetricX-24 QE to trans/ldoc rollouts")
+    ap.add_argument("--metricx-device", default="cpu")
+    ap.add_argument("--metricx-batch", type=int, default=8)
     a = ap.parse_args()
 
     if a.build_from is not None:
@@ -237,7 +241,7 @@ def main() -> None:
         for fut in concurrent.futures.as_completed(fut_map):
             pi, _g, p = fut_map[fut]
             raw = fut.result()
-            scored = score_rollout(p, raw)
+            scored = score_rollout(p, raw, reinforced=a.reinforced)
             raw.update(scored)
             results_by_pi[pi].append(raw)
             total_rollouts_done += 1
@@ -246,10 +250,12 @@ def main() -> None:
                 rec = {
                     "id": p["id"],
                     "source_id": p.get("source_id"),
+                    "domain": p.get("domain"),
                     "slice": p["slice"],
                     "lang": p.get("lang"),
                     "effort": p["effort"],
                     "tools": p.get("tools", False),
+                    "reference": p.get("reference", ""),
                     "prompt_turns": p["prompt_turns"],
                     "rollouts": grp,
                 }
@@ -264,8 +270,75 @@ def main() -> None:
                         flush=True,
                     )
 
-    # Print pre-training reward & contrast distribution diagnostic
+    # Optional wrapper-stripped MetricX-24 QE scoring pass on clean trans/ldoc/translit rollouts
     all_groups = [json.loads(ln) for ln in a.out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if a.metricx and all_groups:
+        import os as _os
+        import sys as _sys
+
+        _scripts = str(Path(__file__).resolve().parents[1] / "eval" / "scripts")
+        if _scripts not in _sys.path:
+            _sys.path.insert(0, _scripts)
+        _cwd = _os.getcwd()
+        try:
+            import p4_qe as P4QE
+        finally:
+            _os.chdir(_cwd)
+
+        pairs: list[tuple[str, str]] = []
+        refs_idx: list[tuple[int, int]] = []
+        for gi, g in enumerate(all_groups):
+            if g.get("slice") not in ("trans_high", "trans_long", "translit"):
+                continue
+            u0 = next((str(t.get("content") or "") for t in g["prompt_turns"] if t.get("role") == "user"), "")
+            src = u0.split("\n\n", 1)[1].strip() if "\n\n" in u0 else u0.strip()
+            if not src:
+                continue
+            # Truncate long-doc source/hyp to first ~1600 chars (4 paragraphs) matching p4_qe.py ldoc convention
+            if len(src) > 1800:
+                src_ps = [p.strip() for p in src.split("\n\n") if p.strip()]
+                src_head, acc_n = [], 0
+                for p_txt in src_ps:
+                    src_head.append(p_txt)
+                    acc_n += len(p_txt)
+                    if acc_n > 1600 or len(src_head) == 4:
+                        break
+                src = "\n\n".join(src_head)
+            for ri, r in enumerate(g["rollouts"]):
+                if not r.get("passed") or r.get("metricx_mqm") is not None:
+                    continue
+                hyp = strip_harmless_wrapper(str(r.get("answer") or ""))
+                if not hyp:
+                    continue
+                if len(hyp) > 2000:
+                    hyp_ps = [p.strip() for p in hyp.split("\n\n") if p.strip()]
+                    hyp = "\n\n".join(hyp_ps[:4])
+                pairs.append((src, hyp))
+                refs_idx.append((gi, ri))
+        if pairs:
+            t_mq = time.time()
+            print(
+                f"[rollout] Scoring {len(pairs)} wrapper-stripped translation rollouts with MetricX-24 QE "
+                f"(device={a.metricx_device}, batch={a.metricx_batch})...",
+                flush=True,
+            )
+            mq_scores = P4QE.score_pairs(pairs, a.metricx_device, a.metricx_batch)
+            for (gi, ri), sc in zip(refs_idx, mq_scores, strict=True):
+                all_groups[gi]["rollouts"][ri]["metricx_mqm"] = round(float(sc), 4)
+                rescored = score_rollout(all_groups[gi], all_groups[gi]["rollouts"][ri], reinforced=a.reinforced)
+                all_groups[gi]["rollouts"][ri].update(rescored)
+            tmp_out = a.out.with_suffix(".jsonl.tmp")
+            with tmp_out.open("w", encoding="utf-8", newline="\n") as fh:
+                for g in all_groups:
+                    fh.write(json.dumps(g, ensure_ascii=False) + "\n")
+            tmp_out.replace(a.out)
+            print(
+                f"[rollout] MetricX-24 QE complete ({len(pairs)} pairs in {time.time() - t_mq:.1f}s, "
+                f"mean_mqm={sum(mq_scores)/len(mq_scores):.2f})",
+                flush=True,
+            )
+
+    # Print pre-training reward & contrast distribution diagnostic
     by_slice: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
     for g in all_groups:
         by_slice[g["slice"]].append(g)
