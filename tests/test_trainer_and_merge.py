@@ -104,7 +104,8 @@ def test_dataset_kl_only_flag_and_trainer_cli_arg_forwarding(tmp_path: Path) -> 
         think_kl_weight=0.15,
         kl_only_weight=0.75,
         kl_only_per_step=2,
-        script_ban_detach=True,
+        script_ban_answer=0.45,
+        script_ban_english_answer=0.40,
     )
     args = _trainer_args(
         hp,
@@ -118,7 +119,7 @@ def test_dataset_kl_only_flag_and_trainer_cli_arg_forwarding(tmp_path: Path) -> 
     assert "--think-kl-weight" in args and args[args.index("--think-kl-weight") + 1] == "0.15"
     assert "--kl-only-weight" in args and args[args.index("--kl-only-weight") + 1] == "0.75"
     assert "--kl-only-per-step" in args and args[args.index("--kl-only-per-step") + 1] == "2"
-    assert "--script-ban-detach" in args
+    assert "--script-ban-detach" not in args
 
 
 def test_single_round_q8_from_bf16_eliminates_dead_zone_attenuation() -> None:
@@ -268,44 +269,60 @@ def test_audit3_contamination_guard_and_kl_only_purity(tmp_path: Path) -> None:
     assert check_kl_only_rollout_purity("Test UTF-8 string '日本'.", "Handles UTF-8 '日本' properly.", "Debug UTF-8 log truncation in Go") is None
 
 
-def test_peer_review_fixes_detach_grad_n_eng_and_qat_guard() -> None:
-    """Verify peer-review P0 fixes: script_ban_detach yields 0.0 gradient on allowed tokens, n_eng counts strictly
-    non-Latin (gid > 0) active tokens, and Q8_0 PTQ identity guard rejects subtle QAT shifts."""
+def test_script_ban_cone_convergence_n_eng_and_qat_guard() -> None:
+    """Verify full-normalizer script_ban_loss converges cleanly on a positive-cone frozen lm_head (no norm collapse),
+    n_eng counts strictly non-Latin (gid > 0) active tokens, and Q8_0 PTQ identity guard rejects subtle QAT shifts."""
     from engines.strata.merge_peft_gguf import MG, gap
     from refinedml.train.train_lora import script_ban_loss
 
-    # 1. script_ban_loss(..., detach=True): zero gradient on allowed tokens, positive gradient on banned tokens;
-    #    n_eng excludes Latin (gid == 0) tokens.
+    # 1. n_eng excludes Latin (gid == 0) tokens and banned tokens receive positive gradient
     group_of = torch.tensor([0, 0, 2, 2, 1, 0], dtype=torch.long)  # 0=latin, 1=han, 2=kana
     foreign = torch.zeros((9, 6), dtype=torch.bool)
     foreign[2, 4] = True  # han (tok 4) foreign to kana (gid 2)
     foreign[0, 2] = True  # kana (tok 2) foreign to latin (gid 0)
     english = torch.tensor([False, True, False, False, False, True], dtype=torch.bool)  # tok 1 & 5 are English words
 
-    # Sequence: latin (tok 0), kana (tok 2), kana (tok 3) -> inside positions 0 (latin) & 1 (kana)
     logits = torch.tensor(
         [
-            [2.0, 0.5, 1.5, 0.1, 0.1, 0.1],  # pos 0: latin; banned=tok2
-            [0.2, 1.8, 2.5, 1.0, 1.6, 0.2],  # pos 1: kana; banned_script=tok4, banned_eng=tok1,5; allowed=tok0,2,3
-            [0.1, 0.1, 2.0, 1.0, 0.1, 0.1],  # pos 2: last token (exempt)
+            [2.0, 0.5, 1.5, 0.1, 0.1, 0.1],
+            [0.2, 1.8, 2.5, 1.0, 1.6, 0.2],
+            [0.1, 0.1, 2.0, 1.0, 0.1, 0.1],
         ],
         requires_grad=True,
     )
     want = torch.tensor([0, 2, 3], dtype=torch.long)
-    tot, n_ban, words, n_eng = script_ban_loss(logits, want, group_of, foreign, 3e-4, english, "hinge", True)
+    tot, n_ban, words, n_eng = script_ban_loss(logits, want, group_of, foreign, 3e-4, english, "hinge")
     assert n_ban == 3 and n_eng == 2, f"expected n_ban=3, n_eng=2 (non-Latin only), got {n_ban}, {n_eng}"
     (tot + words).backward()
     grad = logits.grad
     assert grad is not None
-    # On pos 1 (kana): allowed tokens are 0, 2, 3 (neither foreign[2] nor english) -> detach MUST give exact 0 grad!
-    assert float(grad[1, 0].abs()) < 1e-6
-    assert float(grad[1, 2].abs()) < 1e-6
-    assert float(grad[1, 3].abs()) < 1e-6
-    # Banned tokens 4 (han) and 1 (english) MUST receive positive gradient (pushing logits DOWN)
     assert float(grad[1, 4]) > 1e-3
     assert float(grad[1, 1]) > 1e-3
 
-    # 2. Q8_0 PTQ identity guard rejects 0.6% QAT shift while accepting direct PTQ Q8_0
+    # 2. Multi-step convergence under correlated positive-cone frozen lm_head (cos ~ +0.33, like Qwen4)
+    torch.manual_seed(0)
+    v_sz, d_sz = 400, 32
+    cone = torch.nn.functional.normalize(torch.randn(d_sz), dim=0)
+    w_head = torch.nn.functional.normalize(0.6 * cone[None, :] + 0.8 * torch.randn(v_sz, d_sz), dim=-1) * 3.0
+    g_cone = torch.full((v_sz,), 2, dtype=torch.long)
+    g_cone[200:] = 1
+    f_cone = torch.zeros((9, v_sz), dtype=torch.bool)
+    f_cone[2, 200:] = True
+    h = (w_head[0] / w_head[0].norm() * 4.0).clone().detach().requires_grad_(True)
+    opt = torch.optim.SGD([h], lr=0.15)
+    want_cone = torch.tensor([0, 0], dtype=torch.long)
+    p_f_init = float(torch.softmax(h.detach() @ w_head.T, dim=-1)[200:].sum())
+    for _ in range(30):
+        opt.zero_grad()
+        z = (h @ w_head.T).unsqueeze(0).expand(2, -1)
+        ce = torch.nn.functional.cross_entropy(z[:1], want_cone[:1])
+        b_loss, _, _, _ = script_ban_loss(z, want_cone, g_cone, f_cone, 3e-4)
+        (ce + 0.85 * b_loss).backward()
+        opt.step()
+    p_f_final = float(torch.softmax(h.detach() @ w_head.T, dim=-1)[200:].sum())
+    assert p_f_final < p_f_init * 0.15 and float(h.norm()) >= 3.5
+
+    # 3. Q8_0 PTQ identity guard rejects 0.6% QAT shift while accepting direct PTQ Q8_0
     rng = np.random.default_rng(7)
     w = rng.normal(0.0, 0.02, size=(64, 512)).astype(np.float32)
     g_ptq = MG.decode(MG.encode(w, "Q8_0"), "Q8_0", 64, 512)
@@ -482,7 +499,7 @@ def test_encode_conv_qwen4_tight_protocol_and_script_ban_short_circuit() -> None
     logits = torch.tensor([[1.0, 2.0, 3.0, 0.5], [0.5, 2.0, 3.0, 1.0]], requires_grad=True)
     want = torch.tensor([1, 1], dtype=torch.long)
     tot, n_ban, words, n_eng = tl.script_ban_loss(
-        logits, want, group_of, foreign, 3e-4, pos_w=torch.zeros(2), detach=True
+        logits, want, group_of, foreign, 3e-4, pos_w=torch.zeros(2)
     )
     assert n_ban == 0 and n_eng == 0 and float(tot) == 0.0 and float(words) == 0.0
 
@@ -500,8 +517,8 @@ def test_script_ban_loss_blocks_cross_row_eos_bridge() -> None:
     want = torch.tensor([1, eos_id, 2], dtype=torch.long)
     logits = torch.tensor([[0.0, 0.0, 5.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float32)
 
-    tot_bridged, _, _, _ = tl.script_ban_loss(logits, want, group_of, foreign, 3e-4, detach=True, eos_id=None)
-    tot_blocked, _, _, _ = tl.script_ban_loss(logits, want, group_of, foreign, 3e-4, detach=True, eos_id=eos_id)
+    tot_bridged, _, _, _ = tl.script_ban_loss(logits, want, group_of, foreign, 3e-4, eos_id=None)
+    tot_blocked, _, _, _ = tl.script_ban_loss(logits, want, group_of, foreign, 3e-4, eos_id=eos_id)
     assert float(tot_bridged) == 0.0  # old cross-row bridge falsely exempted position 0
     assert float(tot_blocked) > 0.5   # with eos_id, position 0 is NOT exempted across <|im_end|>
 

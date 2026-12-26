@@ -5,7 +5,7 @@
 #       * Rebalanced `data_r5/` corpus (`-> en` <=15%, expanded ja/el/pl/cs/uk/nl/sv/th/ko `high`, Sandglass-style
 #         clean single-line/syllable `off` shard, 0% Muse 1.5, 0% synthetic agentic CE, 0% markdown essay CE)
 #       * Opening + `at_end` (`<|im_end|>`) `focus` pairs on 100% of direct-translation rows (`kl_exempt_focus=true`)
-#       * Restored prose-only answer script-ban (`0.55 / 0.50`, <think>/code/backticks exempt)
+#       * Restored prose-only answer script-ban (`0.45 / 0.40`, sum `0.85 < 1.0`, <think>/code/backticks exempt)
 #       * Option B anti-shortcut design: ~89% pure `effort="off"` direct SFT + ~11% non-copying planning-`<think>`
 #         `high`/`xhigh` rows (strictly verified <25% overlap, zero verbatim translation in `<think>`), with
 #         `--think-ce-weight = 0.0` and `--think-kl-weight = 0.0` on off-policy supervised `<think>` so 100% of
@@ -19,7 +19,7 @@
 
 [run]
 name = "r5a"
-description = "Stage 1 r5a Option-B Multilingual SFT (o_proj+shared_expert ONLY, off-primary + non-copying planning high, think_ce=0/think_kl=0, script_ban_detach, on-policy stock kl_only)"
+description = "Stage 1 r5a Option-B Multilingual SFT (o_proj+shared_expert ONLY, off-primary + non-copying planning high, think_ce=0/think_kl=0, sub-unity script-ban 0.45/0.40, on-policy stock kl_only)"
 
 [paths]
 weights = "weights/Qwen4-35B-A3B"
@@ -62,13 +62,12 @@ checkpoint = true
 save_every = 60
 
 # Restored prose-only script-hinge regularization (0.0 inside <think>, code, inline backticks, tool calls, & kl_only):
-# `script_ban_detach = true` guarantees zero upward push on allowed wrong tokens (zero CE reversal).
+# Full softmax normalizer (preserves frozen lm_head cone cancellation) with sum 0.45 + 0.40 = 0.85 < 1.0 (zero CE reversal).
 script_ban = 0.0
 script_ban_english = 0.0
-script_ban_answer = 0.55
-script_ban_english_answer = 0.50
+script_ban_answer = 0.45
+script_ban_english_answer = 0.40
 script_ban_eps = 3e-4
-script_ban_detach = true
 exempt_tool_calls = true
 
 # Selective forward-KL anchor on supervised answers + zero off-policy <think> CE/KL + stratified on-policy stock anchors:
