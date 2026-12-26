@@ -2124,7 +2124,7 @@ def run(
         node_vars = node_runtime_vars(node, variables)
         cmd_str = render_task_cmd(t, node, variables)
         if not dry_run and not abort_event.is_set() and t.role == "teacher":
-            from refinedml.result_sync import collect_remote_results, push_tag_inputs_to_remote
+            from refinedml.result_sync import push_tag_inputs_to_remote, sync_results_from_remote
 
             # Always pull upstream eval results from remote SSH nodes first so local teachers see
             # remote eval outputs (e.g., eval-core-s0 on a peer node) and remote teachers get merged inputs.
@@ -2134,7 +2134,7 @@ def run(
             with sync_lock:
                 if has_remote:
                     try:
-                        collect_remote_results(
+                        sync_results_from_remote(
                             cfg,
                             tag=tag,
                             run_name=run_name,
@@ -2368,7 +2368,15 @@ def run(
                 done_futs, _ = wait(list(futures.keys()), return_when=FIRST_COMPLETED)
                 for fut in done_futs:
                     tid = futures.pop(fut)
-                    _, rc, actual_min = fut.result()
+                    try:
+                        _, rc, actual_min = fut.result()
+                    except Exception as exc:
+                        typer.echo(
+                            f"[schedule] INTERNAL ERROR in worker `{tid}`: {type(exc).__name__}: {exc}",
+                            err=True,
+                        )
+                        rc = 1
+                        actual_min = 0.05
                     with lock:
                         slot_map = {s.task_id: s for s in state.slots}
                         sl = slot_map[tid]
