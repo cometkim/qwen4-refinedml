@@ -1804,3 +1804,67 @@ def test_detect_eval_progress_reads_insttrans_shards_and_gates_score_summary(
     assert prog["eval-insttrans-b"]["done"] == 99
     assert prog["eval-insttrans-b"]["progress_pct"] == pytest.approx(33.0, abs=0.2)
     assert "score-summary" not in prog
+
+
+def test_topology_hard_abort_kills_inflight_sibling_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When any hard-required task fails, the scheduler must immediately persist state.status='failed' and terminate
+    all in-flight sibling processes across nodes instead of waiting for them to finish in pool.shutdown(wait=True)."""
+    import sys
+    import threading
+    import time
+
+    from refinedml.scheduler import _abort_active_runs, _run_on_node
+
+    node_a = NodeProfile(id="n-a", label="Node A", transport="local", capabilities=["step"])
+    active_runs: dict = {}
+    proc_lock = threading.Lock()
+    abort_ev = threading.Event()
+
+    # Start a 30s sleeping sibling in a background thread
+    t0 = time.monotonic()
+    rc_holder: list[int] = []
+
+    def _run_sleeper() -> None:
+        rc = _run_on_node(
+            node_a,
+            f'"{sys.executable}" -c "import time; time.sleep(30)"',
+            {},
+            dry_run=False,
+            task_id="sib-sleep",
+            run_name="abort-test",
+            active_runs=active_runs,
+            proc_lock=proc_lock,
+            abort_event=abort_ev,
+        )
+        rc_holder.append(rc)
+
+    th = threading.Thread(target=_run_sleeper, daemon=True)
+    th.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        with proc_lock:
+            if "sib-sleep" in active_runs:
+                break
+        time.sleep(0.05)
+    assert "sib-sleep" in active_runs
+
+    abort_ev.set()
+    killed = _abort_active_runs(active_runs, proc_lock)
+    th.join(timeout=8.0)
+    elapsed = time.monotonic() - t0
+    assert killed == ["sib-sleep"]
+    assert not th.is_alive(), "sibling process was not terminated by topology hard-abort"
+    assert elapsed < 8.0, f"hard-abort took {elapsed:.1f}s instead of killing immediately"
+    assert rc_holder and rc_holder[0] != 0
+
+
+def test_dashboard_failed_bar_never_painted_green_and_eval_strip_shows_failed() -> None:
+    """Failed Gantt bars must never be buried under 100% green .prog fill, and eval-prog-strip must mark failed slots red."""
+    from refinedml.dashboard import _WEB_HTML
+
+    assert "seg.status === 'failed') && barPct > 0" not in _WEB_HTML
+    assert "if (sl && sl.status === 'failed')" in _WEB_HTML
+    assert "s.status === 'failed' ? '<span class=\"pill off\">failed</span>'" in _WEB_HTML
+

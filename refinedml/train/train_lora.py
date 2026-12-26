@@ -867,7 +867,7 @@ def ban_term(log_mass, lse, eps, form, summed=True):
     return t.sum() if summed else t
 
 
-def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hinge", detach=False, pos_w=None, word_w=None, g_override=None, eos_id=None):
+def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hinge", pos_w=None, word_w=None, g_override=None, eos_id=None):
     """the script-ban loss of a chunk's tokens, summed; how many tokens carry it; and the English part of it, summed:
     where a token of one script is to come, the probability of a token of a script that one never writes, brought under
     EPS and no further (a hinge: what is under it costs nothing, so the model keeps a Chinese name in brackets or a Latin
@@ -878,31 +878,10 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
     where a token of a script other than Latin is to come - a part of its own, on the same condition.
     POS_W, WORD_W: a weight a position (aligned with WANT; ones where None) - the hinge of an answer's tokens weighed
     against a reasoning's (loss_of, --script-ban-answer): a position's term is multiplied by it, and its gradient too.
-    DETACH (--script-ban-detach): the log of the banned mass is taken over a sum over every token whose allowed part is
-    held fast - the same value, the same gradient on the banned tokens, and none on an allowed one.  Without it the
-    hinge is the cross-entropy of the allowed set as a whole, and its gradient on an allowed token j is -(lambda - 1) p_j:
-    every token the model already favours among those allowed is pushed up in proportion to its probability, the right
-    one and a wrong one alike, and where a wrong one leads the right one by more than 1 / (lambda - 1) the wrong one
-    gains on it - the cross-entropy is reversed (lambda 6 where the two hinges are both over the margin: a lead of 0.2 is
-    enough).  The round p4t's validation loss, 0.591 against p4j's 0.495 with the exemption in, is that: the loops of
-    the reasoning are its habit tokens pushed up.  The research feedback of 2026-12-08, second answer"""
+    Note: always uses the full softmax normalizer `lse` (never detaching the allowed partition) so the frozen `lm_head`
+    positive vocab-cone direction cancels out via `E_F[w] - E_A[w]` instead of shrinking `||h||` and blowing up entropy.
+    Keep combined answer hinge weights (`script_ban_answer + script_ban_english_answer`) < 1.0 to avoid CE reversal."""
     lse = torch.logsumexp(logits, dim=-1)
-
-    def whole(of, at):
-        """the log of the sum over every token at the positions AT, for the hinge on the log of the banned mass: the
-        softmax's own, or - DETACH - the banned mass OF over a sum whose allowed part is held fast (the whole less the
-        banned: no tensor the vocabulary wide is made for it).  The mass is held under one: at one exactly, by rounding -
-        the allowed tokens a hair above nothing - the log of what is left would be void (NaN), and the loss with it.
-        For the form "logit" (the log of the banned mass against the allowed, on the condition DETACH is on): the log of
-        the allowed sum alone, held fast - the banned mass's logit is log Z_F - log Z_A, and its gradient on a banned
-        token is p(k | F) at every mass, where the log's is (1 - P_F) p(k | F): a log hinge pushes a hair over the margin
-        as hard as a spike and nothing at all at the top; the logit's pushes at the top too, never more than the weight"""
-        if not detach:
-            return lse[at]
-        allowed = lse[at] + torch.log1p(-(of - lse[at]).exp().clamp(0.0, 1.0 - 1e-7))
-        if form == "logit":
-            return allowed.detach() if detach else allowed
-        return torch.logaddexp(of, allowed.detach())
 
     total = logits.new_zeros(())
     of_english = logits.new_zeros(())
@@ -953,7 +932,7 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
             kept = kept[pos_w[kept] > 0]
         if kept.numel():
             of_foreign = torch.logsumexp(logits[kept].masked_fill(~foreign[gid], float("-inf")), dim=-1)
-            t_ = ban_term(of_foreign, whole(of_foreign, kept), eps, form, pos_w is None)
+            t_ = ban_term(of_foreign, lse[kept], eps, form, pos_w is None)
             total = total + (t_ if pos_w is None else (t_ * pos_w[kept]).sum())
         if english is not None and gid != 0:            # on every position of the script, whatever the other hinge: its own condition
             exempt_words = ~inside                      # no hinge where the learned text goes on with an English word
@@ -964,7 +943,7 @@ def script_ban_loss(logits, want, group_of, foreign, eps, english=None, form="hi
                 kept = kept[word_w[kept] > 0]
             if kept.numel():
                 of_words = torch.logsumexp(logits[kept].masked_fill(~english, float("-inf")), dim=-1)
-                t_ = ban_term(of_words, whole(of_words, kept), eps, form, word_w is None)
+                t_ = ban_term(of_words, lse[kept], eps, form, word_w is None)
                 of_english = of_english + (t_ if word_w is None else (t_ * word_w[kept]).sum())
     return total, n, of_english, n_eng
 
@@ -1029,10 +1008,9 @@ def ban_banner(a, group_of, foreign, english):
     said = ""
     if a.script_ban_answer != a.script_ban or (eng_on and a.script_ban_english_answer != a.script_ban_english):
         said = "; in an answer at %.2f%s" % (a.script_ban_answer, ", the English words at %.2f" % a.script_ban_english_answer if eng_on else "")
-    return "the script-ban loss on, at %.2f (under %.0e%s%s%s%s): the tokens with letters of a script a group never writes: %s" % (
+    return "the script-ban loss on, at %.2f (under %.0e%s%s%s): the tokens with letters of a script a group never writes: %s" % (
         a.script_ban, a.script_ban_eps, "; the English words at %.2f" % a.script_ban_english if eng_on else "",
         "" if a.script_ban_form == "hinge" else "; %s" % a.script_ban_form, said,
-        "; the allowed part of its normalizer held fast (no push on an allowed token)" if a.script_ban_detach else "",
         ", ".join("%s %d" % (g, int(foreign[i].sum())) for i, g in enumerate(GROUPS)))
 
 
@@ -1300,13 +1278,9 @@ def main():
     ap.add_argument("--parity", action="store_true", help="the losses of a few examples alone against the same in padded passes, then exit")
     ap.add_argument("--eval-only", action="store_true", help="no training: the cross-entropy of --resume's adapter (the original model without "
                                                           "--resume) on --val's lines, printed as at a round's end and by kind of line, then exit")
-    ap.add_argument("--script-ban-form", choices=("hinge", "square", "unlike", "logit"), default="hinge", help="the shape of the script-ban loss over its margin: a hinge on the log of the "
+    ap.add_argument("--script-ban-form", choices=("hinge", "square", "unlike"), default="hinge", help="the shape of the script-ban loss over its margin: a hinge on the log of the "
                                                     "banned mass (the same push a hair over the margin as at a spike, and nothing at the top), that hinge squared (the push "
-                                                    "grows with the spike), the unlikelihood of the mass itself (the push in proportion to the mass), or a hinge on the "
-                                                    "logit of the mass with --script-ban-detach (the push p(k | F) at every mass: ban_term, script_ban_loss's whole)")
-    ap.add_argument("--script-ban-detach", action="store_true", help="the script-ban loss pushes the banned tokens down and none of the allowed ones up (the "
-                                                     "allowed part of its normalizer held fast: script_ban_loss, DETACH) - without it every token the model "
-                                                     "already favours among the allowed ones is pushed up in proportion to its probability, the wrong ones too")
+                                                    "grows with the spike), or the unlikelihood of the mass itself (the push in proportion to the mass)")
     ap.add_argument("--diag", action="append", help="with --eval-only: a file of lines to read under the adapter for the probability of the other "
                                                     "scripts' tokens at every token of a script (forb_diag); once for every file")
     ap.add_argument("--diag-limit", type=int, default=0, help="only the first N lines of a --diag file")
@@ -1992,7 +1966,7 @@ def main():
                     del ref_logits
                 if not with_ban:                            # zeros, that the chunks' pieces sum (None would not)
                     return ce, 0.0, 0, 0.0, 0, kl_val, klo_val
-                banned, n_ban, words, n_eng = script_ban_loss(logits, y, group_of, foreign, a.script_ban_eps, english, a.script_ban_form, a.script_ban_detach, p, q, go, eos_id=pad_id)
+                banned, n_ban, words, n_eng = script_ban_loss(logits, y, group_of, foreign, a.script_ban_eps, english, a.script_ban_form, p, q, go, eos_id=pad_id)
                 return ce, banned, n_ban, words, n_eng, kl_val, klo_val
             if not (chunk and a.head_chunk and states.shape[0] > a.head_chunk):
                 ce, banned, n_ban, words, n_eng, kl_sum, klo_sum = piece(states, want, wt, None if pw is None else pw, None if pwe is None else pwe, g_ov, ref_states, kl_w, klo_w)

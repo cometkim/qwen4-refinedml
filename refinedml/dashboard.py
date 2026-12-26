@@ -4453,10 +4453,15 @@ async function refresh() {
     renderTrainMetrics(d.train_metrics);
     const epStrip = document.getElementById('eval-prog-strip');
     const ep = d.eval_progress || {};
+    const slotById = Object.fromEntries((d.schedule.slots || []).map(s => [s.task_id, s]));
     const epKeys = Object.keys(ep);
     epStrip.innerHTML = epKeys.length
       ? '<span class="sub" style="margin-right:4px;">Eval Suites:</span>' + epKeys.map(k => {
           const v = ep[k];
+          const sl = slotById[k];
+          if (sl && sl.status === 'failed') {
+            return `<span class="pill off">${esc(k)}: FAILED (${esc(v.detail || (v.progress_pct + '%'))})</span>`;
+          }
           const cls = v.status === 'done' ? 'on' : (v.status === 'running' ? 'crit' : '');
           return `<span class="pill ${cls}">${esc(k)}: ${esc(v.detail || (v.progress_pct + '%'))}</span>`;
         }).join('')
@@ -4699,7 +4704,7 @@ async function refresh() {
         const barPct = (seg.status === 'running' && nowMin != null && segIdx === segCount - 1)
           ? Math.max(0, Math.min(100, ((nowMin - seg.start_min) / segDur) * 100))
           : pct;
-        const progDiv = (seg.status === 'running' || seg.status === 'paused' || seg.status === 'failed') && barPct > 0 ? `<div class="prog" style="width:${barPct.toFixed(1)}%;"></div>` : '';
+        const progDiv = (seg.status === 'running' || seg.status === 'paused') && barPct > 0 ? `<div class="prog" style="width:${barPct.toFixed(1)}%;"></div>` : '';
         const ps = s.planned_start_min ?? s.start_min;
         const pe = s.planned_end_min ?? s.end_min;
         const planDur = Math.max(0.5, pe - ps);
@@ -4782,7 +4787,7 @@ async function refresh() {
       return `<tr>
         <td class="mono">${esc(s.task_id)} ${s.on_critical_path ? '<span class="pill crit">CRIT</span>' : ''}</td>
         <td class="mono">${esc(nodeCol)}</td>
-        <td>${esc(s.status)}</td>
+        <td>${s.status === 'failed' ? '<span class="pill off">failed</span>' : esc(s.status)}</td>
         <td class="mono">${pct.toFixed(pct >= 10 ? 0 : 1)}%</td>
         <td class="mono">${s.start_min.toFixed(1)} -> ${s.end_min.toFixed(1)} (${liveDur.toFixed(0)}m${esc(segNote)})</td>
         <td class="mono sub">${ps.toFixed(1)} -> ${pe.toFixed(1)} (${planDur.toFixed(0)}m${s.status === 'pending' ? ' cal' : ''})</td>

@@ -18,6 +18,7 @@ Subcommands:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -64,6 +65,7 @@ from refinedml.models.scheduler import (
     ScheduledSlot,
     ScheduleRunState,
 )
+from refinedml.proctree import kill_tree, run_capture
 
 app = typer.Typer(
     add_completion=False,
@@ -1527,34 +1529,96 @@ def _print_schedule_view(
 # ---------------------------------------------------------------------------
 
 
+def _abort_active_runs(
+    active_runs: dict[str, tuple[subprocess.Popen[Any], str | None, str | None]],
+    proc_lock: threading.Lock,
+) -> list[str]:
+    """Terminate all in-flight local and remote SSH sibling task trees immediately on hard DAG failure."""
+    with proc_lock:
+        snapshot = list(active_runs.items())
+    killed: list[str] = []
+    ssh_bin = resolve_ssh_bin()
+    for tid, (proc, ssh_host, remote_pid_file) in snapshot:
+        killed.append(tid)
+        if ssh_host and remote_pid_file:
+            kill_cmd = (
+                f"if [ -f {remote_pid_file} ]; then "
+                f"p=$(cat {remote_pid_file}); "
+                f"kill -TERM -$p $p 2>/dev/null || true; "
+                f"pkill -TERM -P $p 2>/dev/null || true; "
+                f"sleep 0.5; "
+                f"kill -KILL -$p $p 2>/dev/null || true; "
+                f"pkill -KILL -P $p 2>/dev/null || true; "
+                f"rm -f {remote_pid_file}; fi"
+            )
+            with contextlib.suppress(Exception):
+                run_capture([ssh_bin, "-o", "BatchMode=yes", ssh_host, kill_cmd], timeout_s=10.0)
+        with contextlib.suppress(Exception):
+            kill_tree(proc)
+    return killed
+
+
 def _run_on_node(
     node: NodeProfile,
     cmd_str: str,
     env_extra: dict[str, str],
     *,
     dry_run: bool,
+    task_id: str = "",
+    run_name: str = "",
+    active_runs: dict[str, tuple[subprocess.Popen[Any], str | None, str | None]] | None = None,
+    proc_lock: threading.Lock | None = None,
+    abort_event: threading.Event | None = None,
 ) -> int:
     if dry_run:
         return 0
+    if abort_event is not None and abort_event.is_set():
+        return 130
     mode, detail, _ = resolve_node_transport(node)
     if mode == "offline":
         typer.echo(f"[schedule] Node '{node.id}' is offline/unavailable ({detail}).", err=True)
         return 2
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    ssh_host: str | None = None
+    remote_pid_file: str | None = None
     if mode == "ssh":
-        host = detail
+        ssh_host = detail
         exports = " ".join(f"{k}={json.dumps(v)}" for k, v in env_extra.items())
-        remote_cmd = (
+        inner_sh = (
             f'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"; '
             f"{('export ' + exports + '; ') if exports else ''}"
             f"cd {node.remote_workdir or '.'} && {cmd_str}"
         )
-        proc = subprocess.run([resolve_ssh_bin(), host, remote_cmd], creationflags=no_win)
-        return proc.returncode
-    env = dict(os.environ)
-    env.update(env_extra)
-    proc = subprocess.run(cmd_str, shell=True, cwd=str(REPO_ROOT), env=env, creationflags=no_win)
-    return proc.returncode
+        safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{run_name}_{task_id}_{os.getpid()}")
+        remote_pid_file = f"/tmp/rml_task_{safe_tag}.pid"
+        q_inner = inner_sh.replace("'", "'\"'\"'")
+        wrapped = (
+            f"echo $$ > {remote_pid_file}; "
+            f"trap 'rm -f {remote_pid_file}' EXIT; "
+            f"{q_inner}"
+        )
+        remote_cmd = (
+            f"if command -v setsid >/dev/null 2>&1; then "
+            f"setsid bash -c '{wrapped}'; "
+            f"else bash -c '{wrapped}'; fi"
+        )
+        popen_kwargs: dict[str, Any] = {"creationflags": no_win} if os.name == "nt" else {"start_new_session": True}
+        proc = subprocess.Popen([resolve_ssh_bin(), ssh_host, remote_cmd], **popen_kwargs)
+    else:
+        env = dict(os.environ)
+        env.update(env_extra)
+        popen_kwargs = {"creationflags": no_win} if os.name == "nt" else {"start_new_session": True}
+        proc = subprocess.Popen(cmd_str, shell=True, cwd=str(REPO_ROOT), env=env, **popen_kwargs)
+    reg_key = task_id or str(proc.pid)
+    if active_runs is not None and proc_lock is not None:
+        with proc_lock:
+            active_runs[reg_key] = (proc, ssh_host, remote_pid_file)
+    try:
+        return proc.wait()
+    finally:
+        if active_runs is not None and proc_lock is not None:
+            with proc_lock:
+                active_runs.pop(reg_key, None)
 
 
 def _append_history(rec: HistoryRecord) -> None:
@@ -2056,6 +2120,9 @@ def run(
 
     lock = threading.Lock()
     sync_lock = threading.Lock()
+    proc_lock = threading.Lock()
+    abort_event = threading.Event()
+    active_runs: dict[str, tuple[subprocess.Popen[Any], str | None, str | None]] = {}
     active_by_node: dict[str, int] = defaultdict(int)
     futures: dict[Future[tuple[str, int, float]], str] = {}
 
@@ -2064,7 +2131,7 @@ def run(
         node = nodes[nid]
         node_vars = node_runtime_vars(node, variables)
         cmd_str = render_task_cmd(t, node, variables)
-        if not dry_run and t.role == "teacher":
+        if not dry_run and not abort_event.is_set() and t.role == "teacher":
             from refinedml.result_sync import collect_remote_results, push_tag_inputs_to_remote
 
             # Always pull upstream eval results from remote SSH nodes first so local teachers see
@@ -2102,7 +2169,17 @@ def run(
         env_extra = {ek: _format_cmd(ev, node_vars) for ek, ev in t.env.items()}
         typer.echo(f"[{time.strftime('%H:%M:%S')}] START `{tid}` on `{nid}`: {cmd_str}")
         t0 = time.time()
-        rc = _run_on_node(node, cmd_str, env_extra, dry_run=dry_run)
+        rc = _run_on_node(
+            node,
+            cmd_str,
+            env_extra,
+            dry_run=dry_run,
+            task_id=tid,
+            run_name=run_name,
+            active_runs=active_runs,
+            proc_lock=proc_lock,
+            abort_event=abort_event,
+        )
         dry_est = estimate_duration_min(t, node, nodes)
         elapsed_min = max(0.05, (time.time() - t0) / 60.0) if not dry_run else round(dry_est * 0.01, 2)
         return tid, rc, round(elapsed_min, 2)
@@ -2112,8 +2189,9 @@ def run(
     if not dry_run:
         meter_thread = EnergyMeterThread(cfg, run_name=run_name, interval_s=10.0)
         meter_thread.start()
+    pool = ThreadPoolExecutor(max_workers=max(1, sum(n.max_concurrent for n in cfg.nodes)))
     try:
-        with ThreadPoolExecutor(max_workers=max(1, sum(n.max_concurrent for n in cfg.nodes))) as pool:
+        try:
             while True:
                 if time.time() > deadline:
                     typer.echo(f"[schedule] Budget {cfg.topology.max_hours:.1f}h reached; stopping new dispatches.")
@@ -2391,7 +2469,24 @@ def run(
                                     f"[sync-results] WARN auto-collect after `{tid}` failed: {exc}", err=True
                                 )
                 if failed_hard:
+                    abort_event.set()
+                    killed_siblings = _abort_active_runs(active_runs, proc_lock)
+                    with lock:
+                        state.status = "failed"
+                        for sib in state.slots:
+                            if sib.status == "running":
+                                sib.status = "failed"
+                                sib.finished_at = _utc_now()
+                        state.updated_utc = _utc_now()
+                        sp.write_text(state.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
+                    if killed_siblings:
+                        typer.echo(
+                            f"[schedule] Topology hard-abort: terminated in-flight sibling task(s): {', '.join(killed_siblings)}",
+                            err=True,
+                        )
                     break
+        finally:
+            pool.shutdown(wait=not failed_hard, cancel_futures=True)
     finally:
         if meter_thread is not None:
             meter_thread.stop()
