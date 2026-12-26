@@ -24,6 +24,36 @@ SUITE_INFO: dict[str, tuple[str, str, str]] = {
         "1,116 tasks",
         "Core 16-language held-out suite (trans, instr, ldoc, multi, batch, general, math, code)",
     ),
+    "core-trans": (
+        "student-api",
+        "254 tasks",
+        "Fast core translation & instruction slice (trans 228 + instr 26; ~4m on RTX 5090)",
+    ),
+    "core-long": (
+        "student-api",
+        "133 tasks",
+        "Fast core long-doc, batch & multi-turn slice (ldoc 10 + batch 48 + multi 75; ~2.5m on RTX 5090)",
+    ),
+    "core-preserve": (
+        "student-api",
+        "719 tasks",
+        "Core preservation slice (general 120 + math 150 + hmath 343 + hcode 55 + logic 51)",
+    ),
+    "t1-fast": (
+        "student-api",
+        "profile",
+        "Specialist T1 (short translation + transliteration + format) fast screen (~11m): core-trans,translit,euro6,jaclean-pp0,sandglass-a",
+    ),
+    "t2-fast": (
+        "student-api",
+        "profile",
+        "Specialist T2 (long-doc + structured batch + format) fast screen (~8m): core-long,toolbatch,rpgbatch,cotstress,insttrans-a",
+    ),
+    "student-fast": (
+        "student-api",
+        "profile",
+        "Fused student fast screen (~20m): agentic,core-trans,core-long,translit,euro6,jaclean-pp0,humaneval",
+    ),
     "euro6": ("student-api", "162 tasks", "6 European languages (nl, pl, cs, sv, el, uk) single-turn & multi-turn"),
     "toolbatch": ("student-api", "24 tasks", "Large-batch & multi-tool Write/Read/Bash stress suite"),
     "translit": ("student-api", "48 tasks", "Proper-noun transliteration, trap terms & 20-language SFX/onomatopoeia"),
@@ -53,12 +83,45 @@ SUITE_INFO: dict[str, tuple[str, str, str]] = {
     "sandglass-b": ("student-api", "1,800 tasks", "Sandglass interleaved shard 2/2 (race-free parallel)"),
     "ibench": ("student-api", "5,400 tasks", "All 3 Index-Translate-bench suites (insttrans + meme + sandglass)"),
     "metricx": ("cpu-only", "264 pairs", "MetricX-24 hybrid-large QE on trans/instr/ldoc (CPU by default)"),
+    "metricx-trans": ("cpu-only", "254 pairs", "MetricX-24 hybrid-large QE on trans/instr only (fast T1 score)"),
+    "metricx-ldoc": ("cpu-only", "10 pairs", "MetricX-24 hybrid-large QE on ldoc only (fast T2 score, ~10s)"),
     "meme-judge": ("teacher-api", "1,200 tasks", "Gemma-4 Teacher judge scoring on MEME 1,200 predictions"),
     "meme-judge-a": ("teacher-api", "600 tasks", "Gemma-4 Teacher judge shard 1/2 on MEME 1,200 predictions"),
     "meme-judge-b": ("teacher-api", "600 tasks", "Gemma-4 Teacher judge shard 2/2 on MEME 1,200 predictions"),
     "goals": ("cpu-only", "table", "Unified v2 goals scorecard across tags"),
     "paired": ("cpu-only", "mcnemar", "Exact McNemar paired statistical comparison between two tags"),
 }
+
+SUITE_PROFILES: dict[str, tuple[str, ...]] = {
+    "t1-fast": ("core-trans", "translit", "euro6", "jaclean-pp0", "sandglass-a"),
+    "t2-fast": ("core-long", "toolbatch", "rpgbatch", "cotstress", "insttrans-a"),
+    "student-fast": ("agentic", "core-trans", "core-long", "translit", "euro6", "jaclean-pp0", "humaneval"),
+}
+
+SCORE_PROFILES: dict[str, tuple[str, ...]] = {
+    "t1-fast": ("metricx-trans", "translit", "euro6", "jaclean", "ibench"),
+    "t2-fast": ("metricx-ldoc", "toolbatch", "rpgbatch", "cotstress", "ibench"),
+    "student-fast": ("agentic", "metricx", "translit", "euro6", "jaclean", "goals"),
+}
+
+CORE_KIND_SUBSUITES: dict[str, str] = {
+    "core-trans": "trans,instr",
+    "core-long": "ldoc,batch,multi",
+    "core-preserve": "general,math,hmath,hcode,logic",
+}
+
+
+def expand_suite_list(raw: str, profiles: dict[str, tuple[str, ...]]) -> list[str]:
+    """Expand comma-separated suite/profile names in order with deduplication."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in (x.strip() for x in raw.split(",") if x.strip()):
+        for item in profiles.get(token, (token,)):
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+    return out
+
 
 app = typer.Typer(add_completion=False, help="Engine-neutral OpenAI-API evaluation runner and CPU scorer.")
 
@@ -157,26 +220,25 @@ def run(
                     "[eval] Start an inference server first (see `engines/README.md`) or set STUDENT_API_BASE.", err=True
                 )
                 raise typer.Exit(code=1)
-        for suite in [s.strip() for s in suites.split(",") if s.strip()]:
+        for suite in expand_suite_list(suites, SUITE_PROFILES):
             t0 = time.time()
             typer.echo(f"\n=== [eval] START {suite} (tag={tag}, workers={workers}, api={sc.endpoint.api_base}) ===")
-            if suite == "core":
-                rc |= _run_script(
-                    "p4_draft.py",
-                    [
-                        str(EVAL_DATA_DIR / "tasks_eval.jsonl"),
-                        str(resolved_out / "runs.jsonl"),
-                        "--tag",
-                        tag,
-                        "--split",
-                        "eval",
-                        "--workers",
-                        str(workers),
-                        "--seed-base",
-                        str(seed),
-                    ],
-                    env_extra,
-                )
+            if suite == "core" or suite in CORE_KIND_SUBSUITES:
+                draft_args = [
+                    str(EVAL_DATA_DIR / "tasks_eval.jsonl"),
+                    str(resolved_out / "runs.jsonl"),
+                    "--tag",
+                    tag,
+                    "--split",
+                    "eval",
+                    "--workers",
+                    str(workers),
+                    "--seed-base",
+                    str(seed),
+                ]
+                if suite in CORE_KIND_SUBSUITES:
+                    draft_args += ["--kinds", CORE_KIND_SUBSUITES[suite]]
+                rc |= _run_script("p4_draft.py", draft_args, env_extra)
             elif suite == "euro6":
                 rc |= _run_script(
                     "p4_draft.py",
@@ -293,7 +355,7 @@ def run(
 
     if score:
         tag_list = tags or tag
-        for s in [x.strip() for x in score.split(",") if x.strip()]:
+        for s in expand_suite_list(score, SCORE_PROFILES):
             if s == "goals":
                 rc |= _run_script("p4_goals_table.py", ["--tags", tag_list], env_extra)
             elif s == "euro6":
@@ -343,9 +405,14 @@ def run(
                 elif s == "meme-judge-b":
                     mj_args += ["--shard", "2/2"]
                 rc |= _run_script("p4_ibench_score.py", mj_args, env_extra)
-            elif s == "metricx":
+            elif s in ("metricx", "metricx-trans", "metricx-ldoc"):
                 t_args = [t.strip() for t in tag_list.split(",") if t.strip()]
-                rc |= _run_script("p4_qe.py", [*t_args, "--device", "cpu"], env_extra)
+                qe_args = [*t_args, "--device", "cpu"]
+                if s == "metricx-trans":
+                    qe_args += ["--kinds", "trans,instr"]
+                elif s == "metricx-ldoc":
+                    qe_args += ["--kinds", "ldoc"]
+                rc |= _run_script("p4_qe.py", qe_args, env_extra)
             elif s == "paired":
                 pair = [t.strip() for t in tag_list.split(",") if t.strip()]
                 if len(pair) != 2:

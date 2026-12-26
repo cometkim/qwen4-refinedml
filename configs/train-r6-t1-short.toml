@@ -1,0 +1,74 @@
+# Qwen4-35B-A3B-RefinedML — R6 Stage 1 Specialist Teacher 1 (Short Translation + Natural Transliteration/SFX + Light Format)
+#
+# Cleanly decoupled from long-document/batch/multiturn/agentic tasks:
+#   - `off`-centered short 22-language translations (r5a1 style)
+#   - Boosted natural transliteration & 20-language SFX/onomatopoeia (~25% of supervised corpus)
+#   - Light format compliance (~9% stratified direct_off)
+#   - Bounded forward-KL anchor (`kl_anchor=0.12`, stratified `kl_only_weight=0.30`) so T1 stays clean &
+#     KL-bounded relative to `stock` for Stage-2 MOPD 3-teacher fusion (§4.4.2).
+
+[run]
+name = "r6_t1"
+description = "R6 Stage-1 Specialist T1: Short 22-lang translation + boosted transliteration/SFX + ~9% format compliance"
+
+[paths]
+weights = "weights/Qwen4-35B-A3B"
+train_jsonl = "runs/assembled/train-r6-t1.jsonl"
+runs_dir = "runs"
+resume_adapter = ""
+eval_vals = [
+    "data_r6/t1_short_translit/validation/val-r5-core.jsonl",
+    "data_r6/t1_short_translit/validation/val-r5-euro6-translit.jsonl",
+    "data_r6/t1_short_translit/validation/val-r5-preserve.jsonl",
+]
+diag_files = ["data_r6/t1_short_translit/validation/val-r5-core.jsonl"]
+
+[train]
+epochs = 1
+lr = 2.5e-5
+rank = 16
+alpha = 16
+rslora = true
+no_lm_head = true
+targets = [
+    "self_attn.o_proj",
+    "shared_expert.gate_proj",
+    "shared_expert.up_proj",
+    "shared_expert.down_proj",
+]
+router_lora_rank = 0
+accum = 8
+batch = 16
+token_cap = 8192
+max_len = 16384
+bucket = 16
+head_chunk = 512
+focus_weight = 1.0
+experts = "bf16"
+ngram = "file"
+mem_cap = 0.85
+checkpoint = true
+save_every = 80
+
+script_ban = 0.0
+script_ban_english = 0.0
+script_ban_answer = 0.45
+script_ban_english_answer = 0.40
+script_ban_eps = 3e-4
+exempt_tool_calls = true
+
+kl_anchor = 0.12
+kl_mode = "forward"
+kl_exempt_focus = true
+think_ce_weight = 0.0
+think_kl_weight = 0.0
+kl_only_weight = 0.30
+kl_only_per_step = 1
+
+optimizer = "adamw_bf16"
+lora_dtype = "bf16"
+blackwell_fuse = true
+triton_grouped_mm = true
+fla_conv1d = true
+mask_empty_think = true
+static_edit = ""
