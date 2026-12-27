@@ -1,6 +1,6 @@
 """train_mopd.py WEIGHTS ROLLOUTS.jsonl --teacher-t1 DIR --teacher-t2 DIR --out RUNDIR [options]
 
-Stage 2 Multi-Teacher On-Policy Distillation (MOPD, arXiv:2606.30406v1, Eq. 4) for Qwen4-35B-A3B-RefinedML.
+Stage 2 Multi-Teacher On-Policy Distillation (MOPD, arXiv:2606.30406v1 + GKD ICLR 2024) for Qwen4-35B-A3B-RefinedML.
 
 Fuses three specialized same-base teachers into one student LoRA in a SINGLE 65.5 GiB BF16 base model load
 on DGX Spark GB10 (zero extra base VRAM):
@@ -8,18 +8,18 @@ on DGX Spark GB10 (zero extra base VRAM):
   - `t2` : Long-document + structured batch localization specialist LoRA (`--teacher-t2`)
   - `t3` : Unmodified `stock` Qwen4-35B-A3B self (`disable_adapter()`) for coding/math/reasoning/agentic
 
-Key design guarantees (from MOPD paper & our verified Spark findings):
+Key design guarantees (from MOPD + GKD papers & our verified Spark findings):
   1. **Bit-exact `0.00e+00` deterministic forward** (`use_cache=False` + deterministic FP32 MoE reduction in
      `train_lora.py`) so teacher logprobs, initial student logprobs, and training steps have zero forward noise.
-  2. **1ms `11.8 MB` LoRA hot-swap precomputation:** Precomputes exact per-token BF16 teacher logprobs
-     `log pi_{T(d)}(y_t)` (cached to disk as compact FP16 `.pt` tensor list) by swapping `t1`/`t2`/`disabled`
-     on the single loaded base before optimization starts, plus logs the exact `§4.4.2` initial KL distance
-     `mean(log pi_init - log pi_{T(d)})` per domain as a pre-fusion health gate.
-  3. **Per-sequence `1/|y|` length-normalized reverse-KL PG loss (Eq. 4):**
-        A_t = clip(log pi_{T(d)}(y_t) - log pi_theta(y_t), -adv_clip, +adv_clip)   (detached)
-        L_MOPD(y) = -(1 / |y|) * sum_t A_t * log pi_theta(y_t) - entropy_coef * H(pi_theta)
-     Normalizing by `1/|y|` prevents long `t2`/`t3` sequences from starving short `t1` translations.
-  4. **Explicit per-step domain ratio stratification** (`--domain-ratios t1:0.35,t2:0.35,t3:0.30`).
+  2. **1ms `11.8 MB` LoRA hot-swap precomputation:** Precomputes exact BF16 teacher targets on the single loaded
+     base before optimization starts and logs the exact `§4.4.2` initial KL gate per domain (`t3 == 0.0000`).
+  3. **Two loss modes (both `1/|y|` length-normalized per sequence so short `t1` is never starved):**
+     - `topk_hybrid` (default, GKD + MOPD): exact `(K+1)`-bucket distribution distillation (`top-32` teacher tokens
+       + exact `logsumexp` complement tail) combining Forward KL and log-space symmetric JSD (`(1-w)*FKL + w*(2*JSD)`).
+       Eliminates 1-token REINFORCE variance and directly teaches both `T1/T2`'s preferred tokens AND crushes
+       off-support `stock` script/English leakage (`tail`), while pinning `t3` to `stock` with 33-bucket exact KL.
+     - `pg` (MOPD Eq. 4): 1-token sampled reverse-KL PG `-(1/|y|) sum_t clip(log pi_T - log pi_s) * log pi_s`.
+  4. **Explicit per-step domain ratio stratification** (`--domain-ratios t1:0.42,t2:0.33,t3:0.25`).
 """
 
 from __future__ import annotations
@@ -81,6 +81,46 @@ def mopd_sequence_loss(
         "clip_frac": clip_frac,
         "ent": float(mean_ent.detach().item()),
     }
+
+
+def topk_hybrid_token_losses(
+    student_logp_k1: torch.Tensor,
+    teacher_logp_k1: torch.Tensor,
+    *,
+    jsd_weight: float = 0.5,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact log-space `(K+1)`-bucket (`top-K + complement tail`) FKL + symmetric JSD per token.
+
+    Both inputs are `[N, K+1]` log-probability distributions summing to 1 across dim=-1.
+    Returns `(tok_loss [N], fkl [N], jsd [N])` in FP32 with zero log(0) singularities and exact 0 at `s == t`.
+    """
+    if student_logp_k1.ndim != 2 or teacher_logp_k1.shape != student_logp_k1.shape:
+        raise ValueError(
+            f"topk_hybrid_token_losses: shape mismatch student={tuple(student_logp_k1.shape)} "
+            f"vs teacher={tuple(teacher_logp_k1.shape)}"
+        )
+    if student_logp_k1.shape[0] == 0:
+        raise ValueError("topk_hybrid_token_losses: zero learned tokens")
+    # Renormalize log-probs in FP32 so FP16 teacher cache round-trip has exact sum(exp)=1
+    t_lp = F.log_softmax(teacher_logp_k1.float(), dim=-1)
+    s_lp = F.log_softmax(student_logp_k1.float(), dim=-1)
+    p_t = t_lp.exp()
+    p_s = s_lp.exp()
+    fkl = (p_t * (t_lp - s_lp)).sum(dim=-1).clamp(min=0.0)
+    log_m = torch.logaddexp(t_lp, s_lp) - math.log(2.0)
+    jsd = (0.5 * (p_t * (t_lp - log_m)).sum(dim=-1) + 0.5 * (p_s * (s_lp - log_m)).sum(dim=-1)).clamp(min=0.0)
+    tok_loss = (1.0 - jsd_weight) * fkl + jsd_weight * (2.0 * jsd)
+    return tok_loss, fkl, jsd
+
+
+def student_logp_k1_from_vocab(logp_vocab: torch.Tensor, top_idx: torch.Tensor) -> torch.Tensor:
+    """Gather exact `[N, K]` top-K logprobs + exact `[N, 1]` complement tail logprob via masked `logsumexp`."""
+    idx_l = top_idx.long()
+    s_top = logp_vocab.gather(-1, idx_l)
+    # Mask top-K indices to -inf and take exact logsumexp over the remaining V-K vocabulary tokens
+    masked = logp_vocab.scatter(-1, idx_l, float("-inf"))
+    s_tail = torch.logsumexp(masked, dim=-1, keepdim=True)
+    return torch.cat([s_top, s_tail], dim=-1)
 
 
 def parse_domain_ratios(spec: str) -> dict[str, float]:
@@ -193,6 +233,108 @@ def token_logp_and_entropy(
     return packed[:, 0], packed[:, 1].mean()
 
 
+def teacher_topk_logp(
+    inner: Any,
+    ids: list[int],
+    labels: list[int],
+    *,
+    topk: int = 32,
+    device: str,
+    head_chunk: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute exact teacher `top-K` token IDs `[N, K]` (int32) and `(K+1)` logprobs `[N, K+1]` (fp16, last=tail)."""
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+
+    inp = torch.tensor([ids], dtype=torch.long, device=device)
+    lab = torch.tensor([labels], dtype=torch.long, device=device)
+    take = lab[:, 1:] != -100
+    q4m.Qwen4MoeTextExperts.pad_rows = None
+    hidden = inner.model(input_ids=inp, use_cache=False).last_hidden_state
+    states = hidden[:, :-1][take]
+    if int(states.shape[0]) == 0:
+        raise ValueError("teacher_topk_logp: zero learned tokens")
+
+    idx_chunks: list[torch.Tensor] = []
+    lp_chunks: list[torch.Tensor] = []
+    step = head_chunk if head_chunk and head_chunk > 0 else int(states.shape[0])
+    for i in range(0, int(states.shape[0]), step):
+        logits = inner.lm_head(states[i : i + step]).float()
+        logp_all = F.log_softmax(logits, dim=-1)
+        top_lp, top_idx = torch.topk(logp_all, k=topk, dim=-1)
+        masked = logp_all.scatter(-1, top_idx, float("-inf"))
+        tail_lp = torch.logsumexp(masked, dim=-1, keepdim=True)
+        k1_lp = torch.cat([top_lp, tail_lp], dim=-1)
+        idx_chunks.append(top_idx.to(torch.int32).cpu())
+        lp_chunks.append(k1_lp.clamp(min=-65000.0).to(torch.float16).cpu())
+    return torch.cat(idx_chunks, dim=0), torch.cat(lp_chunks, dim=0)
+
+
+def student_topk_sequence_loss(
+    inner: Any,
+    ids: list[int],
+    labels: list[int],
+    t_idx_cpu: torch.Tensor,
+    t_lp_k1_cpu: torch.Tensor,
+    *,
+    jsd_weight: float = 0.5,
+    entropy_coef: float = 0.0,
+    device: str,
+    head_chunk: int = 256,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Chunked, checkpointed `1/|y|`-normalized `(K+1)`-bucket FKL+JSD loss on a single sequence."""
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+
+    inp = torch.tensor([ids], dtype=torch.long, device=device)
+    lab = torch.tensor([labels], dtype=torch.long, device=device)
+    take = lab[:, 1:] != -100
+    q4m.Qwen4MoeTextExperts.pad_rows = None
+    hidden = inner.model(input_ids=inp, use_cache=False).last_hidden_state
+    states = hidden[:, :-1][take]
+    n_tok = int(states.shape[0])
+    if n_tok == 0 or n_tok != int(t_idx_cpu.shape[0]):
+        raise ValueError(f"student_topk_sequence_loss: token count mismatch n={n_tok} vs teacher={int(t_idx_cpu.shape[0])}")
+
+    t_idx = t_idx_cpu.to(device, non_blocking=True)
+    t_lp_k1 = t_lp_k1_cpu.to(device, non_blocking=True)
+
+    def piece(s: torch.Tensor, ti: torch.Tensor, tl: torch.Tensor) -> torch.Tensor:
+        logits = inner.lm_head(s).float()
+        logp_all = F.log_softmax(logits, dim=-1)
+        s_k1 = student_logp_k1_from_vocab(logp_all, ti)
+        tloss, fkl, jsd = topk_hybrid_token_losses(s_k1, tl, jsd_weight=jsd_weight)
+        tok_ent = -(logp_all.exp() * logp_all).sum(dim=-1)
+        return torch.stack([tloss, fkl, jsd, tok_ent], dim=-1)
+
+    step = head_chunk if head_chunk and head_chunk > 0 else n_tok
+    if n_tok <= step:
+        packed = piece(states, t_idx, t_lp_k1)
+    elif not torch.is_grad_enabled():
+        packed = torch.cat(
+            [piece(states[i : i + step], t_idx[i : i + step], t_lp_k1[i : i + step]) for i in range(0, n_tok, step)],
+            dim=0,
+        )
+    else:
+        packed = torch.cat(
+            [
+                checkpoint(piece, states[i : i + step], t_idx[i : i + step], t_lp_k1[i : i + step], use_reentrant=False)
+                for i in range(0, n_tok, step)
+            ],
+            dim=0,
+        )
+    mean_distill = packed[:, 0].mean()
+    mean_fkl = packed[:, 1].mean()
+    mean_jsd = packed[:, 2].mean()
+    mean_ent = packed[:, 3].mean()
+    loss = mean_distill - entropy_coef * mean_ent
+    return loss, {
+        "loss": float(loss.detach().item()),
+        "rev_kl": float(mean_jsd.detach().item()),
+        "abs_gap": float(mean_fkl.detach().item()),
+        "clip_frac": 0.0,
+        "ent": float(mean_ent.detach().item()),
+    }
+
+
 def _load_adapter_tensors(adapter_dir: str) -> dict[str, torch.Tensor]:
     from safetensors.torch import load_file
 
@@ -241,14 +383,17 @@ def main() -> None:
     ap.add_argument("--init-adapter", default="", help="Optional student init LoRA (empty = fresh stock init)")
     ap.add_argument("--out", required=True, help="Output directory for MOPD student adapter & log.jsonl")
     ap.add_argument("--domain-ratios", default="t1:0.35,t2:0.35,t3:0.30")
+    ap.add_argument("--loss-mode", choices=("topk_hybrid", "pg"), default="topk_hybrid")
+    ap.add_argument("--topk", type=int, default=32, help="Teacher top-K buckets (+1 exact complement tail) for topk_hybrid")
+    ap.add_argument("--jsd-weight", type=float, default=0.5, help="Blend (1-w)*FKL + w*(2*JSD) for topk_hybrid")
     ap.add_argument("--steps", type=int, default=60, help="Total optimizer steps")
     ap.add_argument("--accum", type=int, default=16, help="Rollout sequences per optimizer step")
     ap.add_argument("--lr", type=float, default=1e-5)
-    ap.add_argument("--adv-clip", type=float, default=5.0, help="MOPD Eq. 4 token advantage clip")
-    ap.add_argument("--entropy-coef", type=float, default=0.001)
+    ap.add_argument("--adv-clip", type=float, default=5.0, help="MOPD Eq. 4 token advantage clip (pg mode)")
+    ap.add_argument("--entropy-coef", type=float, default=0.0)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--max-len", type=int, default=8192)
-    ap.add_argument("--head-chunk", type=int, default=512)
+    ap.add_argument("--head-chunk", type=int, default=256)
     ap.add_argument("--teacher-cache", default="", help="Optional .pt cache path for precomputed BF16 teacher tok_lp")
     ap.add_argument("--log-every", type=int, default=4)
     ap.add_argument("--save-every", type=int, default=30)
@@ -364,8 +509,9 @@ def main() -> None:
     dom_counts = {d: len(v) for d, v in sorted(by_domain.items())}
     plan = build_domain_step_plan(by_domain, ratios, accum=a.accum, total_steps=a.steps, rng=rng)
     print(
-        f"[mopd] Loaded {len(items)} rollouts ({dom_counts}, {dropped} dropped) | "
-        f"{a.steps} steps x {a.accum} seq/step | ratios={ratios} | lr={a.lr} clip={a.adv_clip} targets={targets}",
+        f"[mopd] Loaded {len(items)} rollouts ({dom_counts}, {dropped} dropped) | mode={a.loss_mode} "
+        f"(topk={a.topk}, jsd_w={a.jsd_weight}) | {a.steps} steps x {a.accum} seq/step | "
+        f"ratios={ratios} | lr={a.lr} ent={a.entropy_coef} targets={targets}",
         flush=True,
     )
     if a.dry_run:
@@ -430,15 +576,16 @@ def main() -> None:
         }
         print("[mopd] Student init: fresh stock (lora_B=0)", flush=True)
 
-    # Step 1: Precompute exact BF16 per-token teacher logprobs via 1ms LoRA hot-swap (single base load!)
+    # Step 1: Precompute exact BF16 teacher targets via 1ms LoRA hot-swap (single base load!)
     teacher_dirs = {"t1": a.teacher_t1, "t2": a.teacher_t2, "t3": "stock"}
     tfp = _teachers_fingerprint(teacher_dirs)
-    cached_lps: dict[str, torch.Tensor] = {}
+    cache_tag = f"{tfp}:{a.loss_mode}:{a.topk}"
+    cached_lps: dict[str, Any] = {}
     if a.teacher_cache and os.path.isfile(a.teacher_cache):
         blob = torch.load(a.teacher_cache, map_location="cpu", weights_only=True)
-        if isinstance(blob, dict) and blob.get("teachers_fp") == tfp and isinstance(blob.get("items"), dict):
+        if isinstance(blob, dict) and blob.get("teachers_fp") == cache_tag and isinstance(blob.get("items"), dict):
             cached_lps = blob["items"]
-            print(f"[mopd] Loaded teacher logp cache ({len(cached_lps)} entries) from {a.teacher_cache}", flush=True)
+            print(f"[mopd] Loaded teacher cache ({len(cached_lps)} entries, {a.loss_mode}) from {a.teacher_cache}", flush=True)
 
     t_pre = time.time()
     model.eval()
@@ -456,7 +603,7 @@ def main() -> None:
                 ck = TRL._item_cache_key(items[idx]["id"], 0, items[idx]["ids"], items[idx]["labels"])
                 items[idx]["ckey"] = ck
                 if ck in cached_lps:
-                    items[idx]["teacher_lp"] = cached_lps[ck]
+                    items[idx]["teacher_target"] = cached_lps[ck]
                 else:
                     need_idxs.append(idx)
             if not need_idxs:
@@ -473,16 +620,27 @@ def main() -> None:
                 ctx.__enter__()
             try:
                 for k_cnt, idx in enumerate(need_idxs, 1):
-                    tlp, _ = token_logp_and_entropy(
-                        inner, items[idx]["ids"], items[idx]["labels"], device=a.device, head_chunk=a.head_chunk
-                    )
-                    tlp_cpu = tlp.to(torch.float16).cpu()
-                    items[idx]["teacher_lp"] = tlp_cpu
-                    cached_lps[items[idx]["ckey"]] = tlp_cpu
+                    if a.loss_mode == "topk_hybrid":
+                        t_idx_c, t_lp_c = teacher_topk_logp(
+                            inner,
+                            items[idx]["ids"],
+                            items[idx]["labels"],
+                            topk=a.topk,
+                            device=a.device,
+                            head_chunk=a.head_chunk,
+                        )
+                        tgt_obj: Any = (t_idx_c, t_lp_c)
+                    else:
+                        tlp, _ = token_logp_and_entropy(
+                            inner, items[idx]["ids"], items[idx]["labels"], device=a.device, head_chunk=a.head_chunk
+                        )
+                        tgt_obj = tlp.to(torch.float16).cpu()
+                    items[idx]["teacher_target"] = tgt_obj
+                    cached_lps[items[idx]["ckey"]] = tgt_obj
                     cache_miss += 1
                     if k_cnt % 50 == 0 or k_cnt == len(need_idxs):
                         print(
-                            f"[mopd] Precomputed teacher={dom} logp: {k_cnt}/{len(need_idxs)} ({time.time() - t_pre:.1f}s)",
+                            f"[mopd] Precomputed teacher={dom} ({a.loss_mode}): {k_cnt}/{len(need_idxs)} ({time.time() - t_pre:.1f}s)",
                             flush=True,
                         )
             finally:
@@ -494,8 +652,8 @@ def main() -> None:
         cdir = os.path.dirname(os.path.abspath(a.teacher_cache))
         if cdir:
             os.makedirs(cdir, exist_ok=True)
-        torch.save({"teachers_fp": tfp, "items": cached_lps}, a.teacher_cache)
-        print(f"[mopd] Saved teacher logp cache ({len(cached_lps)} entries) -> {a.teacher_cache}", flush=True)
+        torch.save({"teachers_fp": cache_tag, "items": cached_lps}, a.teacher_cache)
+        print(f"[mopd] Saved teacher cache ({len(cached_lps)} entries) -> {a.teacher_cache}", flush=True)
 
     # Restore student initial weights & log §4.4.2 initial teacher-student KL gap on sample per domain
     _copy_adapter_into_model(model, init_tensors, a.device)
@@ -508,16 +666,34 @@ def main() -> None:
                 continue
             gaps, rkl = [], []
             for idx in sample:
-                slp, _ = token_logp_and_entropy(
-                    inner, items[idx]["ids"], items[idx]["labels"], device=a.device, head_chunk=a.head_chunk
-                )
-                tlp = items[idx]["teacher_lp"].to(slp.device, torch.float32)
-                diff = slp.float() - tlp
-                rkl.append(float(diff.mean().item()))
-                gaps.append(float(diff.abs().mean().item()))
+                if a.loss_mode == "topk_hybrid":
+                    t_idx_c, t_lp_c = items[idx]["teacher_target"]
+                    _, m0 = student_topk_sequence_loss(
+                        inner,
+                        items[idx]["ids"],
+                        items[idx]["labels"],
+                        t_idx_c,
+                        t_lp_c,
+                        jsd_weight=a.jsd_weight,
+                        entropy_coef=0.0,
+                        device=a.device,
+                        head_chunk=a.head_chunk,
+                    )
+                    rkl.append(m0["rev_kl"])
+                    gaps.append(m0["abs_gap"])
+                else:
+                    slp, _ = token_logp_and_entropy(
+                        inner, items[idx]["ids"], items[idx]["labels"], device=a.device, head_chunk=a.head_chunk
+                    )
+                    tlp = items[idx]["teacher_target"].to(slp.device, torch.float32)
+                    diff = slp.float() - tlp
+                    rkl.append(float(diff.mean().item()))
+                    gaps.append(float(diff.abs().mean().item()))
+            lbl_a = "mean_jsd" if a.loss_mode == "topk_hybrid" else "mean_rev_kl"
+            lbl_b = "mean_fkl" if a.loss_mode == "topk_hybrid" else "mean_abs_gap"
             print(
                 f"[mopd] init_kl_gate domain={dom} (n={len(sample)}): "
-                f"mean_rev_kl={sum(rkl)/len(rkl):+.4f} nats, mean_abs_gap={sum(gaps)/len(gaps):.4f} nats",
+                f"{lbl_a}={sum(rkl)/len(rkl):+.4f} nats, {lbl_b}={sum(gaps)/len(gaps):.4f} nats",
                 flush=True,
             )
     gc.collect()
@@ -560,13 +736,27 @@ def main() -> None:
             it = items[idx]
             grad_snap = [None if prm.grad is None else prm.grad.detach().clone() for prm in params]
             try:
-                slp, ent = token_logp_and_entropy(
-                    inner, it["ids"], it["labels"], device=a.device, head_chunk=a.head_chunk
-                )
-                tlp = it["teacher_lp"].to(slp.device, torch.float32)
-                loss, m = mopd_sequence_loss(
-                    slp, tlp, ent, adv_clip=a.adv_clip, entropy_coef=a.entropy_coef
-                )
+                if a.loss_mode == "topk_hybrid":
+                    t_idx_c, t_lp_c = it["teacher_target"]
+                    loss, m = student_topk_sequence_loss(
+                        inner,
+                        it["ids"],
+                        it["labels"],
+                        t_idx_c,
+                        t_lp_c,
+                        jsd_weight=a.jsd_weight,
+                        entropy_coef=a.entropy_coef,
+                        device=a.device,
+                        head_chunk=a.head_chunk,
+                    )
+                else:
+                    slp, ent = token_logp_and_entropy(
+                        inner, it["ids"], it["labels"], device=a.device, head_chunk=a.head_chunk
+                    )
+                    tlp = it["teacher_target"].to(slp.device, torch.float32)
+                    loss, m = mopd_sequence_loss(
+                        slp, tlp, ent, adv_clip=a.adv_clip, entropy_coef=a.entropy_coef
+                    )
                 (loss * scale).backward()
                 acc["loss"] += m["loss"]
                 acc["rev_kl"] += m["rev_kl"]

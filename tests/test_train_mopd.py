@@ -7,7 +7,13 @@ import random
 import pytest
 import torch
 
-from refinedml.train.train_mopd import build_domain_step_plan, mopd_sequence_loss, parse_domain_ratios
+from refinedml.train.train_mopd import (
+    build_domain_step_plan,
+    mopd_sequence_loss,
+    parse_domain_ratios,
+    student_logp_k1_from_vocab,
+    topk_hybrid_token_losses,
+)
 
 
 def test_mopd_loss_gradient_direction_clipping_and_length_invariance() -> None:
@@ -69,3 +75,64 @@ def test_mopd_domain_ratios_and_stratified_step_plan() -> None:
         n3 = sum(1 for i in step_batch if i >= 40)
         assert n3 == 3
         assert {n1, n2} == {3, 4} or (n1 == 4 and n2 == 3)
+
+
+def test_topk_hybrid_exact_zero_at_match_and_pushes_down_off_support_tail() -> None:
+    torch.manual_seed(0)
+    # 1. Exact zero loss & zero gradient when student == teacher (guarantees t3=stock starts at 0.0000)
+    logits = torch.randn(4, 20)
+    logp = torch.log_softmax(logits, dim=-1)
+    top_lp, top_idx = torch.topk(logp, k=5, dim=-1)
+    t_tail = torch.logsumexp(logp.scatter(-1, top_idx, float("-inf")), dim=-1, keepdim=True)
+    t_k1 = torch.cat([top_lp, t_tail], dim=-1)
+
+    s_logits = logits.clone().detach().requires_grad_(True)
+    s_k1 = student_logp_k1_from_vocab(torch.log_softmax(s_logits, dim=-1), top_idx)
+    tloss, fkl, jsd = topk_hybrid_token_losses(s_k1, t_k1, jsd_weight=0.5)
+    tloss.mean().backward()
+    assert float(tloss.detach().max()) < 1e-6
+    assert float(fkl.detach().max()) < 1e-6
+    assert float(jsd.detach().max()) < 1e-6
+    assert s_logits.grad is not None and float(s_logits.grad.abs().max()) < 1e-6
+
+    # 2. Student puts ~0.95 mass on an off-support banned token (outside teacher top-3) while teacher prefers token 0:
+    #    gradient must push teacher token 0 UP (grad < 0) AND push banned tail token 10 DOWN (grad > 0), with zero NaN.
+    t_logits = torch.full((1, 16), -12.0)
+    t_logits[0, 0] = 3.0
+    t_logits[0, 1] = 1.0
+    t_logp = torch.log_softmax(t_logits, dim=-1)
+    top_lp2, top_idx2 = torch.topk(t_logp, k=3, dim=-1)
+    t_tail2 = torch.logsumexp(t_logp.scatter(-1, top_idx2, float("-inf")), dim=-1, keepdim=True)
+    t_k1_2 = torch.cat([top_lp2, t_tail2], dim=-1).to(torch.float16)
+
+    s_logits2 = torch.full((1, 16), -4.0)
+    s_logits2[0, 10] = 3.0  # off-support leaked English/wrong-script token
+    s_logits2[0, 0] = 0.0
+    s_logits2.requires_grad_(True)
+    s_k1_2 = student_logp_k1_from_vocab(torch.log_softmax(s_logits2, dim=-1), top_idx2)
+    tloss2, fkl2, jsd2 = topk_hybrid_token_losses(s_k1_2, t_k1_2, jsd_weight=0.5)
+    assert torch.isfinite(tloss2).all() and float(fkl2.detach()) > 0.5 and float(jsd2.detach()) > 0.1
+    tloss2.mean().backward()
+    assert s_logits2.grad is not None and torch.isfinite(s_logits2.grad).all()
+    assert float(s_logits2.grad[0, 0]) < -0.4  # strongly boosts teacher's preferred token
+    assert float(s_logits2.grad[0, 10]) > +0.4  # strongly suppresses off-support leaked token!
+
+
+def test_topk_hybrid_matches_exact_full_vocab_when_k_equals_v_minus_1() -> None:
+    torch.manual_seed(7)
+    t_logp = torch.log_softmax(torch.randn(5, 8), dim=-1)
+    s_logp = torch.log_softmax(torch.randn(5, 8), dim=-1)
+    # Full-vocab exact FKL & JSD
+    p_t, p_s = t_logp.exp(), s_logp.exp()
+    exact_fkl = (p_t * (t_logp - s_logp)).sum(dim=-1)
+    log_m = torch.logaddexp(t_logp, s_logp) - float(torch.log(torch.tensor(2.0)))
+    exact_jsd = 0.5 * (p_t * (t_logp - log_m)).sum(dim=-1) + 0.5 * (p_s * (s_logp - log_m)).sum(dim=-1)
+
+    # K = V-1 = 7 + 1 tail bucket must equal exact full-vocab FKL & JSD to float32 precision
+    top_lp, top_idx = torch.topk(t_logp, k=7, dim=-1)
+    t_tail = torch.logsumexp(t_logp.scatter(-1, top_idx, float("-inf")), dim=-1, keepdim=True)
+    t_k1 = torch.cat([top_lp, t_tail], dim=-1)
+    s_k1 = student_logp_k1_from_vocab(s_logp, top_idx)
+    _, fkl, jsd = topk_hybrid_token_losses(s_k1, t_k1, jsd_weight=0.5)
+    assert torch.allclose(fkl, exact_fkl, atol=1e-5)
+    assert torch.allclose(jsd, exact_jsd, atol=1e-5)
