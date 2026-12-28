@@ -9,6 +9,7 @@ Attach anytime without interrupting running training/eval jobs:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import os
@@ -1091,20 +1092,32 @@ def _load_active_schedule_state(
     cfg: MultiNodeTopologyConfig,
     run_name: str | None,
 ) -> tuple[ScheduleRunState | None, bool]:
-    """Load saved schedule state (explicit `run_name` or latest active state) or return None."""
+    """Load saved schedule state (explicit `run_name`, active running state, or matching topology state)."""
     sdir = schedule_dir()
     if run_name:
-        sp = sdir / f"{run_name}.state.json"
-        if sp.is_file():
-            return ScheduleRunState.model_validate_json(sp.read_text(encoding="utf-8")), True
+        for cand_name in dict.fromkeys((run_name, _base_pipeline_run_name(run_name))):
+            if not cand_name:
+                continue
+            sp = sdir / f"{cand_name}.state.json"
+            if sp.is_file():
+                return ScheduleRunState.model_validate_json(sp.read_text(encoding="utf-8")), True
         return None, False
     if sdir.is_dir():
         cands = sorted(sdir.glob("*.state.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        parsed: list[ScheduleRunState] = []
         for sp in cands:
             try:
-                return ScheduleRunState.model_validate_json(sp.read_text(encoding="utf-8")), True
+                parsed.append(ScheduleRunState.model_validate_json(sp.read_text(encoding="utf-8")))
             except Exception:
                 continue
+        # 1. Prefer any actively running schedule regardless of topology
+        for st in parsed:
+            if st.status == "running":
+                return st, True
+        # 2. Prefer the most recent state belonging to the currently loaded topology
+        for st in parsed:
+            if st.topology_name == cfg.topology.name:
+                return st, True
     return None, False
 
 
@@ -1141,9 +1154,19 @@ def eval_tag_for_run(run_name: str) -> str:
     return f"{run_name}0"
 
 
+_MT_RUN_RE = re.compile(
+    r"^([A-Za-z0-9-]+?)_(t1|t2|mopd|oapl|rl_oapl)(?:_([A-Za-z0-9-]+))?$",
+    re.IGNORECASE,
+)
+
+
 def _base_pipeline_run_name(run_name: str) -> str:
-    """Strip stage suffixes (`_t1`, `_t2`, `_mopd_r1`, `_mopd_r2`, `_oapl`) to locate `runs/pipeline/<base>/`."""
-    return re.sub(r"_(?:t1|t2|mopd_r\d+|mopd|oapl)$", "", (run_name or "").strip())
+    """Strip multi-teacher stage suffixes (`_t1*`, `_t2*`, `_mopd*`, `_oapl*`, `_rl_oapl*`) to get pipeline base."""
+    raw = (run_name or "").strip()
+    m = _MT_RUN_RE.match(raw)
+    if m:
+        return m.group(1)
+    return re.sub(r"_(?:t1|t2|mopd_r\d+|mopd|oapl)$", "", raw)
 
 
 def detect_mopd_pipeline(run_name: str = "") -> dict[str, Any]:
@@ -1227,8 +1250,11 @@ def _infer_train_mode(run_name: str, last_rec: dict[str, Any] | None = None) -> 
     return "SFT"
 
 
-def list_available_runs(tels: list[NodeTelemetry] | None = None) -> list[dict[str, Any]]:
-    """List live + historical non-scratch training rounds newest-first for dashboard round switching."""
+def list_available_runs(
+    tels: list[NodeTelemetry] | None = None,
+    catalog: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """List live + historical non-scratch training rounds (local + remote catalog) newest-first."""
     skip_prefixes = ("_", "bench", "smoke", "profile")
     runs_by_name: dict[str, dict[str, Any]] = {}
 
@@ -1247,14 +1273,31 @@ def list_available_runs(tels: list[NodeTelemetry] | None = None) -> list[dict[st
             "mtime": time.time() + (1000.0 if t.active_train_state == "running" else 0.0),
         }
 
-    # 2. Scan local `$REFINEDML_DATA_DIR/runs/train/*/log.jsonl`
+    # 2. Merge discovered local + remote training catalog (gives full visibility of Spark T1/T2/MOPD/OAPL runs)
+    for rname, ent in (catalog or {}).items():
+        if not rname or any(rname.startswith(p) for p in skip_prefixes):
+            continue
+        if rname in runs_by_name and runs_by_name[rname]["state"] == "running":
+            continue
+        algo = str(ent.get("algo") or "sft").upper()
+        runs_by_name[rname] = {
+            "run_name": rname,
+            "state": str(ent.get("state") or "completed"),
+            "mode": algo,
+            "eval_tag": eval_tag_for_run(rname),
+            "steps": ent.get("step"),
+            "total_steps": ent.get("of"),
+            "mtime": float(ent.get("mtime") or 0.0),
+        }
+
+    # 3. Scan local `$REFINEDML_DATA_DIR/runs/train/*/log.jsonl` for any runs not already in catalog
     tdir = resolve_path("runs/train")
     if tdir.is_dir():
         for lp in tdir.glob("*/log.jsonl"):
             rname = lp.parent.name
             if any(rname.startswith(p) for p in skip_prefixes):
                 continue
-            if rname in runs_by_name and runs_by_name[rname]["state"] == "running":
+            if rname in runs_by_name:
                 continue
             try:
                 mt = lp.stat().st_mtime
@@ -2574,18 +2617,31 @@ def overlay_live_telemetry_on_schedule(
 
 
 def _parse_eval_diag_text(text: str) -> dict[str, Any]:
-    """Extract 6-val losses and `--diag` (`own_oth`, `own_en`, `CE`, `H`) from `eval-diag.log`."""
+    """Extract BF16 val losses (`vals`, `ans_vals`, `ref_kls`, `stock_vals`) and `--diag` from `eval-diag.log` or `train.log`."""
     vals: dict[str, float] = {}
+    ans_vals: dict[str, float] = {}
+    ref_kls: dict[str, float] = {}
+    stock_vals: dict[str, float] = {}
     cur_val = "val"
     diag: dict[str, float] = {}
     for ln in text.splitlines():
-        m_hdr = re.search(r"===\s*val\s+([^\s=]+)\s*===", ln)
+        m_hdr = re.search(r"===\s*(?:BF16\s+)?val:?\s+([^\s=]+)\s*===", ln)
         if m_hdr:
             cur_val = m_hdr.group(1).replace(".jsonl", "")
             continue
         m_vl = re.search(r"val loss\s+([0-9.]+)", ln)
         if m_vl:
             vals[cur_val] = round(float(m_vl.group(1)), 4)
+            m_ans = re.search(r"ans_loss\s+([0-9.]+)", ln)
+            if m_ans:
+                ans_vals[cur_val] = round(float(m_ans.group(1)), 4)
+            continue
+        m_rk = re.search(r"\bref_kl\s+([0-9.]+)", ln)
+        if m_rk:
+            ref_kls[cur_val] = round(float(m_rk.group(1)), 5)
+            m_st = re.search(r"stock_loss\s+([0-9.]+)", ln)
+            if m_st:
+                stock_vals[cur_val] = round(float(m_st.group(1)), 4)
             continue
         m_d = re.search(
             r"T=0\.7.*?own_oth\s+([0-9.]+).*?own_en\s+([0-9.]+).*?CE\s+([0-9.]+).*?H\s+([0-9.]+)",
@@ -2611,7 +2667,13 @@ def _parse_eval_diag_text(text: str) -> dict[str, Any]:
         m_ae = re.search(r"answer\s+other\s+English words:.*?\(at\s+0\.7:\s*([0-9.]+)\)", ln)
         if m_ae:
             diag["own_en"] = round(float(m_ae.group(1)), 4)
-    return {"vals": vals, "diag": diag}
+    return {
+        "vals": vals,
+        "ans_vals": ans_vals,
+        "ref_kls": ref_kls,
+        "stock_vals": stock_vals,
+        "diag": diag,
+    }
 
 
 def parse_train_series_lines(lines: list[str]) -> list[dict[str, Any]]:
@@ -2685,6 +2747,11 @@ def _read_local_train_run(run_name: str, limit: int) -> tuple[list[str], str]:
     if ep.is_file():
         with contextlib.suppress(OSError):
             eval_text = ep.read_text(encoding="utf-8", errors="replace")
+    else:
+        tp = rdir / "train.log"
+        if tp.is_file():
+            with contextlib.suppress(OSError):
+                eval_text = "\n".join(tp.read_text(encoding="utf-8", errors="replace").splitlines()[-80:])
     return raw_lines, eval_text
 
 
@@ -2742,7 +2809,8 @@ def _fetch_remote_train_run(
             'echo "___HAS_LOG___"; '
             f'tail -n {int(limit)} "{rdir}/log.jsonl"; '
             'echo "___EVAL_DIAG___"; '
-            f'if [ -f "{rdir}/eval-diag.log" ]; then tail -n 120 "{rdir}/eval-diag.log"; fi; '
+            f'if [ -f "{rdir}/eval-diag.log" ]; then tail -n 120 "{rdir}/eval-diag.log"; '
+            f'elif [ -f "{rdir}/train.log" ]; then tail -n 80 "{rdir}/train.log"; fi; '
             'echo "___FINAL___"; '
             f'if [ -f "{rdir}/final/adapter_model.safetensors" ]; then echo yes; else echo no; fi; '
             "fi"
@@ -2834,6 +2902,791 @@ def _latest_remote_train_run(
     _REMOTE_TRAIN_CACHE["at"] = now
     _REMOTE_TRAIN_CACHE["res"] = res
     return res
+
+
+_MT_CATALOG_CACHE: dict[str, Any] = {"at": 0.0, "runs": {}, "rollouts": {}}
+
+
+def _downsample_spark(pts: list[dict[str, Any]], max_pts: int = 24) -> list[dict[str, Any]]:
+    if not pts:
+        return []
+    if len(pts) <= max_pts:
+        sel = pts
+    else:
+        idxs = sorted({round(i * (len(pts) - 1) / (max_pts - 1)) for i in range(max_pts)})
+        sel = [pts[i] for i in idxs]
+    out: list[dict[str, Any]] = []
+    for p in sel:
+        row: dict[str, Any] = {"s": p.get("step")}
+        if p.get("loss") is not None:
+            row["l"] = round(float(p["loss"]), 4)
+        if p.get("kl") is not None:
+            row["k"] = round(float(p["kl"]), 4)
+        if p.get("dom_t1") is not None:
+            row["t1"] = round(float(p["dom_t1"]), 4)
+        if p.get("dom_t2") is not None:
+            row["t2"] = round(float(p["dom_t2"]), 4)
+        if p.get("dom_t3") is not None:
+            row["t3"] = round(float(p["dom_t3"]), 4)
+        if p.get("delta_abs") is not None:
+            row["d"] = round(float(p["delta_abs"]), 5)
+        out.append(row)
+    return out
+
+
+def _summarize_catalog_entry(
+    run_name: str,
+    node_id: str,
+    state: str,
+    raw_lines: list[str],
+    eval_text: str,
+    mtime: float,
+) -> dict[str, Any] | None:
+    pts = parse_train_series_lines(raw_lines)
+    if not pts:
+        return None
+    last = pts[-1]
+    algo = str(last.get("algo") or "sft").lower()
+    ev = _parse_eval_diag_text(eval_text) if eval_text.strip() else {"vals": {}, "ans_vals": {}, "ref_kls": {}, "stock_vals": {}, "diag": {}}
+
+    def _first_val(key: str) -> float | None:
+        for p in pts:
+            if p.get(key) is not None:
+                return float(p[key])
+        return None
+
+    def _last_val(key: str) -> float | None:
+        for p in reversed(pts):
+            if p.get(key) is not None:
+                return float(p[key])
+        return None
+
+    step = int(last.get("step") or 0)
+    of = int(last.get("of") or 0)
+    if state == "completed" and of > 0:
+        step = max(step, of)
+    pct = round(100.0 * min(1.0, step / of), 1) if of > 0 else (100.0 if state == "completed" else 0.0)
+    return {
+        "run_name": run_name,
+        "node_id": node_id,
+        "state": state,
+        "algo": algo,
+        "step": step,
+        "of": of,
+        "pct": pct,
+        "loss_first": _first_val("loss"),
+        "loss": _last_val("loss"),
+        "kl": _last_val("kl"),
+        "kl_only": _last_val("kl_only"),
+        "ban": _last_val("ban"),
+        "words": _last_val("words"),
+        "rev_kl": _last_val("rev_kl"),
+        "abs_gap": _last_val("abs_gap"),
+        "dom_t1_first": _first_val("dom_t1"),
+        "dom_t1": _last_val("dom_t1"),
+        "dom_t2_first": _first_val("dom_t2"),
+        "dom_t2": _last_val("dom_t2"),
+        "dom_t3_first": _first_val("dom_t3"),
+        "dom_t3": _last_val("dom_t3"),
+        "delta_abs": _last_val("delta_abs"),
+        "ent": _last_val("ent"),
+        "gnorm": _last_val("gnorm"),
+        "tok_per_s": _last_val("tok_per_s"),
+        "lr": _last_val("lr"),
+        "min": _last_val("min"),
+        "peak_gib": _last_val("peak_gib"),
+        "n_pts": len(pts),
+        "spark": _downsample_spark(pts, max_pts=24),
+        "eval": ev,
+        "mtime": float(mtime),
+    }
+
+
+def _scan_local_rollouts() -> dict[str, dict[str, int]]:
+    """Scan local `runs/pipeline/<base>/` and `runs/<base>_{mopd,oapl}/` rollout JSONL line counts."""
+    out: dict[str, dict[str, int]] = {}
+    runs_dir = resolve_path("runs")
+    if not runs_dir.is_dir():
+        return out
+
+    def _cnt(p: Path) -> int:
+        if not p.is_file():
+            return 0
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                return sum(1 for ln in fh if ln.strip())
+        except OSError:
+            return 0
+
+    def _contrast(p: Path) -> int:
+        if not p.is_file():
+            return 0
+        ct = 0
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    if not ln.strip():
+                        continue
+                    g = json.loads(ln)
+                    rews = [float(x.get("reward", 0.0)) for x in (g.get("rollouts") or [])]
+                    if len(rews) >= 2 and (max(rews) - min(rews)) > 1e-4:
+                        ct += 1
+        except Exception:
+            pass
+        return ct
+
+    pipe_root = runs_dir / "pipeline"
+    if pipe_root.is_dir():
+        for d in pipe_root.iterdir():
+            if not d.is_dir() or d.name.startswith("_"):
+                continue
+            b = d.name
+            rec = out.setdefault(b, {})
+            rec["prompts_mopd"] = max(rec.get("prompts_mopd", 0), _cnt(d / "prompts_mopd.jsonl"))
+            rec["rollouts_mopd_r1"] = max(rec.get("rollouts_mopd_r1", 0), _cnt(d / "rollouts_mopd_r1.jsonl"))
+            rec["rollouts_mopd_r2"] = max(rec.get("rollouts_mopd_r2", 0), _cnt(d / "rollouts_mopd_r2.jsonl"))
+            rec["prompts_oapl"] = max(rec.get("prompts_oapl", 0), _cnt(d / "prompts_oapl.jsonl"))
+            rec["rollouts_oapl"] = max(rec.get("rollouts_oapl", 0), _cnt(d / "rollouts_oapl.jsonl"))
+            rec["oapl_contrast"] = max(rec.get("oapl_contrast", 0), _contrast(d / "rollouts_oapl.jsonl"))
+
+    for d in runs_dir.iterdir():
+        if not d.is_dir():
+            continue
+        m_m = re.match(r"^([A-Za-z0-9-]+)_mopd$", d.name)
+        if m_m:
+            b = m_m.group(1)
+            rec = out.setdefault(b, {})
+            r1 = max(_cnt(d / "rollouts_mopd_r1.jsonl"), _cnt(d / "rollouts_mopd_v2.jsonl"))
+            r2 = _cnt(d / "rollouts_mopd_r2.jsonl")
+            pm = _cnt(d / "prompts_mopd.jsonl") or max(r1, r2)
+            rec["prompts_mopd"] = max(rec.get("prompts_mopd", 0), pm)
+            rec["rollouts_mopd_r1"] = max(rec.get("rollouts_mopd_r1", 0), r1)
+            rec["rollouts_mopd_r2"] = max(rec.get("rollouts_mopd_r2", 0), r2)
+        m_o = re.match(r"^([A-Za-z0-9-]+)_oapl$", d.name)
+        if m_o:
+            b = m_o.group(1)
+            rec = out.setdefault(b, {})
+            rf = d / "rollouts_oapl.jsonl"
+            if not rf.is_file():
+                rf = d / f"rollouts_{b}_oapl.jsonl"
+            ro = _cnt(rf)
+            po = _cnt(d / "prompts_oapl.jsonl") or ro
+            rec["prompts_oapl"] = max(rec.get("prompts_oapl", 0), po)
+            rec["rollouts_oapl"] = max(rec.get("rollouts_oapl", 0), ro)
+            rec["oapl_contrast"] = max(rec.get("oapl_contrast", 0), _contrast(rf))
+    return out
+
+
+def _scan_local_train_catalog(max_runs: int = 40) -> dict[str, dict[str, Any]]:
+    tdir = resolve_path("runs/train")
+    if not tdir.is_dir():
+        return {}
+    skip_prefixes = ("_", "bench", "smoke", "profile")
+    cands = sorted(
+        (p for p in tdir.glob("*/log.jsonl") if not any(p.parent.name.startswith(s) for s in skip_prefixes)),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[:max_runs]
+    out: dict[str, dict[str, Any]] = {}
+    for lp in cands:
+        rname = lp.parent.name
+        try:
+            mt = lp.stat().st_mtime
+            raw_lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()[-160:]
+        except OSError:
+            continue
+        eval_text = ""
+        ep = lp.parent / "eval-diag.log"
+        if ep.is_file():
+            with contextlib.suppress(OSError):
+                eval_text = ep.read_text(encoding="utf-8", errors="replace")
+        elif (lp.parent / "train.log").is_file():
+            with contextlib.suppress(OSError):
+                eval_text = "\n".join((lp.parent / "train.log").read_text(encoding="utf-8", errors="replace").splitlines()[-80:])
+        has_final = (lp.parent / "final" / "adapter_model.safetensors").is_file()
+        st = "completed" if has_final else "paused"
+        ent = _summarize_catalog_entry(rname, "local", st, raw_lines, eval_text, mt)
+        if ent is not None:
+            out[rname] = ent
+    return out
+
+
+_REMOTE_CATALOG_PY = r"""
+import json, os, pathlib, re
+root = pathlib.Path("runs")
+tdir = root / "train"
+skip = ("_", "bench", "smoke", "profile")
+runs = {}
+if tdir.is_dir():
+    cands = sorted(
+        [p for p in tdir.glob("*/log.jsonl") if not any(p.parent.name.startswith(s) for s in skip)],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[:36]
+    for lp in cands:
+        rdir = lp.parent
+        rn = rdir.name
+        try:
+            mt = lp.stat().st_mtime
+            lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()[-160:]
+        except Exception:
+            continue
+        ev = ""
+        ep = rdir / "eval-diag.log"
+        tp = rdir / "train.log"
+        if ep.is_file():
+            try:
+                ev = "\n".join(ep.read_text(encoding="utf-8", errors="replace").splitlines()[-120:])
+            except Exception:
+                pass
+        elif tp.is_file():
+            try:
+                ev = "\n".join(tp.read_text(encoding="utf-8", errors="replace").splitlines()[-80:])
+            except Exception:
+                pass
+        has_fin = (rdir / "final" / "adapter_model.safetensors").is_file()
+        runs[rn] = {"mtime": mt, "has_final": has_fin, "lines": lines, "eval_text": ev}
+
+def _cnt(p):
+    if not p.is_file():
+        return 0
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            return sum(1 for ln in f if ln.strip())
+    except Exception:
+        return 0
+
+def _ct(p):
+    if not p.is_file():
+        return 0
+    c = 0
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if not ln.strip():
+                    continue
+                g = json.loads(ln)
+                rews = [float(x.get("reward", 0.0)) for x in (g.get("rollouts") or [])]
+                if len(rews) >= 2 and (max(rews) - min(rews)) > 1e-4:
+                    c += 1
+    except Exception:
+        pass
+    return c
+
+rollouts = {}
+pdir = root / "pipeline"
+if pdir.is_dir():
+    for d in pdir.iterdir():
+        if not d.is_dir() or d.name.startswith("_"):
+            continue
+        rollouts[d.name] = {
+            "prompts_mopd": _cnt(d / "prompts_mopd.jsonl"),
+            "rollouts_mopd_r1": _cnt(d / "rollouts_mopd_r1.jsonl"),
+            "rollouts_mopd_r2": _cnt(d / "rollouts_mopd_r2.jsonl"),
+            "prompts_oapl": _cnt(d / "prompts_oapl.jsonl"),
+            "rollouts_oapl": _cnt(d / "rollouts_oapl.jsonl"),
+            "oapl_contrast": _ct(d / "rollouts_oapl.jsonl"),
+        }
+if root.is_dir():
+    for d in root.iterdir():
+        if not d.is_dir():
+            continue
+        m = re.match(r"^([A-Za-z0-9-]+)_mopd$", d.name)
+        if m:
+            b = m.group(1)
+            rec = rollouts.setdefault(b, {})
+            r1 = max(_cnt(d / "rollouts_mopd_r1.jsonl"), _cnt(d / "rollouts_mopd_v2.jsonl"))
+            r2 = _cnt(d / "rollouts_mopd_r2.jsonl")
+            pm = _cnt(d / "prompts_mopd.jsonl") or max(r1, r2)
+            rec["prompts_mopd"] = max(rec.get("prompts_mopd", 0), pm)
+            rec["rollouts_mopd_r1"] = max(rec.get("rollouts_mopd_r1", 0), r1)
+            rec["rollouts_mopd_r2"] = max(rec.get("rollouts_mopd_r2", 0), r2)
+        m = re.match(r"^([A-Za-z0-9-]+)_oapl$", d.name)
+        if m:
+            b = m.group(1)
+            rec = rollouts.setdefault(b, {})
+            rf = d / "rollouts_oapl.jsonl"
+            if not rf.is_file():
+                rf = d / f"rollouts_{b}_oapl.jsonl"
+            ro = _cnt(rf)
+            po = _cnt(d / "prompts_oapl.jsonl") or ro
+            rec["prompts_oapl"] = max(rec.get("prompts_oapl", 0), po)
+            rec["rollouts_oapl"] = max(rec.get("rollouts_oapl", 0), ro)
+            rec["oapl_contrast"] = max(rec.get("oapl_contrast", 0), _ct(rf))
+print(json.dumps({"runs": runs, "rollouts": rollouts}, ensure_ascii=False))
+"""
+
+
+def _fetch_remote_train_catalog(
+    cfg: MultiNodeTopologyConfig,
+    timeout_s: float = 8.0,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, int]]]:
+    """Single batched SSH snapshot of remote `train` node runs & rollouts (cached 15s)."""
+    now = time.time()
+    if now - float(_MT_CATALOG_CACHE.get("at") or 0.0) < 15.0:
+        return dict(_MT_CATALOG_CACHE.get("runs") or {}), dict(_MT_CATALOG_CACHE.get("rollouts") or {})
+    runs_out: dict[str, dict[str, Any]] = {}
+    roll_out: dict[str, dict[str, int]] = {}
+    ordered = sorted(
+        (n for n in cfg.nodes if n.enabled),
+        key=lambda n: (0 if "train" in (n.capabilities or []) else 1, n.id),
+    )
+    for node in ordered:
+        mode, detail, _ = resolve_node_transport(node)
+        if mode != "ssh" or not detail:
+            continue
+        workdir = node.remote_workdir or "."
+        b64 = base64.b64encode(_REMOTE_CATALOG_PY.encode("utf-8")).decode("ascii")
+        remote = f"cd {workdir} 2>/dev/null && python3 -c \"import base64; exec(base64.b64decode('{b64}').decode())\""
+        try:
+            raw = run_capture(
+                [
+                    resolve_ssh_bin(),
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    f"ConnectTimeout={int(max(2, timeout_s - 2))}",
+                    detail,
+                    remote,
+                ],
+                timeout_s=timeout_s + 2.0,
+                text=True,
+                check=True,
+            ).stdout
+            blob = json.loads(raw)
+        except Exception:
+            continue
+        for rn, rec in (blob.get("runs") or {}).items():
+            st = "completed" if rec.get("has_final") else "paused"
+            ent = _summarize_catalog_entry(
+                rn,
+                node.id,
+                st,
+                list(rec.get("lines") or []),
+                str(rec.get("eval_text") or ""),
+                float(rec.get("mtime") or 0.0),
+            )
+            if ent is not None and (rn not in runs_out or ent["mtime"] > runs_out[rn]["mtime"]):
+                runs_out[rn] = ent
+        for b, rc in (blob.get("rollouts") or {}).items():
+            dst = roll_out.setdefault(b, {})
+            for k, v in (rc or {}).items():
+                dst[k] = max(int(dst.get(k, 0)), int(v or 0))
+        if runs_out:
+            break
+    if runs_out or roll_out or not _MT_CATALOG_CACHE.get("runs"):
+        _MT_CATALOG_CACHE["at"] = now
+        _MT_CATALOG_CACHE["runs"] = runs_out
+        _MT_CATALOG_CACHE["rollouts"] = roll_out
+    return dict(_MT_CATALOG_CACHE.get("runs") or {}), dict(_MT_CATALOG_CACHE.get("rollouts") or {})
+
+
+def collect_train_catalog(
+    cfg: MultiNodeTopologyConfig,
+    tels: list[NodeTelemetry],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, int]]]:
+    """Merge local + remote training catalogs and overlay live running telemetry."""
+    runs = _scan_local_train_catalog(max_runs=40)
+    rollouts = _scan_local_rollouts()
+    rem_runs, rem_rolls = _fetch_remote_train_catalog(cfg)
+    for rn, ent in rem_runs.items():
+        if rn not in runs or float(ent.get("mtime") or 0.0) >= float(runs[rn].get("mtime") or 0.0):
+            runs[rn] = ent
+    for b, rc in rem_rolls.items():
+        dst = rollouts.setdefault(b, {})
+        for k, v in rc.items():
+            dst[k] = max(int(dst.get(k, 0)), int(v or 0))
+
+    # Overlay live running telemetry so active step/loss/tok_s stay fresh every 5s
+    for t in tels:
+        rname = (t.active_train_run or "").strip()
+        if not t.online or not rname or rname.startswith("_"):
+            continue
+        cur = runs.get(rname)
+        if t.active_train_state == "running":
+            if cur is None:
+                step = t.active_train_step or 0
+                of = t.active_train_total or 0
+                runs[rname] = {
+                    "run_name": rname,
+                    "node_id": t.node_id,
+                    "state": "running",
+                    "algo": _infer_train_mode(rname).lower(),
+                    "step": step,
+                    "of": of,
+                    "pct": round(100.0 * min(1.0, step / of), 1) if of > 0 else 0.0,
+                    "loss": t.active_train_loss,
+                    "kl": t.active_train_kl,
+                    "tok_per_s": t.active_train_tok_s,
+                    "min": t.active_train_elapsed_min,
+                    "eta_min": t.active_train_eta_min,
+                    "spark": [],
+                    "eval": {"vals": {}, "ans_vals": {}, "ref_kls": {}, "stock_vals": {}, "diag": {}},
+                    "mtime": time.time(),
+                }
+            else:
+                cur = dict(cur)
+                cur["state"] = "running"
+                cur["node_id"] = t.node_id
+                if t.active_train_step is not None:
+                    cur["step"] = max(int(cur.get("step") or 0), int(t.active_train_step))
+                if t.active_train_total is not None:
+                    cur["of"] = int(t.active_train_total)
+                if cur.get("of"):
+                    cur["pct"] = round(100.0 * min(1.0, (cur["step"] or 0) / cur["of"]), 1)
+                if t.active_train_loss is not None:
+                    cur["loss"] = t.active_train_loss
+                if t.active_train_kl is not None:
+                    cur["kl"] = t.active_train_kl
+                if t.active_train_tok_s is not None:
+                    cur["tok_per_s"] = t.active_train_tok_s
+                if t.active_train_elapsed_min is not None:
+                    cur["min"] = t.active_train_elapsed_min
+                if t.active_train_eta_min is not None:
+                    cur["eta_min"] = t.active_train_eta_min
+                cur["mtime"] = time.time()
+                runs[rname] = cur
+    return runs, rollouts
+
+
+def _val_pick(d: dict[str, Any], *substrings: str) -> float | None:
+    if not isinstance(d, dict):
+        return None
+    for sub in substrings:
+        for k, v in d.items():
+            if sub in k.lower() and v is not None:
+                return float(v)
+    return None
+
+
+def build_multi_teacher_pipelines(
+    catalog: dict[str, dict[str, Any]],
+    rollouts_by_base: dict[str, dict[str, int]],
+    *,
+    selected_run: str = "",
+    live_run: str = "",
+) -> dict[str, Any]:
+    """Group specialist teachers (`T1`/`T2`/`T3`), MOPD fusion (`R1`/`R2`), and OAPL stages per pipeline round."""
+    grouped: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+    for rname, ent in catalog.items():
+        m = _MT_RUN_RE.match(rname)
+        if not m:
+            continue
+        base = m.group(1)
+        kind = m.group(2).lower()
+        variant = (m.group(3) or "").strip()
+        grouped.setdefault(base, []).append((kind, variant, ent))
+
+    for base in rollouts_by_base:
+        if base not in grouped and not base.startswith("_"):
+            grouped.setdefault(base, [])
+
+    pipelines: dict[str, dict[str, Any]] = {}
+    base_order: list[tuple[float, str]] = []
+
+    for base, items in grouped.items():
+        t1_items = sorted([x for x in items if x[0] == "t1"], key=lambda x: float(x[2].get("mtime") or 0.0))
+        t2_items = sorted([x for x in items if x[0] == "t2"], key=lambda x: float(x[2].get("mtime") or 0.0))
+        mopd_items = sorted([x for x in items if x[0] == "mopd"], key=lambda x: float(x[2].get("mtime") or 0.0))
+        oapl_items = sorted(
+            [x for x in items if x[0] in ("oapl", "rl_oapl")],
+            key=lambda x: float(x[2].get("mtime") or 0.0),
+        )
+
+        # Collect empirical stock baselines from any teacher/stage eval-diag logs in this pipeline
+        stock_vals: dict[str, float] = {}
+        for _, _, ent in items:
+            sv = (ent.get("eval") or {}).get("stock_vals") or {}
+            for k, v in sv.items():
+                stock_vals.setdefault(k, float(v))
+
+        def _make_card(
+            stage_num: int,
+            stage_key: str,
+            badge: str,
+            title: str,
+            ent: dict[str, Any] | None,
+            *,
+            accent: str = "accent",
+            subtitle: str = "",
+        ) -> dict[str, Any]:
+            if ent is None:
+                return {
+                    "stage_num": stage_num,
+                    "stage_key": stage_key,
+                    "badge": badge,
+                    "title": title,
+                    "subtitle": subtitle,
+                    "accent": accent,
+                    "run_name": "",
+                    "node_id": "",
+                    "state": "pending",
+                    "algo": stage_key,
+                    "step": 0,
+                    "of": 0,
+                    "pct": 0.0,
+                    "spark": [],
+                    "eval": {"vals": {}, "ans_vals": {}, "ref_kls": {}, "stock_vals": {}, "diag": {}},
+                    "metrics": {},
+                }
+            ev = ent.get("eval") or {}
+            vals = ev.get("vals") or {}
+            ans_vals = ev.get("ans_vals") or {}
+            ref_kls = ev.get("ref_kls") or {}
+            diag = ev.get("diag") or {}
+            return {
+                "stage_num": stage_num,
+                "stage_key": stage_key,
+                "badge": badge,
+                "title": title,
+                "subtitle": subtitle,
+                "accent": accent,
+                "run_name": ent["run_name"],
+                "node_id": ent.get("node_id") or "",
+                "state": ent.get("state") or "completed",
+                "algo": ent.get("algo") or "sft",
+                "step": ent.get("step") or 0,
+                "of": ent.get("of") or 0,
+                "pct": ent.get("pct") or 0.0,
+                "tok_per_s": ent.get("tok_per_s"),
+                "min": ent.get("min"),
+                "eta_min": ent.get("eta_min"),
+                "lr": ent.get("lr"),
+                "peak_gib": ent.get("peak_gib"),
+                "spark": ent.get("spark") or [],
+                "eval": ev,
+                "metrics": {
+                    "loss_first": ent.get("loss_first"),
+                    "loss": ent.get("loss"),
+                    "kl": ent.get("kl"),
+                    "kl_only": ent.get("kl_only"),
+                    "ban": ent.get("ban"),
+                    "words": ent.get("words"),
+                    "rev_kl": ent.get("rev_kl"),
+                    "abs_gap": ent.get("abs_gap"),
+                    "dom_t1_first": ent.get("dom_t1_first"),
+                    "dom_t1": ent.get("dom_t1"),
+                    "dom_t2_first": ent.get("dom_t2_first"),
+                    "dom_t2": ent.get("dom_t2"),
+                    "dom_t3_first": ent.get("dom_t3_first"),
+                    "dom_t3": ent.get("dom_t3"),
+                    "delta_abs": ent.get("delta_abs"),
+                    "ent": ent.get("ent"),
+                    "gnorm": ent.get("gnorm"),
+                    "val_core": _val_pick(vals, "core"),
+                    "val_core_ans": _val_pick(ans_vals, "core"),
+                    "val_euro6": _val_pick(vals, "euro6", "translit"),
+                    "val_ldoc": _val_pick(vals, "ldoc"),
+                    "val_pres": _val_pick(vals, "preserve"),
+                    "pres_kl": _val_pick(ref_kls, "preserve"),
+                    "core_kl": _val_pick(ref_kls, "core"),
+                    "forb_oth": diag.get("own_oth"),
+                    "forb_en": diag.get("own_en"),
+                    "forb_h": diag.get("h"),
+                },
+            }
+
+        stage1_teachers: list[dict[str, Any]] = []
+        if t1_items:
+            for _, var, ent in t1_items:
+                lbl = f"T1 ({var})" if var else "T1"
+                stage1_teachers.append(
+                    _make_card(
+                        1,
+                        "t1",
+                        lbl,
+                        "Short Translation & Translit Specialist",
+                        ent,
+                        accent="accent",
+                        subtitle="22-lang short trans · translit/SFX · format",
+                    )
+                )
+        else:
+            stage1_teachers.append(
+                _make_card(
+                    1,
+                    "t1",
+                    "T1",
+                    "Short Translation & Translit Specialist",
+                    None,
+                    accent="accent",
+                    subtitle="Pending Stage 1 SFT (`train-t1-short.toml`)",
+                )
+            )
+
+        if t2_items:
+            for _, var, ent in t2_items:
+                lbl = f"T2 ({var})" if var else "T2"
+                stage1_teachers.append(
+                    _make_card(
+                        1,
+                        "t2",
+                        lbl,
+                        "Long-Doc & Batch Specialist",
+                        ent,
+                        accent="warn",
+                        subtitle="Long-doc · structured Write/Edit batch · verbatim paths",
+                    )
+                )
+        else:
+            stage1_teachers.append(
+                _make_card(
+                    1,
+                    "t2",
+                    "T2",
+                    "Long-Doc & Batch Specialist",
+                    None,
+                    accent="warn",
+                    subtitle="Pending Stage 1 SFT (`train-t2-long.toml`)",
+                )
+            )
+
+        # T3 Stock Reference Anchor card (empirical baseline from eval-diag logs)
+        stage1_teachers.append(
+            {
+                "stage_num": 1,
+                "stage_key": "t3",
+                "badge": "T3",
+                "title": "Stock Reference Anchor",
+                "subtitle": "Unmodified Qwen4-35B-A3B (coding, math, agentic)",
+                "accent": "ok",
+                "run_name": "",
+                "node_id": "base",
+                "state": "reference",
+                "algo": "ref",
+                "step": 0,
+                "of": 0,
+                "pct": 100.0,
+                "spark": [],
+                "eval": {"vals": stock_vals, "ans_vals": {}, "ref_kls": {}, "stock_vals": stock_vals, "diag": {}},
+                "metrics": {
+                    "val_core": _val_pick(stock_vals, "core"),
+                    "val_euro6": _val_pick(stock_vals, "euro6", "translit"),
+                    "val_ldoc": _val_pick(stock_vals, "ldoc"),
+                    "val_pres": _val_pick(stock_vals, "preserve"),
+                    "pres_kl": 0.0,
+                },
+            }
+        )
+
+        stage2_mopd: list[dict[str, Any]] = []
+        if mopd_items:
+            for idx, (_, var, ent) in enumerate(mopd_items, start=1):
+                lbl = f"MOPD {var.upper()}" if var else f"MOPD R{idx}"
+                stage2_mopd.append(
+                    _make_card(
+                        2,
+                        "mopd",
+                        lbl,
+                        f"Dense Top-32 FKL/JSD Fusion ({var or f'R{idx}'})",
+                        ent,
+                        accent="crit",
+                        subtitle="T1 + T2 + T3=stock multi-teacher distillation",
+                    )
+                )
+        else:
+            stage2_mopd.append(
+                _make_card(
+                    2,
+                    "mopd",
+                    "MOPD R1/R2",
+                    "Dense Top-32 Multi-Teacher Fusion",
+                    None,
+                    accent="crit",
+                    subtitle="Pending Stage 2 (`svd_teachers` init -> R2 refresh)",
+                )
+            )
+
+        stage3_oapl: list[dict[str, Any]] = []
+        if oapl_items:
+            for _, var, ent in oapl_items:
+                lbl = f"OAPL ({var})" if var else "OAPL"
+                stage3_oapl.append(
+                    _make_card(
+                        3,
+                        "oapl",
+                        lbl,
+                        "Reinforced-Verifier OAPL (RL)",
+                        ent,
+                        accent="ok",
+                        subtitle="6-slice verifier + wrapper-stripped MetricX-24 QE",
+                    )
+                )
+        else:
+            stage3_oapl.append(
+                _make_card(
+                    3,
+                    "oapl",
+                    "OAPL",
+                    "Reinforced-Verifier OAPL (RL)",
+                    None,
+                    accent="ok",
+                    subtitle="Pending Stage 3 (`G=4` MetricX-24 + script/loop/path reward)",
+                )
+            )
+
+        all_real = [c for c in (*stage1_teachers, *stage2_mopd, *stage3_oapl) if c.get("run_name")]
+        n_done = sum(1 for c in all_real if c["state"] == "completed")
+        has_running = any(c["state"] == "running" for c in all_real)
+        t1_done = any(c["state"] == "completed" for c in stage1_teachers if c["stage_key"] == "t1")
+        t2_done = any(c["state"] == "completed" for c in stage1_teachers if c["stage_key"] == "t2")
+        m_done_cnt = sum(1 for c in stage2_mopd if c["state"] == "completed")
+        oapl_done = any(c["state"] == "completed" for c in stage3_oapl if c["run_name"])
+        stages_done = int(t1_done and t2_done) + int(m_done_cnt > 0) + int(oapl_done)
+        pipe_status = "running" if has_running else ("completed" if stages_done == 3 else "in_progress")
+
+        # Stage-by-Stage Progression Table rows (Stock baseline -> T1 -> T2 -> MOPD -> OAPL)
+        stage_rows: list[dict[str, Any]] = []
+        if stock_vals:
+            stage_rows.append(stage1_teachers[-1])
+        for c in (*stage1_teachers[:-1], *stage2_mopd, *stage3_oapl):
+            if c.get("run_name"):
+                stage_rows.append(c)
+
+        rolls = dict(rollouts_by_base.get(base) or {})
+        max_mt = max((float(x[2].get("mtime") or 0.0) for x in items), default=0.0)
+        pipelines[base] = {
+            "pipeline_run": base,
+            "status": pipe_status,
+            "stages_done": stages_done,
+            "stages_total": 3,
+            "runs_done": n_done,
+            "runs_total": len(all_real),
+            "stage1_teachers": stage1_teachers,
+            "stage2_mopd": stage2_mopd,
+            "stage3_oapl": stage3_oapl,
+            "stage_rows": stage_rows,
+            "rollouts": {
+                "prompts_mopd": int(rolls.get("prompts_mopd", 0)),
+                "rollouts_mopd_r1": int(rolls.get("rollouts_mopd_r1", 0)),
+                "rollouts_mopd_r2": int(rolls.get("rollouts_mopd_r2", 0)),
+                "prompts_oapl": int(rolls.get("prompts_oapl", 0)),
+                "rollouts_oapl": int(rolls.get("rollouts_oapl", 0)),
+                "oapl_contrast": int(rolls.get("oapl_contrast", 0)),
+            },
+            "t1_done": t1_done,
+            "t2_done": t2_done,
+            "mopd_r1_done": m_done_cnt >= 1,
+            "mopd_r2_done": m_done_cnt >= 2,
+            "oapl_done": oapl_done,
+        }
+        base_order.append((max_mt, base))
+
+    available_pipelines = [b for _, b in sorted(base_order, reverse=True)]
+    sel_pipe = ""
+    for cand_run in (selected_run, live_run):
+        b = _base_pipeline_run_name(cand_run)
+        if b and b in pipelines:
+            sel_pipe = b
+            break
+    if not sel_pipe and available_pipelines:
+        sel_pipe = available_pipelines[0]
+
+    return {
+        "selected_pipeline": sel_pipe,
+        "available_pipelines": available_pipelines,
+        "pipelines": pipelines,
+    }
 
 
 def fetch_train_metrics_series(
@@ -2939,7 +3792,8 @@ def fetch_train_metrics_series(
                 f"cd {workdir} 2>/dev/null && "
                 f'if [ -f "{rdir}/log.jsonl" ]; then tail -n {int(limit)} "{rdir}/log.jsonl"; fi; '
                 f'echo "___EVAL_DIAG___"; '
-                f'if [ -f "{rdir}/eval-diag.log" ]; then tail -n 120 "{rdir}/eval-diag.log"; fi'
+                f'if [ -f "{rdir}/eval-diag.log" ]; then tail -n 120 "{rdir}/eval-diag.log"; '
+                f'elif [ -f "{rdir}/train.log" ]; then tail -n 80 "{rdir}/train.log"; fi'
             )
             try:
                 out = run_capture(
@@ -3068,7 +3922,8 @@ def collect_dashboard_snapshot(
         )
         or str(peer.get("run_name") or "")
     )
-    available_runs = list_available_runs(tels)
+    catalog, rollouts_by_base = collect_train_catalog(cfg, tels)
+    available_runs = list_available_runs(tels, catalog=catalog)
     requested_run = (run_name or "").strip()
     if requested_run.lower() in ("", "auto", "live"):
         requested_run = ""
@@ -3109,7 +3964,25 @@ def collect_dashboard_snapshot(
 
     history = [r.model_dump() for r in _load_recent_history(limit=8)]
     train_metrics = fetch_train_metrics_series(cfg, tels, limit=160, run_override=requested_run or None)
+    multi_teacher = build_multi_teacher_pipelines(
+        catalog,
+        rollouts_by_base,
+        selected_run=requested_run or train_metrics.get("run_name") or active_run_label,
+        live_run=live_run_name,
+    )
     mopd_pipe = detect_mopd_pipeline(active_run_label)
+    if not mopd_pipe and multi_teacher.get("selected_pipeline"):
+        sp_obj = (multi_teacher.get("pipelines") or {}).get(multi_teacher["selected_pipeline"]) or {}
+        sp_rolls = sp_obj.get("rollouts") or {}
+        mopd_pipe = {
+            "pipeline_run": sp_obj.get("pipeline_run", ""),
+            "t1_done": bool(sp_obj.get("t1_done")),
+            "t2_done": bool(sp_obj.get("t2_done")),
+            "mopd_r1_done": bool(sp_obj.get("mopd_r1_done")),
+            "mopd_r2_done": bool(sp_obj.get("mopd_r2_done")),
+            "oapl_done": bool(sp_obj.get("oapl_done")),
+            **sp_rolls,
+        }
 
     live_nodes = {} if viewing_history else detect_live_eval_nodes(cfg)
     sched_tels = _historical_train_telemetry(cfg, active_run_label) if viewing_history else tels
@@ -3196,6 +4069,7 @@ def collect_dashboard_snapshot(
         "viewing_history": viewing_history,
         "available_runs": available_runs,
         "mopd_pipeline": mopd_pipe,
+        "multi_teacher": multi_teacher,
         "topology": cfg.topology.model_dump(),
         "nodes_cfg": [n.model_dump() for n in cfg.nodes],
         "telemetries": [t.model_dump() for t in tels],
@@ -3354,6 +4228,39 @@ def render_tui_snapshot(
         return "\n".join(lines)
 
     if view == "train":
+        mt = snap.get("multi_teacher") or {}
+        sel_pipe = mt.get("selected_pipeline") or ""
+        pipe_obj = (mt.get("pipelines") or {}).get(sel_pipe) if sel_pipe else None
+        if pipe_obj and pipe_obj.get("stage_rows"):
+            lines.append(
+                f" [MULTI-TEACHER 3-STAGE PIPELINE: {sel_pipe} ({pipe_obj.get('status')}) | "
+                f"stages {pipe_obj.get('stages_done')}/{pipe_obj.get('stages_total')}]"
+            )
+            lines.append(
+                f"  {'Stage':10s} | {'Run':14s} | {'Step':8s} | {'Loss':7s} | {'T1/T2/T3 FKL':17s} | {'core(ans)':12s} | {'ldoc':6s} | {'presKL':6s} | Status"
+            )
+            lines.append("  " + "-" * (rule_w - 4))
+            for sr in pipe_obj["stage_rows"]:
+                m = sr.get("metrics") or {}
+                st_s = f"{sr.get('step', 0)}/{sr.get('of', 0)}" if sr.get("of") else "-"
+                ls = f"{m['loss']:.4f}" if m.get("loss") is not None else "-"
+                if any(m.get(k) is not None for k in ("dom_t1", "dom_t2", "dom_t3")):
+                    f1 = f"{m['dom_t1']:.3f}" if m.get("dom_t1") is not None else "-"
+                    f2 = f"{m['dom_t2']:.3f}" if m.get("dom_t2") is not None else "-"
+                    f3 = f"{m['dom_t3']:.3f}" if m.get("dom_t3") is not None else "-"
+                    fkl_s = f"{f1}/{f2}/{f3}"
+                else:
+                    fkl_s = "-"
+                vc = f"{m['val_core']:.3f}" if m.get("val_core") is not None else "-"
+                if m.get("val_core_ans") is not None:
+                    vc += f"({m['val_core_ans']:.3f})"
+                vl = f"{m['val_ldoc']:.4f}" if m.get("val_ldoc") is not None else "-"
+                pk = f"{m['pres_kl']:.4f}" if m.get("pres_kl") is not None else "-"
+                lines.append(
+                    f"  {str(sr.get('badge') or '')[:10]:10s} | {str(sr.get('run_name') or 'stock')[:14]:14s} | "
+                    f"{st_s:8s} | {ls:>7s} | {fkl_s:>17s} | {vc:>12s} | {vl:>6s} | {pk:>6s} | {str(sr.get('state') or '').upper()}"
+                )
+            lines.append("-" * rule_w)
         tm = snap.get("train_metrics") or {}
         pts = tm.get("points") or []
         lines.append(
@@ -4085,8 +4992,62 @@ _WEB_HTML = """<!DOCTYPE html>
   .m-hdr { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 6px; font-size: 0.8rem; }
   .m-title { font-weight: 600; color: var(--text); }
   .m-val { font-size: 0.78rem; color: var(--muted); }
+  .m-leg { display: flex; gap: 10px; flex-wrap: wrap; font-size: 0.71rem; color: var(--muted); margin-top: 3px; }
+  .m-leg i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
   svg.mchart { width: 100%; height: 92px; display: block; }
   .eval-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; font-size: 0.78rem; }
+
+  /* Multi-Teacher 3-Stage Pipeline Board */
+  .mt-hdr { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+  .mt-tabs { display: inline-flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .mt-tab { padding: 4px 11px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+            border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer; }
+  .mt-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .mt-tab.stage-tab { font-size: 0.74rem; padding: 3px 9px; }
+  .mt-stages { display: grid; gap: 12px; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 12px; }
+  .mt-col { border: 1px solid var(--border); border-top: 3px solid var(--accent); border-radius: 10px;
+            background: var(--bg); padding: 11px; display: flex; flex-direction: column; gap: 9px; min-width: 0; }
+  .mt-col.s2 { border-top-color: var(--crit); }
+  .mt-col.s3 { border-top-color: var(--ok); }
+  .mt-col-hdr { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+  .mt-col-title { font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text); }
+  .mt-col-sub { font-size: 0.72rem; color: var(--muted); }
+  .mt-roll-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+  .mt-tile { border: 1px solid var(--border); border-radius: 9px; padding: 10px; background: var(--surface);
+             transition: border-color 0.15s, box-shadow 0.15s; min-width: 0; }
+  .mt-tile.clickable { cursor: pointer; }
+  .mt-tile.clickable:hover { border-color: var(--accent); }
+  .mt-tile.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(37,99,235,0.22); }
+  .mt-tile.pending { opacity: 0.72; border-style: dashed; }
+  .mt-tile-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
+  .mt-badge { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 0.72rem; font-weight: 700;
+              color: #fff; background: var(--accent); white-space: nowrap; }
+  .mt-badge.warn { background: var(--warn); }
+  .mt-badge.ok { background: var(--ok); }
+  .mt-badge.crit { background: var(--crit); }
+  .mt-run { font-size: 0.78rem; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mt-sub { font-size: 0.73rem; color: var(--muted); margin-bottom: 6px; }
+  .mt-bar { height: 6px; background: var(--bar-bg); border-radius: 999px; overflow: hidden; margin: 4px 0 6px; }
+  .mt-bar > span { display: block; height: 100%; background: var(--accent); }
+  .mt-bar.ok > span { background: var(--ok); }
+  .mt-bar.warn > span { background: var(--warn); }
+  .mt-bar.crit > span { background: var(--crit); }
+  svg.mt-spark { width: 100%; height: 42px; display: block; margin: 4px 0 6px; }
+  .mt-kv { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; font-size: 0.74rem; }
+  .mt-kv-item { display: flex; justify-content: space-between; gap: 4px; border-top: 1px dashed var(--border); padding-top: 3px; min-width: 0; }
+  .mt-kv-k { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mt-kv-v { font-weight: 600; color: var(--text); white-space: nowrap; }
+  .mt-dom-row { display: flex; gap: 5px; flex-wrap: wrap; margin: 4px 0 6px; }
+  .mt-dom-pill { font-size: 0.71rem; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); }
+  .mt-dom-pill.t1 { border-color: var(--accent); color: var(--accent); }
+  .mt-dom-pill.t2 { border-color: var(--warn); color: var(--warn); }
+  .mt-dom-pill.t3 { border-color: var(--ok); color: var(--ok); }
+  tr.mt-row.clickable { cursor: pointer; }
+  tr.mt-row.clickable:hover { background: rgba(37,99,235,0.06); }
+  tr.mt-row.selected { background: rgba(37,99,235,0.12); font-weight: 600; }
+  @media (max-width: 1040px) {
+    .mt-stages { grid-template-columns: minmax(0, 1fr); }
+  }
   @media (max-width: 720px) {
     .metrics-grid { grid-template-columns: minmax(0, 1fr); }
     .wrap { padding: 12px; }
@@ -4156,27 +5117,57 @@ _WEB_HTML = """<!DOCTYPE html>
 
   <div class="grid" id="nodes-grid"></div>
 
+  <div class="card" id="mt-pipeline-card" style="margin-bottom:16px;">
+    <div class="mt-hdr">
+      <div>
+        <h2 style="margin:0;">Multi-Teacher 3-Stage Pipeline (Stage 1 Teachers &rarr; Stage 2 MOPD &rarr; Stage 3 OAPL)</h2>
+        <div class="sub" id="mt-pipe-sub" style="margin-top:2px;">Click any Teacher or Stage card to inspect its step-by-step curves below.</div>
+      </div>
+      <div class="mt-tabs" id="mt-pipe-tabs"></div>
+    </div>
+    <div class="mt-stages" id="mt-stages-grid"></div>
+    <div class="table-wrap" id="mt-table-wrap" style="margin-top:6px;">
+      <table>
+        <thead>
+          <tr>
+            <th>Stage</th><th>Run</th><th>Algo</th><th>Steps</th><th>Train Loss</th>
+            <th>Teacher FKL (T1 / T2 / T3)</th><th>val-core (ans)</th><th>val-euro6</th>
+            <th>val-ldoc</th><th>Pres KL</th><th>forb oth / H</th><th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="mt-table-body"></tbody>
+      </table>
+    </div>
+  </div>
+
   <div class="card" id="train-metrics-card" style="margin-bottom:16px;">
-    <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
-      <h2 style="margin:0;">Training Metrics Trend</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <h2 style="margin:0;">Detailed Stage / Teacher Metrics</h2>
+        <div class="mt-tabs" id="tm-stage-tabs"></div>
+      </div>
       <div class="sub mono" id="tm-meta" style="margin:0;">Waiting for training metrics...</div>
     </div>
     <div class="metrics-grid">
       <div class="m-panel">
         <div class="m-hdr"><span class="m-title" id="tm-loss-lbl">SFT Loss (CE)</span><span class="m-val mono" id="tm-loss-val">--</span></div>
         <svg class="mchart" id="tm-loss-svg" viewBox="0 0 360 92" preserveAspectRatio="none"></svg>
+        <div class="m-leg" id="tm-loss-leg"></div>
       </div>
       <div class="m-panel">
-        <div class="m-hdr"><span class="m-title" id="tm-ban-lbl">Script-Ban Hinge (ban / words)</span><span class="m-val mono" id="tm-ban-val">--</span></div>
+        <div class="m-hdr"><span class="m-title" id="tm-ban-lbl">Script-Ban (ban / words)</span><span class="m-val mono" id="tm-ban-val">--</span></div>
         <svg class="mchart" id="tm-ban-svg" viewBox="0 0 360 92" preserveAspectRatio="none"></svg>
+        <div class="m-leg" id="tm-ban-leg"></div>
       </div>
       <div class="m-panel">
         <div class="m-hdr"><span class="m-title" id="tm-kl-lbl">Selective Forward-KL (vs stock)</span><span class="m-val mono" id="tm-kl-val">--</span></div>
         <svg class="mchart" id="tm-kl-svg" viewBox="0 0 360 92" preserveAspectRatio="none"></svg>
+        <div class="m-leg" id="tm-kl-leg"></div>
       </div>
       <div class="m-panel">
         <div class="m-hdr"><span class="m-title" id="tm-tps-lbl">Throughput (tok/s) &amp; LR</span><span class="m-val mono" id="tm-tps-val">--</span></div>
         <svg class="mchart" id="tm-tps-svg" viewBox="0 0 360 92" preserveAspectRatio="none"></svg>
+        <div class="m-leg" id="tm-tps-leg"></div>
       </div>
     </div>
     <div class="eval-strip" id="tm-eval-strip"></div>
@@ -4318,21 +5309,296 @@ function renderMiniChart(svgId, seriesList, opts = {}) {
   svg.innerHTML = html;
 }
 
+function fmtNum(v, d = 4) {
+  return (v != null && Number.isFinite(Number(v))) ? Number(v).toFixed(d) : '-';
+}
+
+function buildSparkSvg(seriesList) {
+  const allVals = seriesList.flatMap(s => s.vals.filter(v => v != null && Number.isFinite(v)));
+  if (allVals.length < 2) {
+    return '<svg class="mt-spark" viewBox="0 0 220 42"><text x="4" y="24" fill="var(--muted)" font-size="10">No step curve yet</text></svg>';
+  }
+  const lo = Math.min(0, ...allVals);
+  const hi = Math.max(...allVals) * 1.08 + 1e-6;
+  const span = Math.max(1e-9, hi - lo);
+  const W = 220, H = 42;
+  let body = `<line x1="2" y1="${H-3}" x2="${W-2}" y2="${H-3}" stroke="var(--border)" stroke-width="1" />`;
+  seriesList.forEach(s => {
+    const valid = s.vals.map((v, i) => (v != null && Number.isFinite(v)) ? [i, v] : null).filter(Boolean);
+    if (valid.length < 2) return;
+    const n = Math.max(1, s.vals.length - 1);
+    const pts = valid.map(([i, v]) => {
+      const x = 3 + (i / n) * (W - 6);
+      const y = Math.max(3, Math.min(H - 4, (H - 4) - ((v - lo) / span) * (H - 9)));
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(' ');
+    body += `<polyline points="${pts}" fill="none" stroke="${s.color}" stroke-width="${s.width || 1.7}" ${s.dash ? `stroke-dasharray="${s.dash}"` : ''} />`;
+  });
+  return `<svg class="mt-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${body}</svg>`;
+}
+
+function selectRun(runName, keepPipeline = true) {
+  selectedRun = runName || 'auto';
+  runSel.value = selectedRun;
+  const url = new URL(window.location.href);
+  if (selectedRun === 'auto') url.searchParams.delete('run'); else url.searchParams.set('run', selectedRun);
+  if (!keepPipeline) {
+    selectedPipeline = '';
+    url.searchParams.delete('pipeline');
+  }
+  window.history.replaceState({}, '', url);
+  refresh();
+}
+
+function selectPipeline(pipeName, pipelines) {
+  selectedPipeline = pipeName || '';
+  const url = new URL(window.location.href);
+  if (selectedPipeline) url.searchParams.set('pipeline', selectedPipeline); else url.searchParams.delete('pipeline');
+  const p = (pipelines || {})[selectedPipeline];
+  if (p) {
+    const stageRuns = (p.stage_rows || []).map(r => r.run_name).filter(Boolean);
+    if (stageRuns.length && !stageRuns.includes(selectedRun)) {
+      selectedRun = stageRuns[stageRuns.length - 1];
+      runSel.value = selectedRun;
+      url.searchParams.set('run', selectedRun);
+    }
+  }
+  window.history.replaceState({}, '', url);
+  refresh();
+}
+
+function renderMultiTeacher(mt, activeRunName) {
+  const card = document.getElementById('mt-pipeline-card');
+  const tabsEl = document.getElementById('mt-pipe-tabs');
+  const gridEl = document.getElementById('mt-stages-grid');
+  const tblBody = document.getElementById('mt-table-body');
+  const subEl = document.getElementById('mt-pipe-sub');
+  const tmTabsEl = document.getElementById('tm-stage-tabs');
+  const availPipes = (mt && mt.available_pipelines) || [];
+  const pipes = (mt && mt.pipelines) || {};
+  if (!availPipes.length) {
+    card.style.display = 'none';
+    tmTabsEl.innerHTML = '';
+    return;
+  }
+  card.style.display = 'block';
+  const curPipeName = (selectedPipeline && pipes[selectedPipeline])
+    ? selectedPipeline
+    : ((mt && mt.selected_pipeline && pipes[mt.selected_pipeline]) ? mt.selected_pipeline : availPipes[0]);
+  const pipe = pipes[curPipeName];
+  if (!pipe) return;
+
+  tabsEl.innerHTML = availPipes.map(pn => {
+    const po = pipes[pn];
+    const active = pn === curPipeName ? 'active' : '';
+    const stTag = po.status === 'running' ? 'LIVE' : `${po.stages_done}/${po.stages_total}`;
+    return `<button type="button" class="mt-tab ${active}" data-pipe="${esc(pn)}">${esc(pn)} (${esc(stTag)})</button>`;
+  }).join('');
+  tabsEl.querySelectorAll('button[data-pipe]').forEach(btn => {
+    btn.onclick = () => selectPipeline(btn.getAttribute('data-pipe'), pipes);
+  });
+
+  subEl.textContent = `Pipeline "${pipe.pipeline_run}" · ${pipe.stages_done}/${pipe.stages_total} stages complete (${pipe.runs_done}/${pipe.runs_total} runs) — click any Teacher or Stage card to inspect full curves below.`;
+
+  const statePill = st => {
+    const s = String(st || '').toLowerCase();
+    if (s === 'running') return '<span class="pill crit">RUNNING</span>';
+    if (s === 'completed') return '<span class="pill on">DONE</span>';
+    if (s === 'reference') return '<span class="pill on">REF</span>';
+    if (s === 'paused') return '<span class="pill off">PAUSED</span>';
+    return '<span class="pill">PENDING</span>';
+  };
+
+  const renderTile = c => {
+    const m = c.metrics || {};
+    const clickable = Boolean(c.run_name);
+    const isSel = clickable && c.run_name === activeRunName;
+    const isPend = c.state === 'pending';
+    const cls = `mt-tile ${clickable ? 'clickable' : ''} ${isSel ? 'selected' : ''} ${isPend ? 'pending' : ''}`;
+    const badgeCls = c.accent === 'warn' ? 'warn' : (c.accent === 'ok' ? 'ok' : (c.accent === 'crit' ? 'crit' : ''));
+    const barCls = c.accent === 'warn' ? 'warn' : (c.accent === 'ok' ? 'ok' : (c.accent === 'crit' ? 'crit' : ''));
+
+    let sparkHtml = '';
+    const sp = c.spark || [];
+    if (c.stage_key === 'mopd' && sp.length >= 2) {
+      sparkHtml = buildSparkSvg([
+        {vals: sp.map(x => x.t1), color: 'var(--accent)', width: 1.8},
+        {vals: sp.map(x => x.t2), color: 'var(--warn)', width: 1.8},
+        {vals: sp.map(x => x.t3), color: 'var(--ok)', width: 1.6, dash: '4,2'},
+      ]);
+    } else if (c.stage_key === 'oapl' && sp.length >= 2) {
+      sparkHtml = buildSparkSvg([
+        {vals: sp.map(x => x.l), color: 'var(--ok)', width: 1.8},
+        {vals: sp.map(x => x.d != null ? x.d * 10 : null), color: 'var(--warn)', width: 1.5, dash: '3,2'},
+      ]);
+    } else if ((c.stage_key === 't1' || c.stage_key === 't2') && sp.length >= 2) {
+      sparkHtml = buildSparkSvg([
+        {vals: sp.map(x => x.l), color: c.stage_key === 't2' ? 'var(--warn)' : 'var(--accent)', width: 1.8},
+        {vals: sp.map(x => x.k), color: 'var(--ok)', width: 1.5, dash: '3,2'},
+      ]);
+    }
+
+    let domHtml = '';
+    if (c.stage_key === 'mopd' && (m.dom_t1 != null || m.dom_t2 != null || m.dom_t3 != null)) {
+      const fPair = (a, b) => (a != null && b != null) ? `${a.toFixed(3)}→${b.toFixed(3)}` : fmtNum(b, 3);
+      domHtml = `<div class="mt-dom-row mono">
+        <span class="mt-dom-pill t1">T1 ${fPair(m.dom_t1_first, m.dom_t1)}</span>
+        <span class="mt-dom-pill t2">T2 ${fPair(m.dom_t2_first, m.dom_t2)}</span>
+        <span class="mt-dom-pill t3">T3 ${fPair(m.dom_t3_first, m.dom_t3)}</span>
+      </div>`;
+    }
+
+    const kv = [];
+    if (c.state === 'reference') {
+      kv.push(['val-core', fmtNum(m.val_core, 4)], ['val-euro6', fmtNum(m.val_euro6, 4)]);
+      kv.push(['val-ldoc', fmtNum(m.val_ldoc, 4)], ['val-pres', fmtNum(m.val_pres, 4)]);
+    } else if (!isPend) {
+      if (c.stage_key === 'mopd') {
+        kv.push(['Distill Loss', m.loss_first != null ? `${fmtNum(m.loss_first, 3)}→${fmtNum(m.loss, 3)}` : fmtNum(m.loss, 4)]);
+        kv.push(['JSD / Ent', `${fmtNum(m.rev_kl, 4)} / ${fmtNum(m.ent, 3)}`]);
+      } else if (c.stage_key === 'oapl') {
+        kv.push(['OAPL Loss', fmtNum(m.loss, 4)], ['|Δ logp|', fmtNum(m.delta_abs, 5)]);
+        kv.push(['KL (k3) / Ent', `${fmtNum(m.kl, 5)} / ${fmtNum(m.ent, 3)}`], ['Grad Norm', fmtNum(m.gnorm, 3)]);
+      } else {
+        kv.push(['Train Loss', m.loss_first != null ? `${fmtNum(m.loss_first, 2)}→${fmtNum(m.loss, 3)}` : fmtNum(m.loss, 4)]);
+        if (m.ban != null) kv.push(['Script-Ban', `${fmtNum(m.ban, 3)} / w:${fmtNum(m.words, 2)}`]);
+        else kv.push(['KL / kl_only', `${fmtNum(m.kl, 3)} / ${fmtNum(m.kl_only, 4)}`]);
+      }
+      if (m.val_core != null) kv.push(['val-core (ans)', `${fmtNum(m.val_core, 3)} (${fmtNum(m.val_core_ans, 3)})`]);
+      if (m.val_ldoc != null) kv.push(['val-ldoc', fmtNum(m.val_ldoc, 4)]);
+      else if (m.val_euro6 != null) kv.push(['val-euro6', fmtNum(m.val_euro6, 4)]);
+      if (m.pres_kl != null) kv.push(['Pres ref_kl', fmtNum(m.pres_kl, 4)]);
+      if (m.forb_oth != null || m.forb_h != null) kv.push(['forb oth / H', `${fmtNum(m.forb_oth, 4)} / ${fmtNum(m.forb_h, 3)}`]);
+    }
+
+    const progLine = c.of
+      ? `<div class="mt-bar ${barCls}"><span style="width:${(c.pct || 0).toFixed(1)}%"></span></div>
+         <div class="sub mono" style="margin:0 0 4px;font-size:0.71rem;">step ${c.step}/${c.of} (${(c.pct || 0).toFixed(0)}%)${c.tok_per_s != null ? ` · ${Math.round(c.tok_per_s)} tok/s` : ''}${c.min != null ? ` · ${Number(c.min).toFixed(1)}m` : ''}${c.eta_min ? ` · ETA ${Number(c.eta_min).toFixed(0)}m` : ''}</div>`
+      : '';
+
+    const kvHtml = kv.length
+      ? `<div class="mt-kv mono">${kv.map(([k, v]) => `<div class="mt-kv-item"><span class="mt-kv-k">${esc(k)}</span><span class="mt-kv-v">${esc(v)}</span></div>`).join('')}</div>`
+      : '';
+
+    return `<div class="${cls}" ${clickable ? `data-run="${esc(c.run_name)}"` : ''}>
+      <div class="mt-tile-top">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+          <span class="mt-badge ${badgeCls}">${esc(c.badge)}</span>
+          <span class="mt-run mono">${esc(c.run_name || c.title)}</span>
+        </div>
+        ${statePill(c.state)}
+      </div>
+      <div class="mt-sub">${esc(c.subtitle || c.title)}</div>
+      ${progLine}
+      ${domHtml}
+      ${sparkHtml}
+      ${kvHtml}
+    </div>`;
+  };
+
+  const r = pipe.rollouts || {};
+  const mRollPills = [];
+  if (r.prompts_mopd) mRollPills.push(`<span class="pill">Prompts: ${r.prompts_mopd}</span>`);
+  if (r.rollouts_mopd_r1) mRollPills.push(`<span class="pill ${r.rollouts_mopd_r1 >= (r.prompts_mopd || 1) ? 'on' : 'crit'}">R1 Roll: ${r.rollouts_mopd_r1}</span>`);
+  if (r.rollouts_mopd_r2) mRollPills.push(`<span class="pill ${r.rollouts_mopd_r2 >= (r.prompts_mopd || 1) ? 'on' : 'crit'}">R2 Roll: ${r.rollouts_mopd_r2}</span>`);
+  const oRollPills = [];
+  if (r.prompts_oapl) oRollPills.push(`<span class="pill">Prompts: ${r.prompts_oapl}</span>`);
+  if (r.rollouts_oapl) oRollPills.push(`<span class="pill ${r.rollouts_oapl >= (r.prompts_oapl || 1) ? 'on' : 'crit'}">OAPL Roll: ${r.rollouts_oapl}</span>`);
+  if (r.oapl_contrast) oRollPills.push(`<span class="pill on">Contrast: ${r.oapl_contrast}</span>`);
+
+  gridEl.innerHTML = `
+    <div class="mt-col s1">
+      <div class="mt-col-hdr"><span class="mt-col-title">Stage 1 · Specialist Teachers</span><span class="mt-col-sub">T1 / T2 / T3</span></div>
+      ${(pipe.stage1_teachers || []).map(renderTile).join('')}
+    </div>
+    <div class="mt-col s2">
+      <div class="mt-col-hdr"><span class="mt-col-title">Stage 2 · Multi-Teacher MOPD</span><span class="mt-col-sub">Dense Top-32 FKL+JSD</span></div>
+      ${mRollPills.length ? `<div class="mt-roll-bar">${mRollPills.join('')}</div>` : ''}
+      ${(pipe.stage2_mopd || []).map(renderTile).join('')}
+    </div>
+    <div class="mt-col s3">
+      <div class="mt-col-hdr"><span class="mt-col-title">Stage 3 · Reinforced OAPL</span><span class="mt-col-sub">6-Slice + MetricX-24</span></div>
+      ${oRollPills.length ? `<div class="mt-roll-bar">${oRollPills.join('')}</div>` : ''}
+      ${(pipe.stage3_oapl || []).map(renderTile).join('')}
+    </div>`;
+
+  gridEl.querySelectorAll('.mt-tile[data-run]').forEach(el => {
+    el.onclick = () => selectRun(el.getAttribute('data-run'), true);
+  });
+
+  // Stage-by-Stage Progression Table
+  const rows = pipe.stage_rows || [];
+  tblBody.innerHTML = rows.length ? rows.map(c => {
+    const m = c.metrics || {};
+    const clickable = Boolean(c.run_name);
+    const isSel = clickable && c.run_name === activeRunName;
+    const fklTxt = (m.dom_t1 != null || m.dom_t2 != null || m.dom_t3 != null)
+      ? `<span style="color:var(--accent)">${fmtNum(m.dom_t1, 3)}</span> / <span style="color:var(--warn)">${fmtNum(m.dom_t2, 3)}</span> / <span style="color:var(--ok)">${fmtNum(m.dom_t3, 3)}</span>`
+      : '-';
+    const vcTxt = m.val_core != null
+      ? `${fmtNum(m.val_core, 4)}${m.val_core_ans != null ? ` (${fmtNum(m.val_core_ans, 4)})` : ''}`
+      : '-';
+    const forbTxt = (m.forb_oth != null || m.forb_h != null)
+      ? `${fmtNum(m.forb_oth, 4)} / ${fmtNum(m.forb_h, 3)}`
+      : '-';
+    return `<tr class="mt-row ${clickable ? 'clickable' : ''} ${isSel ? 'selected' : ''}" ${clickable ? `data-run="${esc(c.run_name)}"` : ''}>
+      <td><span class="mt-badge ${c.accent === 'warn' ? 'warn' : (c.accent === 'ok' ? 'ok' : (c.accent === 'crit' ? 'crit' : ''))}">${esc(c.badge)}</span></td>
+      <td class="mono">${esc(c.run_name || 'stock (base)')}</td>
+      <td class="mono">${esc(String(c.algo || '').toUpperCase())}</td>
+      <td class="mono">${c.of ? `${c.step}/${c.of}` : '-'}</td>
+      <td class="mono">${fmtNum(m.loss, 4)}</td>
+      <td class="mono">${fklTxt}</td>
+      <td class="mono">${vcTxt}</td>
+      <td class="mono">${fmtNum(m.val_euro6, 4)}</td>
+      <td class="mono">${fmtNum(m.val_ldoc, 4)}</td>
+      <td class="mono">${fmtNum(m.pres_kl, 4)}</td>
+      <td class="mono">${forbTxt}</td>
+      <td>${statePill(c.state)}</td>
+    </tr>`;
+  }).join('') : '<tr><td colspan="12" class="sub">No stage runs recorded for this pipeline yet.</td></tr>';
+
+  tblBody.querySelectorAll('tr[data-run]').forEach(el => {
+    el.onclick = () => selectRun(el.getAttribute('data-run'), true);
+  });
+
+  // Quick-switch Stage Tabs right in the Detailed Training Metrics card header
+  const stageButtons = rows.filter(c => c.run_name);
+  tmTabsEl.innerHTML = stageButtons.map(c => {
+    const active = c.run_name === activeRunName ? 'active' : '';
+    return `<button type="button" class="mt-tab stage-tab ${active}" data-run="${esc(c.run_name)}">${esc(c.badge)}</button>`;
+  }).join('');
+  tmTabsEl.querySelectorAll('button[data-run]').forEach(btn => {
+    btn.onclick = () => selectRun(btn.getAttribute('data-run'), true);
+  });
+}
+
 function renderTrainMetrics(tm) {
   const pts = (tm && tm.points) || [];
   const meta = document.getElementById('tm-meta');
   const evStrip = document.getElementById('tm-eval-strip');
+  const legLoss = document.getElementById('tm-loss-leg');
+  const legBan = document.getElementById('tm-ban-leg');
+  const legKl = document.getElementById('tm-kl-leg');
+  const legTps = document.getElementById('tm-tps-leg');
   const renderEval = () => {
     const ev = (tm && tm.eval) || {};
     const pills = [];
     if (ev.vals) {
-      Object.entries(ev.vals).forEach(([k, v]) => pills.push(`<span class="pill">val:${esc(k)} = ${v.toFixed(4)}</span>`));
+      const ansMap = ev.ans_vals || {};
+      const klMap = ev.ref_kls || {};
+      Object.entries(ev.vals).forEach(([k, v]) => {
+        const extra = [];
+        if (ansMap[k] != null) extra.push(`ans ${Number(ansMap[k]).toFixed(4)}`);
+        if (klMap[k] != null) extra.push(`KL ${Number(klMap[k]).toFixed(4)}`);
+        const suf = extra.length ? ` (${extra.join(', ')})` : '';
+        pills.push(`<span class="pill">val:${esc(k)} = ${Number(v).toFixed(4)}${esc(suf)}</span>`);
+      });
     }
     if (ev.diag && Object.keys(ev.diag).length) {
-      pills.push(`<span class="pill on">diag own_oth=${ev.diag.own_oth} | own_en=${ev.diag.own_en} | CE=${ev.diag.ce} | H=${ev.diag.h}</span>`);
+      pills.push(`<span class="pill on">diag@0.7 own_oth=${ev.diag.own_oth} | own_en=${ev.diag.own_en} | CE=${ev.diag.ce} | H=${ev.diag.h}</span>`);
     }
     if (!pills.length) {
-      pills.push('<span class="sub">Eval loss (6-val + --diag) will appear automatically after final step.</span>');
+      pills.push('<span class="sub">BF16 validation &amp; script-diag metrics appear automatically once eval finishes.</span>');
     }
     evStrip.innerHTML = pills.join('');
   };
@@ -4340,6 +5606,7 @@ function renderTrainMetrics(tm) {
     meta.textContent = 'No training step history available.';
     ['tm-loss-val','tm-ban-val','tm-kl-val','tm-tps-val'].forEach(id => { document.getElementById(id).textContent = '--'; });
     ['tm-loss-svg','tm-ban-svg','tm-kl-svg','tm-tps-svg'].forEach(id => renderMiniChart(id, []));
+    [legLoss, legBan, legKl, legTps].forEach(el => { if (el) el.innerHTML = ''; });
     renderEval();
     return;
   }
@@ -4379,15 +5646,19 @@ function renderTrainMetrics(tm) {
     const lt2 = t2s.filter(x => x != null).slice(-1)[0];
     const lt3 = t3s.filter(x => x != null).slice(-1)[0];
     document.getElementById('tm-loss-lbl').textContent = 'MOPD Distill Loss (FKL + JSD)';
-    document.getElementById('tm-ban-lbl').textContent = 'Teacher Domain FKL (t1 / t2 / t3)';
+    document.getElementById('tm-ban-lbl').textContent = 'Per-Teacher Domain FKL (T1 / T2 / T3)';
     document.getElementById('tm-kl-lbl').textContent = 'Distill JSD & Policy Entropy';
     document.getElementById('tm-tps-lbl').textContent = 'Throughput (tok/s) & LR';
     document.getElementById('tm-loss-val').textContent = fLast(losses, 4);
     document.getElementById('tm-ban-val').textContent =
-      `t1=${lt1 != null ? lt1.toFixed(3) : '-'} t2=${lt2 != null ? lt2.toFixed(3) : '-'} t3=${lt3 != null ? lt3.toFixed(3) : '-'}`;
+      `T1=${lt1 != null ? lt1.toFixed(3) : '-'} · T2=${lt2 != null ? lt2.toFixed(3) : '-'} · T3=${lt3 != null ? lt3.toFixed(3) : '-'}`;
     document.getElementById('tm-kl-val').textContent = `jsd ${fLast(jsds, 4)}`;
     document.getElementById('tm-tps-val').textContent =
       `${fLast(tps, 0)} tok/s${lastLr != null ? ` | lr ${lastLr.toExponential(1)}` : ''}`;
+    legLoss.innerHTML = '<span><i style="background:var(--accent)"></i>Total MOPD Loss (EMA)</span>';
+    legBan.innerHTML = '<span><i style="background:var(--accent)"></i>T1 Short</span><span><i style="background:var(--warn)"></i>T2 Long</span><span><i style="background:var(--ok)"></i>T3 Stock (dashed)</span>';
+    legKl.innerHTML = '<span><i style="background:var(--ok)"></i>JSD (EMA)</span><span><i style="background:var(--muted)"></i>Entropy (dashed)</span>';
+    legTps.innerHTML = '<span><i style="background:var(--accent)"></i>tok/s</span><span><i style="background:var(--muted)"></i>LR schedule</span>';
     renderMiniChart('tm-loss-svg', [
       {vals: losses, color: 'rgba(37,99,235,0.35)', width: 1.3},
       {vals: ema(losses), color: 'var(--accent)', width: 2.2, fill: 'rgba(37,99,235,0.10)'},
@@ -4420,6 +5691,10 @@ function renderTrainMetrics(tm) {
     document.getElementById('tm-kl-val').textContent = `ent ${fLast(ents, 3)}`;
     document.getElementById('tm-tps-val').textContent =
       `${fLast(tps, 0)} tok/s${lastLr != null ? ` | lr ${lastLr.toExponential(1)}` : ''}`;
+    legLoss.innerHTML = '<span><i style="background:var(--accent)"></i>OAPL Loss (EMA)</span>';
+    legBan.innerHTML = '<span><i style="background:var(--warn)"></i>|Δ logp|</span><span><i style="background:var(--crit)"></i>KL k3 (dashed)</span>';
+    legKl.innerHTML = '<span><i style="background:var(--ok)"></i>Entropy</span><span><i style="background:var(--muted)"></i>Grad Norm (dashed)</span>';
+    legTps.innerHTML = '<span><i style="background:var(--accent)"></i>tok/s</span><span><i style="background:var(--muted)"></i>LR schedule</span>';
     renderMiniChart('tm-loss-svg', [
       {vals: losses, color: 'rgba(37,99,235,0.35)', width: 1.3},
       {vals: ema(losses), color: 'var(--accent)', width: 2.2, fill: 'rgba(37,99,235,0.10)'},
@@ -4444,7 +5719,7 @@ function renderTrainMetrics(tm) {
     const klOnly = pts.map(p => p.kl_only);
     const kls = pts.map(p => p.kl);
     const hasBan = bans.some(x => x != null);
-    document.getElementById('tm-loss-lbl').textContent = 'SFT Loss (CE)';
+    document.getElementById('tm-loss-lbl').textContent = 'Specialist SFT Loss (CE)';
     document.getElementById('tm-ban-lbl').textContent = hasBan ? 'Script-Ban (ban / words)' : 'Preserve Anchor (kl_only)';
     document.getElementById('tm-kl-lbl').textContent = 'Selective Forward-KL (vs stock)';
     document.getElementById('tm-tps-lbl').textContent = 'Throughput (tok/s) & LR';
@@ -4453,6 +5728,12 @@ function renderTrainMetrics(tm) {
     document.getElementById('tm-kl-val').textContent = fLast(kls, 4);
     document.getElementById('tm-tps-val').textContent =
       `${fLast(tps, 0)} tok/s${lastLr != null ? ` | lr ${lastLr.toExponential(1)}` : ''}`;
+    legLoss.innerHTML = '<span><i style="background:var(--accent)"></i>CE Loss (EMA)</span>';
+    legBan.innerHTML = hasBan
+      ? '<span><i style="background:var(--warn)"></i>Script-Ban</span><span><i style="background:var(--crit)"></i>EN Words (dashed)</span>'
+      : '<span><i style="background:var(--warn)"></i>kl_only Preserve (ban=0)</span>';
+    legKl.innerHTML = '<span><i style="background:var(--ok)"></i>Forward-KL vs Stock</span>';
+    legTps.innerHTML = '<span><i style="background:var(--accent)"></i>tok/s</span><span><i style="background:var(--muted)"></i>LR schedule</span>';
     renderMiniChart('tm-loss-svg', [
       {vals: losses, color: 'rgba(37,99,235,0.35)', width: 1.3},
       {vals: ema(losses), color: 'var(--accent)', width: 2.2, fill: 'rgba(37,99,235,0.10)'},
@@ -4482,22 +5763,10 @@ function renderTrainMetrics(tm) {
 }
 
 let selectedRun = new URLSearchParams(window.location.search).get('run') || 'auto';
+let selectedPipeline = new URLSearchParams(window.location.search).get('pipeline') || '';
 const runSel = document.getElementById('run-select');
-runSel.onchange = () => {
-  selectedRun = runSel.value || 'auto';
-  const url = new URL(window.location.href);
-  if (selectedRun === 'auto') url.searchParams.delete('run'); else url.searchParams.set('run', selectedRun);
-  window.history.replaceState({}, '', url);
-  refresh();
-};
-document.getElementById('back-live-btn').onclick = () => {
-  selectedRun = 'auto';
-  runSel.value = 'auto';
-  const url = new URL(window.location.href);
-  url.searchParams.delete('run');
-  window.history.replaceState({}, '', url);
-  refresh();
-};
+runSel.onchange = () => selectRun(runSel.value || 'auto', false);
+document.getElementById('back-live-btn').onclick = () => selectRun('auto', false);
 
 async function refresh() {
   try {
@@ -4550,6 +5819,7 @@ async function refresh() {
       `Run: ${d.schedule.run_name} (${d.schedule.status}) | ${liveMs.toFixed(1)}m${driftTxt} | Rebalances: ${d.schedule.rebalance_events.length}`;
 
     renderChart(d.power_series);
+    renderMultiTeacher(d.multi_teacher, (d.train_metrics && d.train_metrics.run_name) || '');
     renderTrainMetrics(d.train_metrics);
     const epStrip = document.getElementById('eval-prog-strip');
     const ep = d.eval_progress || {};

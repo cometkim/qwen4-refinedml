@@ -2065,4 +2065,83 @@ def test_mopd_and_oapl_dashboard_parsing_tui_and_pipeline_detection(
     assert pinfo["rollouts_oapl"] == 1 and pinfo["oapl_contrast"] == 1
 
 
+def test_multi_teacher_pipeline_grouping_and_eval_diag_parsing() -> None:
+    """Verify multi-teacher grouping into Stage 1 (T1/T2/T3), Stage 2 (MOPD), Stage 3 (OAPL) and BF16 val parsing."""
+    from refinedml.dashboard import (
+        _parse_eval_diag_text,
+        _summarize_catalog_entry,
+        build_multi_teacher_pipelines,
+    )
+
+    ev_txt = """
+[mopd] === BF16 val: val-r5-core.jsonl ===
+val loss 0.7205 on 64 | ans_loss 0.5445 | think_loss 2.3762
+  ref_kl 0.15436 (stock_loss 0.9159, delta -0.1953)
+[mopd] === BF16 val: val-r6-t2-ldoc.jsonl ===
+val loss 0.4675 on 30 | ans_loss 0.3770 | think_loss 1.9930
+  ref_kl 0.09830 (stock_loss 0.6105, delta -0.1430)
+[mopd] === BF16 val: val-r5-preserve.jsonl ===
+val loss 0.3011 on 34 | ans_loss 0.2243 | think_loss 0.3746
+  ref_kl 0.04793 (stock_loss 0.2593, delta +0.0418)
+"""
+    ev = _parse_eval_diag_text(ev_txt)
+    assert ev["vals"]["val-r5-core"] == pytest.approx(0.7205)
+    assert ev["ans_vals"]["val-r5-core"] == pytest.approx(0.5445)
+    assert ev["ref_kls"]["val-r5-preserve"] == pytest.approx(0.04793)
+    assert ev["stock_vals"]["val-r5-core"] == pytest.approx(0.9159)
+
+    cat = {
+        "exp_t1": _summarize_catalog_entry(
+            "exp_t1",
+            "train_node",
+            "completed",
+            ['{"step": 10, "of": 10, "loss": 0.65, "kl": 0.18, "kl_only": 0.05, "tok_per_s": 440, "lr": 2.5e-6}'],
+            ev_txt,
+            100.0,
+        ),
+        "exp_t2": _summarize_catalog_entry(
+            "exp_t2",
+            "train_node",
+            "completed",
+            ['{"step": 10, "of": 10, "loss": 0.52, "kl": 0.12, "kl_only": 0.04, "tok_per_s": 420, "lr": 2.0e-6}'],
+            "",
+            101.0,
+        ),
+        "exp_mopd_r1": _summarize_catalog_entry(
+            "exp_mopd_r1",
+            "train_node",
+            "completed",
+            [
+                '{"algo": "mopd", "step": 1, "of": 60, "loss": 0.21, "rev_kl": 0.04, "dom_gap": {"t1": 0.30, "t2": 0.20, "t3": 0.02}, "ent": 0.50, "tok_s": 540, "lr": 1e-5}',
+                '{"algo": "mopd", "step": 60, "of": 60, "loss": 0.04, "rev_kl": 0.01, "dom_gap": {"t1": 0.06, "t2": 0.02, "t3": 0.03}, "ent": 0.42, "tok_s": 550, "lr": 2e-6}',
+            ],
+            ev_txt,
+            102.0,
+        ),
+        "exp_oapl": _summarize_catalog_entry(
+            "exp_oapl",
+            "train_node",
+            "completed",
+            ['{"algo": "oapl", "step": 40, "of": 40, "loss": 0.14, "kl": 0.0001, "delta_abs": 0.009, "ent": 0.52, "gnorm": 0.6, "tok_s": 560, "lr": 8e-7}'],
+            ev_txt,
+            103.0,
+        ),
+    }
+    clean_cat = {k: v for k, v in cat.items() if v is not None}
+    mt = build_multi_teacher_pipelines(
+        clean_cat,
+        {"exp": {"prompts_mopd": 960, "rollouts_mopd_r1": 960, "prompts_oapl": 216, "rollouts_oapl": 216, "oapl_contrast": 140}},
+        selected_run="exp_mopd_r1",
+    )
+    assert mt["selected_pipeline"] == "exp"
+    pipe = mt["pipelines"]["exp"]
+    assert pipe["status"] == "completed" and pipe["stages_done"] == 3
+    assert [c["badge"] for c in pipe["stage1_teachers"]] == ["T1", "T2", "T3"]
+    assert pipe["stage1_teachers"][2]["metrics"]["val_core"] == pytest.approx(0.9159)
+    assert pipe["stage2_mopd"][0]["metrics"]["dom_t1_first"] == pytest.approx(0.30)
+    assert pipe["stage2_mopd"][0]["metrics"]["dom_t1"] == pytest.approx(0.06)
+    assert len(pipe["stage_rows"]) == 5  # T3 Stock + T1 + T2 + MOPD + OAPL
+
+
+
 
