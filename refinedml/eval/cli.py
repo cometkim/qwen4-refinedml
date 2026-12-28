@@ -39,6 +39,11 @@ SUITE_INFO: dict[str, tuple[str, str, str]] = {
         "719 tasks",
         "Core preservation slice (general 120 + math 150 + hmath 343 + hcode 55 + logic 51)",
     ),
+    "core-hcode": (
+        "student-api",
+        "55 tasks",
+        "Multilingual hard coding slice from core suite (55 problems; auxiliary coding diagnostic)",
+    ),
     "t1-fast": (
         "student-api",
         "profile",
@@ -52,7 +57,7 @@ SUITE_INFO: dict[str, tuple[str, str, str]] = {
     "student-fast": (
         "student-api",
         "profile",
-        "Fused student fast screen (~20m): agentic,core-trans,core-long,translit,euro6,jaclean-pp0,humaneval",
+        "Fused student fast screen (~22m): agentic,core-trans,core-long,core-hcode,translit,euro6,jaclean-pp0,humaneval",
     ),
     "euro6": ("student-api", "162 tasks", "6 European languages (nl, pl, cs, sv, el, uk) single-turn & multi-turn"),
     "toolbatch": ("student-api", "24 tasks", "Large-batch & multi-tool Write/Read/Bash stress suite"),
@@ -71,6 +76,11 @@ SUITE_INFO: dict[str, tuple[str, str, str]] = {
     ),
     "mmlu": ("student-api", "300 tasks", "MMLU 300 letter-only capability check"),
     "humaneval": ("student-api", "164 tasks", "HumanEval pass@1 (effort=high) coding regression check"),
+    "swebench": (
+        "student-api",
+        "50-100 tasks",
+        "Optional air-gapped SWE-bench Verified final coding gate (--network none, --swebench-limit 50..100)",
+    ),
     "gsm8k": ("student-api", "40+16 tasks", "GSM8K (40) + everyday thinking-length (16) regression check"),
     "pfgen": ("student-api", "50x30", "Japanese pfgen-bench (Preferred Networks official N-gram score)"),
     "jaclean": ("student-api", "300x2", "qwen4-ja-clean 300 JA dev prompts (pp=1.5 & pp=0.0, charmix.py)"),
@@ -95,7 +105,7 @@ SUITE_INFO: dict[str, tuple[str, str, str]] = {
 SUITE_PROFILES: dict[str, tuple[str, ...]] = {
     "t1-fast": ("core-trans", "translit", "euro6", "jaclean-pp0", "sandglass-a"),
     "t2-fast": ("core-long", "toolbatch", "rpgbatch", "cotstress", "insttrans-a"),
-    "student-fast": ("agentic", "core-trans", "core-long", "translit", "euro6", "jaclean-pp0", "humaneval"),
+    "student-fast": ("agentic", "core-trans", "core-long", "core-hcode", "translit", "euro6", "jaclean-pp0", "humaneval"),
 }
 
 SCORE_PROFILES: dict[str, tuple[str, ...]] = {
@@ -108,6 +118,10 @@ CORE_KIND_SUBSUITES: dict[str, str] = {
     "core-trans": "trans,instr",
     "core-long": "ldoc,batch,multi",
     "core-preserve": "general,math,hmath,hcode,logic",
+}
+
+CORE_AUX_SUBSUITES: dict[str, str] = {
+    "core-hcode": "hcode",
 }
 
 
@@ -163,6 +177,15 @@ def run(
         float,
         typer.Option("--min-pass-rate", min=0.0, max=1.0, help="Optional stop-loss gate threshold for agentic suite (0.0 disables)."),
     ] = 0.0,
+    swebench_limit: Annotated[
+        int,
+        typer.Option(
+            "--swebench-limit",
+            min=1,
+            max=100,
+            help="SWE-bench Verified task count (50-100 recommended; <=50 runs hard50, >50 extends with verified100).",
+        ),
+    ] = 50,
 ) -> None:
     """Run held-out suites against OpenAI-compatible STUDENT_API_BASE or compute CPU scorecards."""
     if list_suites:
@@ -223,7 +246,8 @@ def run(
         for suite in expand_suite_list(suites, SUITE_PROFILES):
             t0 = time.time()
             typer.echo(f"\n=== [eval] START {suite} (tag={tag}, workers={workers}, api={sc.endpoint.api_base}) ===")
-            if suite == "core" or suite in CORE_KIND_SUBSUITES:
+            all_core_subsuites = {**CORE_KIND_SUBSUITES, **CORE_AUX_SUBSUITES}
+            if suite == "core" or suite in all_core_subsuites:
                 draft_args = [
                     str(EVAL_DATA_DIR / "tasks_eval.jsonl"),
                     str(resolved_out / "runs.jsonl"),
@@ -236,8 +260,8 @@ def run(
                     "--seed-base",
                     str(seed),
                 ]
-                if suite in CORE_KIND_SUBSUITES:
-                    draft_args += ["--kinds", CORE_KIND_SUBSUITES[suite]]
+                if suite in all_core_subsuites:
+                    draft_args += ["--kinds", all_core_subsuites[suite]]
                 rc |= _run_script("p4_draft.py", draft_args, env_extra)
             elif suite == "euro6":
                 rc |= _run_script(
@@ -290,6 +314,12 @@ def run(
                 rc |= _run_script("mmlu2.py", [tag, "--workers", str(workers)], env_extra)
             elif suite == "humaneval":
                 rc |= _run_script("humaneval.py", [tag, "--workers", str(workers)], env_extra)
+            elif suite == "swebench":
+                rc |= _run_script(
+                    "swebench_eval.py",
+                    ["--run", tag, "--workers", str(min(workers, 8)), "--limit", str(swebench_limit)],
+                    env_extra,
+                )
             elif suite == "gsm8k":
                 rc |= _run_script("gsm8k.py", [tag, "--workers", str(workers)], env_extra)
             elif suite == "pfgen":
@@ -394,6 +424,8 @@ def run(
                 rc |= _run_script("p4_agentic_eval.py", ["--score", tag_list], env_extra)
             elif s == "agentic-70k":
                 rc |= _run_script("p4_agentic_eval.py", ["--suite", "70k", "--score", tag_list], env_extra)
+            elif s == "swebench":
+                rc |= _run_script("swebench_eval.py", ["--score", tag_list, "--limit", str(swebench_limit)], env_extra)
             elif s in ("pfgen", "jaclean"):
                 rc |= _run_script("p4_pfgen_eval.py", ["--score", tag_list], env_extra)
             elif s == "ibench":

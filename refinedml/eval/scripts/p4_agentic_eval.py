@@ -2267,6 +2267,15 @@ def score_run(task, rec):
             oth_scr = True
             fails.append("oth_script")
 
+    # Auxiliary hesitation & action-latency diagnostics (never sole proof; tracked alongside pass/fail)
+    _, hesit_hits, _ = hesitation_loop(all_think)
+    turns_to_edit = None
+    for tidx, turn in enumerate(ass, start=1):
+        t_names = [c.get("name") for c in (turn.get("tool_calls") or [])]
+        if any(n in ("Write", "Edit") for n in t_names):
+            turns_to_edit = tidx
+            break
+
     return {
         "pass": len(fails) == 0,
         "fails": fails,
@@ -2280,6 +2289,8 @@ def score_run(task, rec):
         "translit_fail": translit_fail,
         "reg_fail": reg_fail,
         "oth_scr": oth_scr,
+        "hesit_hits": int(hesit_hits),
+        "turns_to_edit": turns_to_edit,
     }
 
 
@@ -2288,7 +2299,7 @@ def score_tags(tags, *, tasks_path=TASKS_PATH, runs_path=RUNS_PATH):
     runs = jsonl(runs_path)
     hdr = (
         f"{'tag':14s} {'pass':>6s} | {'path':>5s} {'loop':>5s} {'gloss':>5s} {'reg':>4s} {'long':>5s} {'r2h':>5s} | "
-        f"{'cotLp':>5s} {'ansRp':>5s} {'tlLp':>4s} {'cut':>3s} {'pBad':>4s} {'trap':>4s} {'regF':>4s} {'medR':>5s} {'CoT':>4s}"
+        f"{'cotLp':>5s} {'ansRp':>5s} {'tlLp':>4s} {'cut':>3s} {'pBad':>4s} {'trap':>4s} {'regF':>4s} {'medR':>5s} {'hCnt':>4s} {'t2ed':>4s} {'CoT':>4s}"
     )
     print(hdr)
     print("-" * len(hdr))
@@ -2306,6 +2317,8 @@ def score_tags(tags, *, tasks_path=TASKS_PATH, runs_path=RUNS_PATH):
         cat_tot = collections.Counter()
         counts = collections.Counter()
         rtoks = []
+        t2eds = []
+        hesit_tot = 0
         fail_lines = []
         for r in rs:
             t = tasks[r["id"]]
@@ -2319,8 +2332,12 @@ def score_tags(tags, *, tasks_path=TASKS_PATH, runs_path=RUNS_PATH):
             for k in ("cot_loop", "ans_rep", "tool_loop", "cut", "echo", "path_fail", "translit_fail", "reg_fail"):
                 if sc[k]:
                     counts[k] += 1
+            hesit_tot += int(sc.get("hesit_hits") or 0)
+            if sc.get("turns_to_edit") is not None:
+                t2eds.append(int(sc["turns_to_edit"]))
             rtoks.append(r.get("reasoning_tokens") or 0)
         med_r = int(statistics.median(rtoks)) if rtoks else 0
+        t2ed_s = f"{statistics.mean(t2eds):4.1f}" if t2eds else "   -"
         cot_ok = med_r >= 45
         gate_ok = (
             counts["pass"] == len(rs)
@@ -2341,7 +2358,7 @@ def score_tags(tags, *, tasks_path=TASKS_PATH, runs_path=RUNS_PATH):
             f"{cat_ok['longctx']:2d}/{cat_tot['longctx']:<2d} "
             f"{cat_ok['r2hard']:2d}/{cat_tot['r2hard']:<2d} | "
             f"{counts['cot_loop']:5d} {counts['ans_rep']:5d} {counts['tool_loop']:4d} {counts['cut']:3d} "
-            f"{counts['path_fail']:4d} {counts['translit_fail']:4d} {counts['reg_fail']:4d} {med_r:5d} {cot_flag:>4s} [{gate_flag}]"
+            f"{counts['path_fail']:4d} {counts['translit_fail']:4d} {counts['reg_fail']:4d} {med_r:5d} {hesit_tot:4d} {t2ed_s:>4s} {cot_flag:>4s} [{gate_flag}]"
         )
         for fl in fail_lines:
             print(fl)
