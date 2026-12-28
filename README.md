@@ -17,8 +17,9 @@ Instead of inference-engine token blocking, serving router hacks, or modifying `
    - Supports multi-round on-policy refresh (`Round 1` on `stock` rollouts → `Round 2` on `MOPD-R1` rollouts).
 3. **Stage 3 — Reinforced-Verifier OAPL (`refinedml-train oapl`)**:
    - Off-policy Optimal Advantage-based Policy Optimization (`V*(x) = beta1 * log(mean(exp(r/beta1)))`, per-token `--length-norm` regression) with wrapper-stripped MetricX-24 QE + deterministic verifiers targeting real failure modes (loops/hesitation, script mixing, EN leakage, `<tool_call>` inside `<think>`, batch JSON payload/path preservation, and async-wait turn yielding). Never penalizes healthy long CoT or harmless `**Translation:**` wrappers.
-4. **Hard-Gate Evaluation (`refinedml-eval`, Real-Time Streaming Loop Guard & Two-Tier `32K`/`70K` Agentic Gates)**:
-   - Fast specialist/student screening profiles (`t1-fast`, `t2-fast`, `student-fast`) for rapid iteration + full 18-suite & 4-way distributed Teacher-judge verification (`configs/topology-eval-full.toml`) before release.
+4. **Hard-Gate Evaluation (`refinedml-eval`, Real-Time Streaming Loop Guard, Two-Tier `32K`/`70K` Agentic Gates & Optional Air-Gapped SWE-bench Gate)**:
+   - Fast specialist/student screening profiles (`t1-fast`, `t2-fast`, `student-fast` incl. `core-hcode` auxiliary coding slice and `agentic` `hCnt`/`t2ed` diagnostics) for rapid iteration + full 18-suite & 4-way distributed Teacher-judge verification (`configs/topology-eval-full.toml`) before release.
+   - Optional air-gapped **SWE-bench Verified** final coding gate (`--suites swebench --swebench-limit 50..100` or `--enable-tasks eval-swebench --var swebench_limit=50..100`): strict `--network none`, `--wall-limit 0` (turn limit 80), interleaved Qwen4 `reasoning_content` preservation, and monotonic `50–100` sample nesting (`hard50` first, then stratified `verified100`).
 
 ---
 
@@ -27,7 +28,7 @@ Instead of inference-engine token blocking, serving router hacks, or modifying `
 ```text
 qwen4-refinedml/
 ├── pyproject.toml                   # uv project definition, optional extras & CLI entrypoints
-├── EXPERIMENT_LOG.md                # Permanent Phase 0-6 experiment record & post-mortems
+├── EXPERIMENT_LOG.md                # Permanent Phase 0-10 experiment record, post-mortems & R8+ research synthesis
 ├── .env.example                     # Portable environment configuration template
 ├── configs/
 │   ├── train-t1-short.toml          # Stage 1 Specialist T1 recipe (short 22-lang + translit/SFX)
@@ -43,11 +44,11 @@ qwen4-refinedml/
 │   ├── proctree.py                  # Tree-killing subprocess helper (`taskkill /T` / `killpg`)
 │   ├── result_sync.py               # Cross-host pipeline rollout sync (`runs/pipeline/`), tag-scoped eval pull & teacher input push
 │   ├── train/                       # Unified CLI (`cli.py`), SFT (`train_lora.py`), MOPD (`train_mopd.py`), OAPL (`train_rl.py`), rollouts (`rollout_rl.py`), verifiers (`rl_rewards.py`), `peft_targets.py`, Blackwell `adamw_bf16.py` & `triton_kernels.py`
-│   ├── eval/                        # Engine-neutral eval runners (`loop_guard.py`, `agentic`, `tito_probe.py`, fast profiles, `p4_qe.py`)
+│   ├── eval/                        # Engine-neutral eval runners (`loop_guard.py`, `agentic`, `swebench_eval.py`, `tito_probe.py`, fast profiles, `p4_qe.py`)
 │   ├── teacher/                     # OpenAI-API Teacher workflows (draft, review, judge, Teacher's Eye spans)
 │   ├── data/                        # Shard assembly/verification (`assemble.py`), specialist builders (`build_r6_specialists.py`, `build_r5_corpus.py`), `verifier_hardening.py`
-│   ├── scheduler.py                 # Topology-agnostic work-conserving HEFT + 2-opt multi-node DAG scheduler, `--skip-tasks`, hot-reload guard & live rebalancer
-│   ├── dashboard.py                 # Attachable in-place TUI & 2-row Gantt Web UI with native SFT / MOPD / OAPL 4-panel charts & energy meter
+│   ├── scheduler.py                 # Topology-agnostic work-conserving HEFT + 2-opt multi-node DAG scheduler, `--skip-tasks`, `--enable-tasks` optional gates, hot-reload guard & live rebalancer
+│   ├── dashboard.py                 # Attachable in-place TUI & Web UI with Multi-Teacher 3-stage pipeline board, stock-delta progression, 4-panel SFT/MOPD/OAPL charts, Gantt & energy meter
 │   └── sync.py                      # Dry-run-by-default Hugging Face Hub sync helper
 ├── engines/
 │   ├── basalt/                      # Primary unified Student+Teacher Basalt v2 bridge (`prepare_eval.py --serve`, `serve_basalt.py`)
@@ -96,13 +97,17 @@ uv run refinedml-schedule plan --topology configs/topology-mopd-pipeline.toml --
 # Run full end-to-end automated 3-stage pipeline (SFT T1/T2 -> MOPD R1/R2 -> OAPL -> Agentic Gate -> Scorecard)
 uv run refinedml-schedule run --topology configs/topology-mopd-pipeline.toml --run-name r7 --tag r7o0
 
+# Opt in to the optional air-gapped SWE-bench Verified final gate (50-100 samples, disabled by default):
+uv run refinedml-schedule run --topology configs/topology-mopd-pipeline.toml --run-name r7 --tag r7o0 \
+  --enable-tasks eval-swebench --var swebench_limit=50
+
 # Skip already-trained specialists or override any [vars] cleanly via --var / --skip-tasks:
 uv run refinedml-schedule run --topology configs/topology-mopd-pipeline.toml \
   --run-name r7 --tag r7o0 \
   --skip-tasks data-t1 --skip-tasks train-t1 --skip-tasks eval-t1-fast \
   --var mopd_lr=1.2e-5 --var oapl_beta2=1.0
 
-# Run full 18-suite + 70K + 4-way Gemma-4 Teacher evaluation on any finished checkpoint:
+# Run full 18-suite + 70K + 4-way Gemma-4 Teacher evaluation (add `--enable-tasks eval-swebench` for SWE-bench):
 uv run refinedml-schedule run --topology configs/topology-eval-full.toml --run-name r7_oapl --tag r7o0
 ```
 
@@ -165,6 +170,10 @@ uv run --extra eval refinedml-eval --suites student-fast --tag r7o0 --workers 12
 # Fast & unified CPU scorecards (with MetricX-24 QE)
 uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate \
   refinedml-eval --score student-fast --tags stock,r7o0
+
+# Optional air-gapped SWE-bench Verified final coding gate (64K ctx server, 50-100 nested samples)
+uv run --extra eval refinedml-eval --suites swebench --tag r7o0 --workers 8 --swebench-limit 50 --student-api http://127.0.0.1:8095/v1
+uv run --extra eval refinedml-eval --score swebench --tags stock,r7o0 --swebench-limit 50
 ```
 
 ---

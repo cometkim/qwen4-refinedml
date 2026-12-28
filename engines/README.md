@@ -26,12 +26,17 @@ All `runs/...` paths resolve through `$REFINEDML_DATA_DIR`, cache packs via SHA-
 ```bash
 # High-bandwidth discrete 32 GB GPU (e.g. RTX 5090): batch-optimal `spec=0, max-running=12`, short suites `workers=6`
 uv run --extra merge python engines/basalt/prepare_eval.py \
-  --tag r2a0 --lora runs/train/r2a/final --sync-lora-from-env SPARK_SSH_HOST \
-  --ctx 32768 --kv int8 --vram-reserve-mib 256 --max-running 12 --spec 0 --gpu 1 --serve
+  --tag r7o0 --lora runs/train/r7_oapl/final --sync-lora-from-env SPARK_SSH_HOST \
+  --ctx 32768 --kv int8 --vram-reserve-mib 512 --max-running 12 --spec 0 --gpu 1 --serve
+
+# 64K context profile on 32 GB GPU for optional air-gapped SWE-bench Verified final gate (`--workers 8`)
+uv run --extra merge python engines/basalt/prepare_eval.py \
+  --tag r7o0 --lora runs/train/r7_oapl/final --suffix -eval_node-64k \
+  --ctx 65536 --kv int8 --vram-reserve-mib 512 --max-running 8 --spec 0 --gpu 1 --serve
 
 # Bandwidth-bound 128 GB UMA ARM64 (e.g. DGX Spark GB10): DFlash 2 drafter wins across c=1..12; UMA requires reserve>=4096
 uv run --extra merge python engines/basalt/prepare_eval.py \
-  --tag r2a0 --lora runs/train/r2a/final --suffix -spark \
+  --tag r7o0 --lora runs/train/r7_oapl/final --suffix -spark \
   --ctx 32768 --extra-ctx 98304 --kv int8 --vram-reserve-mib 4096 \
   --max-running 12 --extra-max-running 2 --spec 8 --drafter dflash2 --gpu 0 --host 0.0.0.0 --serve
 
@@ -57,10 +62,10 @@ Used automatically by `engines/basalt/prepare_eval.py`. Reads `adapter_config.js
 
 ```bash
 uv run --extra merge python engines/strata/merge_peft_gguf.py \
-  --lora runs/train/r5a/final \
+  --lora runs/train/r7_oapl/final \
   --weights "$BASE_MODEL_DIR" \
   --src-trunk "$BASALT_SRC_GGUF" \
-  --out-trunk runs/engines/qwen4-r5a0-00001-of-00002.gguf \
+  --out-trunk runs/engines/qwen4-r7o0-00001-of-00002.gguf \
   --check-only
 ```
 

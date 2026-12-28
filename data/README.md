@@ -1,8 +1,10 @@
 # Synthetic Training, Validation, and Evaluation Datasets (`data/`)
 
+> **Active Pipeline Note:** `data/eval_suites/` holds the **active held-out evaluation suites** (including `agentic`, `agentic-70k`, and the optional air-gapped SWE-bench Verified `50–100` ID manifests) used across all runs. The training shards under `data/` are the archived `r0–r3` baseline corpus; active 3-stage MOPD + Reinforced-OAPL training reads decoupled specialist corpora under **`data_r6/t1_short_translit/`** and **`data_r6/t2_long_doc/`**, plus shared preservation `kl_only` anchors and disjoint validation splits under **`data_r5/`** (see [EXPERIMENT_LOG.md](../EXPERIMENT_LOG.md)).
+
 All datasets in `data/` are 100% clean-room synthetic or curated from self-observed structural failure patterns and refined via **Teacher-Guided On-Policy Refinement** (`google/gemma-4-31b-it` + Stock `Qwen4` reference anchoring).
 
-The `5,065` training examples are partitioned losslessly by **structural schema and training intent** into seven subdirectories, alongside seven held-out validation splits (`validation/`, `222` rows) and eight held-out evaluation suites (`eval_suites/`, `1,407` IDs, including the 33-task multilingual `agentic` pre-deployment gate and the 6-task `67.4K–70.0K` `agentic-70k` long-horizon stress gate).
+The `5,065` archived baseline training examples are partitioned losslessly by **structural schema and training intent** into seven subdirectories, alongside seven archived validation splits (`validation/`, `222` rows) and the active held-out evaluation suites (`eval_suites/`, `1,407` JSONL tasks + `100` SWE-bench Verified ID manifests).
 
 ## Directory Overview
 
@@ -25,9 +27,9 @@ Each category stores **immutable numbered shards** (`00_base.jsonl`, `01_p4zh.js
 - **`00_base`**: `4,846` baseline rows across all 7 categories.
 - **`01_p4zh`**: `82` post-audit increment rows (`loop_exit_antidotes` +64, `euro6_multilingual` +12, `tool_calling_batch` +6).
 - **`02_r1_redesign`**: `81` clean-room redesign rows (`tool_calling_batch` +35, `loop_exit_antidotes` +20, `multiturn_conversation` +14, `core_translation` +12).
-- **`03_r2_agentic`**: `56` clean-room on-policy (`stock` Qwen4-35B-A3B) multilingual agentic SFT rows (`tool_calling_batch` +56, 100% disjoint from all eval/val project paths: 18 `Agent` bulk delegation incl. 5 long-context, 18 duplicate-Bash escapes with `history: drop` & 5–8 prior Bash turns incl. 6 long-context, 20 `8K–11K` verbatim non-ASCII path `Write` rows across 4 log styles; KO 20 · EN 16 · JA 11 · DE 3 · FR 3 · ZH 2 · RU 1). Build/audit: `uv run python -m refinedml.data.build_r2_agentic --audit-only`.
+- **`03_r2_agentic`**: `56` archived clean-room on-policy (`stock` Qwen4-35B-A3B) multilingual agentic SFT rows (`tool_calling_batch` +56).
 
-> **Note for Next Redesign (`r2`):** Real-world 70K coding-agent rollout audits showed that legacy `00_base` CoT-truncation rows (`toolexit`/`fastexit`/`tooldirect`/`writexit`/`listexit`/`cotexit`, 410 rows total) and narrow `Write`/`Bash`-only tool priors (`0` `Agent` subagent tool calls) over-compressed agentic reasoning depth (`medR 85 -> 22 -> 4`). See `HANDOFF.md` for the `r2` clean exclusion/rebalancing filter plan.
+> **Historical Note (`r0–r3` → `r5`/`r6+`):** Forensic audits of the archived `data/` baseline shards exposed legacy CoT-truncation rows and validation overlap, leading to the clean-slate `data_r5/` corpus and the decoupled specialist corpora `data_r6/t1_short_translit/` & `data_r6/t2_long_doc/` used by the current 3-stage MOPD + OAPL pipeline. See [EXPERIMENT_LOG.md](../EXPERIMENT_LOG.md) for the full audit trail.
 
 ```bash
 # Verify Pydantic schemas, README coverage, and 0/0 held-out eval leakage
