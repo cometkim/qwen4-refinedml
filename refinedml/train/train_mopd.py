@@ -41,8 +41,11 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rl_rewards as RLR
 import train_lora as TL
 import train_rl as TRL
+
+BASALT_BUDGET_CUTOFF_MARKER = "I have thought about this long enough; time to give my answer."
 
 
 def mopd_sequence_loss(
@@ -121,6 +124,152 @@ def student_logp_k1_from_vocab(logp_vocab: torch.Tensor, top_idx: torch.Tensor) 
     masked = logp_vocab.scatter(-1, idx_l, float("-inf"))
     s_tail = torch.logsumexp(masked, dim=-1, keepdim=True)
     return torch.cat([s_top, s_tail], dim=-1)
+
+
+def parse_domain_weights(spec: str) -> dict[str, float]:
+    """Parse optional `--domain-loss-weights t1:1.0,t2:1.0,t3:1.0` into positive per-domain loss multipliers."""
+    out: dict[str, float] = {}
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        k, v = part.split(":", 1)
+        val = float(v.strip())
+        if val <= 0.0:
+            raise ValueError(f"domain loss weight must be > 0, got {part!r}")
+        out[k.strip()] = val
+    return out
+
+
+def mopd_rollout_drop_reason(
+    cand: dict[str, Any],
+    *,
+    drop_length_finish: bool = True,
+    drop_budget_cutoff: bool = True,
+    drop_loops: bool = True,
+    drop_protocol_broken: bool = True,
+    min_reward: float | None = None,
+) -> str | None:
+    """Return a non-empty drop reason string if a rollout candidate should be excluded from MOPD distillation.
+
+    Prevents distilling teacher logprobs onto Basalt budget-truncated cutoffs, mid-sentence length truncations
+    (where `encode_conv` would append a false `<|im_end|>`), repetition loops, or broken `<think>`/`<tool_call>`
+    protocols.
+    """
+    finish = str(cand.get("finish") or "")
+    if finish.startswith("error:"):
+        return "error"
+    if drop_length_finish and finish not in ("stop", "tool_calls"):
+        return f"length:{finish or 'none'}"
+    think = str(cand.get("think") or "")
+    answer = str(cand.get("answer") or "")
+    if drop_budget_cutoff and (BASALT_BUDGET_CUTOFF_MARKER in think or BASALT_BUDGET_CUTOFF_MARKER in answer):
+        return "budget_cutoff"
+    if drop_protocol_broken and (
+        "<tool_call>" in think
+        or "</tool_call>" in think
+        or "</think>" in answer
+        or "<think>" in answer
+    ):
+        return "protocol"
+    if drop_loops:
+        looped, _ = RLR.detect_repetition_loop(answer, think)
+        if looped:
+            return "loop"
+    if min_reward is not None and cand.get("reward") is not None and float(cand["reward"]) < float(min_reward):
+        return "min_reward"
+    return None
+
+
+def compute_svd_teacher_lora_init(
+    teacher_tensors_list: list[dict[str, torch.Tensor]],
+    teacher_weights: list[float],
+    rank: int,
+) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
+    """Initialize student `lora_A` to the exact top-`r` weighted union input subspace of specialist teachers (`lora_B = 0`).
+
+    For each LoRA module with teacher deltas `Delta_k = B_k @ A_k`, computes thin QR `B_k = Q_k R_k` so
+    `Delta_k^T Delta_k = (R_k A_k)^T (R_k A_k)`, stacks `M = [sqrt(w_k) R_k A_k]` (shape `[K*r, d_in]`, zero
+    output-channel cancellation), and sets `A_init` to the top-`r` right singular vectors `Vh[:r, :]` scaled to
+    match the teachers' weighted average `lora_A` entry RMS, with `B_init = 0`.
+
+    Guarantees:
+      1. Student starts bit-exact at unmodified `stock` (`B_init @ A_init == 0`, `t3` KL == `0.0000`).
+      2. Eliminates the orthogonal random-`lora_A` subspace bottleneck that starved `T1` under random `seed=42` init.
+    """
+    if not teacher_tensors_list or len(teacher_tensors_list) != len(teacher_weights):
+        raise ValueError("compute_svd_teacher_lora_init: non-empty matching teacher tensors and weights required")
+    if any(w < 0.0 for w in teacher_weights) or sum(teacher_weights) <= 0.0:
+        raise ValueError(f"compute_svd_teacher_lora_init: invalid weights {teacher_weights}")
+
+    ref = teacher_tensors_list[0]
+    a_keys = sorted(k for k in ref if k.endswith(".lora_A.weight"))
+    if not a_keys:
+        raise ValueError("compute_svd_teacher_lora_init: no .lora_A.weight keys found")
+
+    out: dict[str, torch.Tensor] = {}
+    sum_top_e = 0.0
+    sum_tot_e = 0.0
+    min_ratio = 1.0
+    sum_w = sum(float(w) for w in teacher_weights)
+
+    for a_key in a_keys:
+        b_key = a_key[: -len(".lora_A.weight")] + ".lora_B.weight"
+        if b_key not in ref:
+            raise ValueError(f"compute_svd_teacher_lora_init: missing paired {b_key}")
+        pieces: list[torch.Tensor] = []
+        target_rms = 0.0
+        for td, w in zip(teacher_tensors_list, teacher_weights, strict=True):
+            a_t = td[a_key].to(torch.float64)
+            b_t = td[b_key].to(torch.float64)
+            wf = float(w)
+            target_rms += (wf / sum_w) * float(a_t.pow(2).mean().sqrt().item())
+            if wf <= 0.0:
+                continue
+            if b_t.shape[0] >= b_t.shape[1]:
+                _, r_mat = torch.linalg.qr(b_t, mode="reduced")
+                eff = r_mat @ a_t
+            else:
+                eff = b_t @ a_t
+            pieces.append(math.sqrt(wf) * eff)
+
+        m_eff = torch.cat(pieces, dim=0)
+        _, s_vals, vh = torch.linalg.svd(m_eff, full_matrices=False)
+        s2 = s_vals * s_vals
+        tot_e = float(s2.sum().item())
+        top_e = float(s2[:rank].sum().item())
+        sum_tot_e += tot_e
+        sum_top_e += top_e
+        if tot_e > 1e-24:
+            min_ratio = min(min_ratio, top_e / tot_e)
+
+        orig_dtype = ref[a_key].dtype
+        if tot_e > 1e-24 and vh.shape[0] >= rank:
+            v_top = vh[:rank, :]
+            v_rms = float(v_top.pow(2).mean().sqrt().item())
+            a_init = v_top * (target_rms / max(v_rms, 1e-12))
+            out[a_key] = a_init.to(orig_dtype).contiguous()
+        else:
+            out[a_key] = ref[a_key].clone()
+        out[b_key] = torch.zeros_like(ref[b_key])
+
+    stats = {
+        "modules": float(len(a_keys)),
+        "captured_energy_pct": (100.0 * sum_top_e / sum_tot_e) if sum_tot_e > 1e-24 else 100.0,
+        "min_module_energy_pct": 100.0 * min_ratio,
+    }
+    return out, stats
+
+
+def build_shared_a_lora_init(teacher_tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Copy a teacher's `lora_A` subspace verbatim with `lora_B = 0` (exact `stock` start, zero random subspace loss)."""
+    out: dict[str, torch.Tensor] = {}
+    for k, v in teacher_tensors.items():
+        if k.endswith(".lora_B.weight"):
+            out[k] = torch.zeros_like(v)
+        else:
+            out[k] = v.clone()
+    return out
 
 
 def parse_domain_ratios(spec: str) -> dict[str, float]:
@@ -380,9 +529,20 @@ def main() -> None:
     ap.add_argument("rollouts", help="On-policy rollouts JSONL with `domain` in {t1, t2, t3}")
     ap.add_argument("--teacher-t1", required=True, help="Specialist T1 LoRA adapter directory (short/translit)")
     ap.add_argument("--teacher-t2", required=True, help="Specialist T2 LoRA adapter directory (long-doc/batch)")
-    ap.add_argument("--init-adapter", default="", help="Optional student init LoRA (empty = fresh stock init)")
+    ap.add_argument("--init-adapter", default="", help="Optional student init LoRA (overrides --init-mode)")
+    ap.add_argument(
+        "--init-mode",
+        choices=("svd_teachers", "shared_a", "fresh"),
+        default="svd_teachers",
+        help="Fresh student lora_A init when --init-adapter is empty (all modes set lora_B=0 -> exact stock start)",
+    )
     ap.add_argument("--out", required=True, help="Output directory for MOPD student adapter & log.jsonl")
     ap.add_argument("--domain-ratios", default="t1:0.35,t2:0.35,t3:0.30")
+    ap.add_argument(
+        "--domain-loss-weights",
+        default="t1:1.0,t2:1.0,t3:1.0",
+        help="Optional per-domain loss multipliers (default uniform 1.0)",
+    )
     ap.add_argument("--loss-mode", choices=("topk_hybrid", "pg"), default="topk_hybrid")
     ap.add_argument("--topk", type=int, default=32, help="Teacher top-K buckets (+1 exact complement tail) for topk_hybrid")
     ap.add_argument("--jsd-weight", type=float, default=0.5, help="Blend (1-w)*FKL + w*(2*JSD) for topk_hybrid")
@@ -394,6 +554,42 @@ def main() -> None:
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--max-len", type=int, default=8192)
     ap.add_argument("--head-chunk", type=int, default=256)
+    ap.add_argument(
+        "--mask-empty-think",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask immediate </think> on empty-think high/xhigh rollouts so MOPD never teaches CoT collapse",
+    )
+    ap.add_argument(
+        "--drop-length-finish",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop rollouts with finish!='stop'/'tool_calls' (never append <|im_end|> to mid-sentence cutoffs)",
+    )
+    ap.add_argument(
+        "--drop-budget-cutoff",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop rollouts containing Basalt thinking-budget cutoff text",
+    )
+    ap.add_argument(
+        "--drop-loops",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop rollouts detected as repetition/hesitation loops",
+    )
+    ap.add_argument(
+        "--drop-protocol-broken",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Drop rollouts with <tool_call> inside <think> or stray </think> in answer",
+    )
+    ap.add_argument(
+        "--min-reward",
+        type=float,
+        default=None,
+        help="Optional minimum rollout reward filter when scored rollouts are passed",
+    )
     ap.add_argument("--teacher-cache", default="", help="Optional .pt cache path for precomputed BF16 teacher tok_lp")
     ap.add_argument("--log-every", type=int, default=4)
     ap.add_argument("--save-every", type=int, default=30)
@@ -416,6 +612,7 @@ def main() -> None:
     random.seed(a.seed)
     rng = random.Random(a.seed)
     ratios = parse_domain_ratios(a.domain_ratios)
+    dom_loss_weights = parse_domain_weights(a.domain_loss_weights)
 
     from refinedml.train.router_lora import (
         build_target_regex,
@@ -460,9 +657,10 @@ def main() -> None:
         if not tito_rep.ok:
             sys.exit("tito_probe failed: " + "; ".join(tito_rep.issues))
 
-    # Load flat or grouped on-policy rollouts
+    # Load flat or grouped on-policy rollouts with strict hygiene filtering
     items: list[dict[str, Any]] = []
-    dropped = 0
+    dropped_reasons: collections.Counter[str] = collections.Counter()
+    empty_think_masked = 0
     with open(a.rollouts, encoding="utf-8") as rfh:
         for ln in rfh:
             if not ln.strip():
@@ -470,28 +668,40 @@ def main() -> None:
             rec = json.loads(ln)
             dom = str(rec.get("domain") or "").strip()
             if dom not in ("t1", "t2", "t3"):
-                dropped += 1
+                dropped_reasons["bad_domain"] += 1
                 continue
+            effort = str(rec.get("effort", "high"))
             cands = rec.get("rollouts") if isinstance(rec.get("rollouts"), list) else [rec]
             for c_idx, cand in enumerate(cands):
-                if str(cand.get("finish") or "").startswith("error:"):
-                    dropped += 1
+                drop_why = mopd_rollout_drop_reason(
+                    cand,
+                    drop_length_finish=a.drop_length_finish,
+                    drop_budget_cutoff=a.drop_budget_cutoff,
+                    drop_loops=a.drop_loops,
+                    drop_protocol_broken=a.drop_protocol_broken,
+                    min_reward=a.min_reward,
+                )
+                if drop_why is not None:
+                    dropped_reasons[drop_why] += 1
                     continue
+                if a.mask_empty_think and effort != "off" and not str(cand.get("think") or "").strip():
+                    empty_think_masked += 1
                 enc = TRL.encode_rollout_candidate(
                     tok,
                     rec["prompt_turns"],
                     cand,
-                    effort=str(rec.get("effort", "high")),
+                    effort=effort,
                     tools=rec.get("tools", False),
                     max_len=a.max_len,
+                    mask_empty_think=a.mask_empty_think,
                 )
                 if enc is None:
-                    dropped += 1
+                    dropped_reasons["too_long"] += 1
                     continue
                 ids, labels = enc
                 n_learn = sum(1 for x in labels[1:] if x != -100)
                 if n_learn == 0:
-                    dropped += 1
+                    dropped_reasons["zero_learn"] += 1
                     continue
                 items.append(
                     {
@@ -503,15 +713,18 @@ def main() -> None:
                     }
                 )
 
+    dropped = sum(dropped_reasons.values())
     by_domain: dict[str, list[int]] = collections.defaultdict(list)
     for i, it in enumerate(items):
         by_domain[it["domain"]].append(i)
     dom_counts = {d: len(v) for d, v in sorted(by_domain.items())}
     plan = build_domain_step_plan(by_domain, ratios, accum=a.accum, total_steps=a.steps, rng=rng)
     print(
-        f"[mopd] Loaded {len(items)} rollouts ({dom_counts}, {dropped} dropped) | mode={a.loss_mode} "
+        f"[mopd] Loaded {len(items)} rollouts ({dom_counts}, {dropped} dropped={dict(dropped_reasons)}, "
+        f"empty_think_masked={empty_think_masked}) | mode={a.loss_mode} "
         f"(topk={a.topk}, jsd_w={a.jsd_weight}) | {a.steps} steps x {a.accum} seq/step | "
-        f"ratios={ratios} | lr={a.lr} ent={a.entropy_coef} targets={targets}",
+        f"ratios={ratios} loss_w={dom_loss_weights} | init={a.init_adapter or a.init_mode} | "
+        f"lr={a.lr} ent={a.entropy_coef} targets={targets}",
         flush=True,
     )
     if a.dry_run:
@@ -563,10 +776,27 @@ def main() -> None:
                 if p.requires_grad and p.dtype != torch.bfloat16:
                     p.data = p.data.to(torch.bfloat16)
 
-    # Save fresh initial student LoRA snapshot (or --init-adapter) before hot-swapping teachers
+    # Load specialist teacher tensors once (11.8 MB each) for both student subspace init and target precompute
+    t1_tensors = _load_adapter_tensors(a.teacher_t1)
+    t2_tensors = _load_adapter_tensors(a.teacher_t2)
+
+    # Save initial student LoRA snapshot before hot-swapping teachers
     if a.init_adapter:
         init_tensors = _load_adapter_tensors(a.init_adapter)
-        print(f"[mopd] Student init: {a.init_adapter} ({len(init_tensors)} tensors)", flush=True)
+        print(f"[mopd] Student init: adapter {a.init_adapter} ({len(init_tensors)} tensors)", flush=True)
+    elif a.init_mode == "svd_teachers":
+        w_t1 = ratios.get("t1", 0.5)
+        w_t2 = ratios.get("t2", 0.5)
+        init_tensors, svd_stats = compute_svd_teacher_lora_init([t1_tensors, t2_tensors], [w_t1, w_t2], rank)
+        print(
+            f"[mopd] Student init: svd_teachers (lora_B=0 -> exact stock start; "
+            f"{int(svd_stats['modules'])} modules, captured={svd_stats['captured_energy_pct']:.1f}% "
+            f"[min={svd_stats['min_module_energy_pct']:.1f}%])",
+            flush=True,
+        )
+    elif a.init_mode == "shared_a":
+        init_tensors = build_shared_a_lora_init(t1_tensors)
+        print(f"[mopd] Student init: shared_a from T1 (lora_B=0 -> exact stock start; {len(init_tensors)} tensors)", flush=True)
     else:
         _zero_lora_b_init(model)
         init_tensors = {
@@ -574,7 +804,7 @@ def main() -> None:
             for k, p in model.named_parameters()
             if p.requires_grad
         }
-        print("[mopd] Student init: fresh stock (lora_B=0)", flush=True)
+        print("[mopd] Student init: fresh random lora_A (lora_B=0 -> exact stock start)", flush=True)
 
     # Step 1: Precompute exact BF16 teacher targets via 1ms LoRA hot-swap (single base load!)
     teacher_dirs = {"t1": a.teacher_t1, "t2": a.teacher_t2, "t3": "stock"}
@@ -589,8 +819,6 @@ def main() -> None:
 
     t_pre = time.time()
     model.eval()
-    t1_tensors = _load_adapter_tensors(a.teacher_t1)
-    t2_tensors = _load_adapter_tensors(a.teacher_t2)
     cache_miss = 0
 
     with torch.no_grad():
@@ -727,6 +955,7 @@ def main() -> None:
     step_t0 = time.time()
     acc = {"loss": 0.0, "rev_kl": 0.0, "abs_gap": 0.0, "clip": 0.0, "ent": 0.0, "n": 0, "tok": 0}
     dom_gap_acc: dict[str, list[float]] = collections.defaultdict(list)
+    dom_jsd_acc: dict[str, list[float]] = collections.defaultdict(list)
 
     for step, batch_idxs in enumerate(plan, 1):
         model.train(True)
@@ -734,6 +963,7 @@ def main() -> None:
         scale = 1.0 / float(max(1, len(batch_idxs)))
         for idx in batch_idxs:
             it = items[idx]
+            dom_w = dom_loss_weights.get(it["domain"], 1.0)
             grad_snap = [None if prm.grad is None else prm.grad.detach().clone() for prm in params]
             try:
                 if a.loss_mode == "topk_hybrid":
@@ -757,7 +987,7 @@ def main() -> None:
                     loss, m = mopd_sequence_loss(
                         slp, tlp, ent, adv_clip=a.adv_clip, entropy_coef=a.entropy_coef
                     )
-                (loss * scale).backward()
+                (loss * (scale * dom_w)).backward()
                 acc["loss"] += m["loss"]
                 acc["rev_kl"] += m["rev_kl"]
                 acc["abs_gap"] += m["abs_gap"]
@@ -766,6 +996,7 @@ def main() -> None:
                 acc["n"] += 1
                 acc["tok"] += len(it["ids"])
                 dom_gap_acc[it["domain"]].append(m["abs_gap"])
+                dom_jsd_acc[it["domain"]].append(m["rev_kl"])
                 valid += 1
             except torch.cuda.OutOfMemoryError:
                 print(f"[mopd] OOM on {it['id']}, rolling back grad", flush=True)
@@ -791,6 +1022,7 @@ def main() -> None:
             n = max(1, acc["n"])
             dt = max(1e-3, time.time() - step_t0)
             per_dom = {d: round(sum(v) / len(v), 4) for d, v in sorted(dom_gap_acc.items()) if v}
+            per_dom_jsd = {d: round(sum(v) / len(v), 4) for d, v in sorted(dom_jsd_acc.items()) if v}
             rec = {
                 "algo": "mopd",
                 "step": step,
@@ -799,6 +1031,7 @@ def main() -> None:
                 "rev_kl": round(acc["rev_kl"] / n, 5),
                 "abs_gap": round(acc["abs_gap"] / n, 4),
                 "dom_gap": per_dom,
+                "dom_jsd": per_dom_jsd,
                 "clip_frac": round(acc["clip"] / n, 4),
                 "ent": round(acc["ent"] / n, 4),
                 "gnorm": round(gnorm, 3),
@@ -812,6 +1045,7 @@ def main() -> None:
                 lfh.write(json.dumps(rec) + "\n")
             acc = {"loss": 0.0, "rev_kl": 0.0, "abs_gap": 0.0, "clip": 0.0, "ent": 0.0, "n": 0, "tok": 0}
             dom_gap_acc.clear()
+            dom_jsd_acc.clear()
             step_t0 = time.time()
         if step % a.save_every == 0 or step == a.steps:
             save_dir = os.path.join(a.out, "final" if step == a.steps else f"step-{step}")

@@ -85,6 +85,8 @@ def _trainer_args(
         args += ["--script-ban-answer", str(hp.script_ban_answer)]
     if hp.script_ban_english_answer is not None:
         args += ["--script-ban-english-answer", str(hp.script_ban_english_answer)]
+    if hp.script_ban_form != "hinge":
+        args += ["--script-ban-form", hp.script_ban_form]
     if hp.checkpoint:
         args.append("--checkpoint")
     if hp.checkpoint_above > 0:

@@ -8,9 +8,14 @@ import pytest
 import torch
 
 from refinedml.train.train_mopd import (
+    BASALT_BUDGET_CUTOFF_MARKER,
     build_domain_step_plan,
+    build_shared_a_lora_init,
+    compute_svd_teacher_lora_init,
+    mopd_rollout_drop_reason,
     mopd_sequence_loss,
     parse_domain_ratios,
+    parse_domain_weights,
     student_logp_k1_from_vocab,
     topk_hybrid_token_losses,
 )
@@ -136,3 +141,58 @@ def test_topk_hybrid_matches_exact_full_vocab_when_k_equals_v_minus_1() -> None:
     _, fkl, jsd = topk_hybrid_token_losses(s_k1, t_k1, jsd_weight=0.5)
     assert torch.allclose(fkl, exact_fkl, atol=1e-5)
     assert torch.allclose(jsd, exact_jsd, atol=1e-5)
+
+
+def test_svd_teacher_lora_init_exact_stock_start_and_subspace_capture() -> None:
+    """Verify QR+SVD teacher union init starts bit-exact at stock (B=0), matches teacher A RMS,
+    and captures the exact union input subspace with zero output-channel cancellation."""
+    torch.manual_seed(123)
+    d_out, d_in, r = 48, 32, 4
+    # Construct T1 and T2 whose deltas act on orthogonal rank-2 subspaces (total union rank = 4 == r)
+    # and include an opposite-sign shared channel to prove stacking avoids cancellation.
+    u1, _ = torch.linalg.qr(torch.randn(d_out, r, dtype=torch.float64))
+    v_all, _ = torch.linalg.qr(torch.randn(d_in, r, dtype=torch.float64))
+    a1 = torch.zeros(r, d_in, dtype=torch.float64)
+    a1[:2] = v_all[:, :2].T * 0.05
+    b1 = torch.zeros(d_out, r, dtype=torch.float64)
+    b1[:, :2] = u1[:, :2] * 2.0
+
+    a2 = torch.zeros(r, d_in, dtype=torch.float64)
+    a2[0] = v_all[:, 0] * 0.05  # same input direction as T1[0] with opposite B sign!
+    a2[1:3] = v_all[:, 2:4].T * 0.05
+    b2 = torch.zeros(d_out, r, dtype=torch.float64)
+    b2[:, 0] = -u1[:, 0] * 2.0  # opposite output sign would cancel under naive Delta1 + Delta2!
+    b2[:, 1:3] = u1[:, 2:4] * 2.0
+
+    t1 = {"m.lora_A.weight": a1.to(torch.bfloat16), "m.lora_B.weight": b1.to(torch.bfloat16)}
+    t2 = {"m.lora_A.weight": a2.to(torch.bfloat16), "m.lora_B.weight": b2.to(torch.bfloat16)}
+
+    init_t, stats = compute_svd_teacher_lora_init([t1, t2], [0.5, 0.5], rank=r)
+    assert float(init_t["m.lora_B.weight"].abs().max()) == 0.0  # exact stock start!
+    assert init_t["m.lora_A.weight"].dtype == torch.bfloat16
+    assert stats["captured_energy_pct"] > 99.5
+
+    # Verify all 4 union input basis vectors lie inside row-space(A_init)
+    a_init = init_t["m.lora_A.weight"].to(torch.float64)
+    q_init, _ = torch.linalg.qr(a_init.T, mode="reduced")  # [d_in, r]
+    proj = q_init @ (q_init.T @ v_all)
+    assert float((proj - v_all).abs().max()) < 0.02
+
+    # Shared-A helper preserves A verbatim and zeros B
+    shared = build_shared_a_lora_init(t1)
+    assert torch.equal(shared["m.lora_A.weight"], t1["m.lora_A.weight"])
+    assert float(shared["m.lora_B.weight"].abs().max()) == 0.0
+
+
+def test_mopd_rollout_hygiene_filters_length_budget_protocol_and_loops() -> None:
+    clean = {"finish": "stop", "think": "Translate naturally.", "answer": "안녕하세요.", "reward": 0.9}
+    assert mopd_rollout_drop_reason(clean) is None
+    assert mopd_rollout_drop_reason({**clean, "finish": "tool_calls", "answer": ""}) is None
+    assert mopd_rollout_drop_reason({**clean, "finish": "length"}) == "length:length"
+    assert mopd_rollout_drop_reason({**clean, "finish": "error:Timeout"}) == "error"
+    assert mopd_rollout_drop_reason({**clean, "think": f"Step 1. {BASALT_BUDGET_CUTOFF_MARKER}"}) == "budget_cutoff"
+    assert mopd_rollout_drop_reason({**clean, "think": "Plan <tool_call>\n<function=Write>"}) == "protocol"
+    assert mopd_rollout_drop_reason({**clean, "answer": "bad </think> leak"}) == "protocol"
+    assert mopd_rollout_drop_reason({**clean, "think": "Let me write the file.\n" * 9}) == "loop"
+    assert mopd_rollout_drop_reason({**clean, "reward": -0.5}, min_reward=0.0) == "min_reward"
+    assert parse_domain_weights("t1:1.5,t2:1.0,t3:0.8") == {"t1": 1.5, "t2": 1.0, "t3": 0.8}

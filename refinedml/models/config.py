@@ -57,6 +57,7 @@ class TrainHyperparams(BaseModel, extra="forbid"):
     script_ban_answer: Annotated[float, Field(ge=0.0, le=10.0)] | None = 0.45
     script_ban_english_answer: Annotated[float, Field(ge=0.0, le=10.0)] | None = 0.40
     script_ban_eps: Annotated[float, Field(gt=0.0, lt=1.0)] = 3e-4
+    script_ban_form: Literal["hinge", "square", "unlike"] = "hinge"
     exempt_tool_calls: bool = True
 
     # Selective reference-model KL anchor (0.0 = disabled)

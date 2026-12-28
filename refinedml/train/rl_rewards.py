@@ -53,6 +53,15 @@ _THINK_ECHO_RE = re.compile(
     r"Wait,\s*let\s+me\s+check\s+again)",
     re.I,
 )
+_THINK_HESITATION_RE = re.compile(
+    r"(?:^|\n)\s*Let\s+me\s+(?:now\s+)?(?:write|apply|save|proceed|do\s+this|finish|output|start\s+writing|create\s+the\s+file)\b",
+    re.I,
+)
+BASALT_BUDGET_CUTOFF_MARKER = "I have thought about this long enough; time to give my answer."
+_PLAIN_ID_OR_PATH_RE = re.compile(r"^[A-Za-z0-9_./:@\\\-]+$")
+_NON_TRANSLATABLE_JSON_KEYS = frozenset(
+    {"id", "key", "keys", "path", "file_path", "speaker_id", "code", "tag", "type", "lang", "locale", "sha", "hash", "url"}
+)
 _GLUED_MIXED_RX = re.compile(
     r"(?:[A-Za-z]{2,}[\u0370-\u03ff\u0400-\u052f]{2,}|[\u0370-\u03ff\u0400-\u052f]{2,}[A-Za-z]{2,})"
 )
@@ -115,6 +124,9 @@ def detect_repetition_loop(answer: str, think: str = "") -> tuple[bool, str]:
         echo_hits = len(_THINK_ECHO_RE.findall(think))
         if echo_hits >= 5:
             return True, f"think_open_echo>={echo_hits}"
+        hes_hits = len(_THINK_HESITATION_RE.findall(think))
+        if hes_hits >= 8:
+            return True, f"think_hesitation>={hes_hits}"
     for label, txt in (("ans", answer or ""), ("think", think or "")):
         if not txt:
             continue
@@ -192,6 +204,80 @@ def extract_prompt_paths(prompt_turns: list[dict[str, Any]]) -> list[str]:
     return found
 
 
+def _find_mutated_path(prompt_turns: list[dict[str, Any]], answer: str, tool_calls: list[dict[str, Any]]) -> str | None:
+    """Return the first backticked prompt path whose parent directory was mutated in answer or tool calls."""
+    prompt_paths = extract_prompt_paths(prompt_turns)
+    if not prompt_paths:
+        return None
+    out_blob = (answer or "") + "\n" + json.dumps(tool_calls or [], ensure_ascii=False)
+    for pp in prompt_paths:
+        base = pp.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        if (
+            len(base) >= 5
+            and base in out_blob
+            and "/" in pp
+            and pp not in out_blob
+            and re.search(r"[^\s`\"']/" + re.escape(base), out_blob)
+        ):
+            return pp
+    return None
+
+
+def _collect_json_translatable_strings(obj: Any, out: list[str], *, parent_key: str = "") -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            ks = str(k).lower()
+            if ks in _NON_TRANSLATABLE_JSON_KEYS:
+                continue
+            _collect_json_translatable_strings(v, out, parent_key=ks)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_json_translatable_strings(item, out, parent_key=parent_key)
+    elif isinstance(obj, str):
+        s = obj.strip()
+        if not s:
+            return
+        # Skip short pure-ASCII keys/paths/IDs so structured JSON metadata never false-positives
+        if len(s) < 48 and _PLAIN_ID_OR_PATH_RE.fullmatch(s):
+            return
+        out.append(s)
+
+
+def _extract_batch_eval_text(answer: str, tool_calls: list[dict[str, Any]]) -> tuple[str, list[str]]:
+    """Extract translated payload text from `Write`/`Edit` tool calls (and answer) plus any JSON syntax errors."""
+    pieces: list[str] = []
+    errors: list[str] = []
+    for tc in tool_calls or []:
+        fn = str(tc.get("name") or "")
+        args = tc.get("arguments")
+        if isinstance(args, str):
+            errors.append(f"invalid_tool_args_json:{fn or 'tool'}")
+            continue
+        if not isinstance(args, dict):
+            continue
+        if fn in ("Write", "Edit"):
+            content = args.get("content") if fn == "Write" else args.get("new_string")
+            fp = str(args.get("file_path") or args.get("path") or "")
+            if not isinstance(content, str) or not content.strip():
+                continue
+            cs = content.strip()
+            if fp.endswith(".json") or cs.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(cs)
+                except json.JSONDecodeError:
+                    errors.append(f"invalid_json_payload:{(fp or fn)[:32]}")
+                    pieces.append(cs)
+                else:
+                    _collect_json_translatable_strings(parsed, pieces)
+            else:
+                pieces.append(cs)
+    if pieces:
+        if answer and answer.strip():
+            pieces.append(answer.strip())
+        return "\n".join(pieces), errors
+    return answer or "", errors
+
+
 def _sentence_chrf(hyp: str, ref: str) -> float:
     import sacrebleu
 
@@ -228,17 +314,27 @@ def score_rollout(prompt_rec: dict[str, Any], rollout: dict[str, Any], *, reinfo
     penalty = 0.0
     hard_loop_floor = False
 
-    # 1. Universal reliability & heavy loop gates (NEVER penalizes healthy long CoT!)
-    if finish not in ("stop", "tool_calls") and not (
-        slice_name == "preserve" and finish == "length" and answer.strip()
-    ):
+    # 1. Universal reliability, protocol integrity & heavy loop gates (NEVER penalizes healthy long CoT!)
+    if finish not in ("stop", "tool_calls"):
         reasons.append(f"bad_finish:{finish or 'none'}")
+        hard_loop_floor = True
+    if BASALT_BUDGET_CUTOFF_MARKER in think or BASALT_BUDGET_CUTOFF_MARKER in answer:
+        reasons.append("budget_cutoff")
         hard_loop_floor = True
     if not answer.strip() and not tool_calls:
         reasons.append("empty_output")
         penalty += 0.90
     if "</think>" in answer or "<think>" in answer:
         reasons.append("stray_think_tag")
+        penalty += 0.75
+    if "<tool_call>" in think or "</tool_call>" in think:
+        reasons.append("think_tool_call_leak")
+        penalty += 0.85
+    if prompt_rec.get("expect_no_tool_call") and tool_calls:
+        reasons.append("spurious_tool_call")
+        penalty += 0.85
+    if prompt_rec.get("expect_tool_call") and not tool_calls:
+        reasons.append("missing_tool_call")
         penalty += 0.75
     looped, loop_why = detect_repetition_loop(answer, think)
     if looped:
@@ -247,7 +343,17 @@ def score_rollout(prompt_rec: dict[str, Any], rollout: dict[str, Any], *, reinfo
 
     if slice_name in ("trans_high", "trans_long", "translit", "ja_conv_pp0", "batch"):
         is_trans = slice_name in ("trans_high", "trans_long", "translit")
-        body = strip_harmless_wrapper(answer) if is_trans else answer
+        if slice_name == "batch":
+            body, batch_errs = _extract_batch_eval_text(answer, tool_calls)
+            for be in batch_errs:
+                reasons.append(be)
+                penalty += 0.75
+            mutated = _find_mutated_path(prompt_turns, answer, tool_calls)
+            if mutated is not None:
+                reasons.append(f"path_mutated:{mutated[:48]}")
+                penalty += 0.75
+        else:
+            body = strip_harmless_wrapper(answer) if is_trans else answer
         if not body.strip() and not tool_calls:
             reasons.append("empty_body")
             penalty += 0.90
@@ -326,21 +432,10 @@ def score_rollout(prompt_rec: dict[str, Any], rollout: dict[str, Any], *, reinfo
         if effort in ("high", "xhigh") and not think.strip():
             reasons.append(f"cot_collapsed:rtok={rtok}")
             penalty += 0.75
-        prompt_paths = extract_prompt_paths(prompt_turns)
-        if prompt_paths:
-            out_blob = answer + "\n" + json.dumps(tool_calls, ensure_ascii=False)
-            for pp in prompt_paths:
-                base = pp.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-                if (
-                    len(base) >= 5
-                    and base in out_blob
-                    and "/" in pp
-                    and pp not in out_blob
-                    and re.search(r"[^\s`\"']/" + re.escape(base), out_blob)
-                ):
-                    reasons.append(f"path_mutated:{pp[:48]}")
-                    penalty += 0.75
-                    break
+        mutated = _find_mutated_path(prompt_turns, answer, tool_calls)
+        if mutated is not None:
+            reasons.append(f"path_mutated:{mutated[:48]}")
+            penalty += 0.75
         if reasons:
             if not reinforced:
                 return {"reward": 0.0, "passed": False, "reasons": reasons, "metrics": metrics}
@@ -373,6 +468,30 @@ def _extract_prompt_and_ref(row: dict[str, Any]) -> tuple[list[dict[str, Any]], 
     prompt_turns = turns[:last_a]
     ref = str(turns[last_a].get("answer") or turns[last_a].get("content") or "")
     return prompt_turns, ref
+
+
+def _extract_prompt_and_ref_for_batch(row: dict[str, Any]) -> tuple[list[dict[str, Any]], str, bool]:
+    """For structured tool-calling batch rows, target the substantive `Write`/`Edit` turn instead of only the final
+    1-sentence confirmation turn. Returns `(prompt_turns, reference, expect_tool_call)`."""
+    turns = row.get("turns") or []
+    best_idx = -1
+    best_len = -1
+    for i, t in enumerate(turns):
+        if t.get("role") != "assistant":
+            continue
+        tcs = t.get("tool_calls") or []
+        for tc in tcs:
+            if tc.get("name") in ("Write", "Edit"):
+                args = tc.get("arguments")
+                arg_len = len(json.dumps(args, ensure_ascii=False)) if isinstance(args, dict) else len(str(args or ""))
+                if arg_len > best_len:
+                    best_len = arg_len
+                    best_idx = i
+    if best_idx > 0:
+        ref = str(turns[best_idx].get("answer") or turns[best_idx].get("content") or "")
+        return turns[:best_idx], ref, True
+    pt, ref = _extract_prompt_and_ref(row)
+    return pt, ref, False
 
 
 def _stratified_sample_by_lang(
@@ -508,29 +627,35 @@ def build_r6_mopd_prompts(
         slice_name: str,
         effort: str,
         max_tokens: int,
+        batch_tool_turn: bool = False,
     ) -> None:
         rid = str(row["id"])
         if rid in seen_ids:
             return
-        pt, ref = _extract_prompt_and_ref(row)
+        expect_tc = False
+        if batch_tool_turn:
+            pt, ref, expect_tc = _extract_prompt_and_ref_for_batch(row)
+        else:
+            pt, ref = _extract_prompt_and_ref(row)
         if not pt:
             return
         seen_ids.add(rid)
-        prompts.append(
-            {
-                "id": f"mopd-{domain}-{rid}",
-                "source_id": rid,
-                "domain": domain,
-                "slice": slice_name,
-                "lang": row.get("lang"),
-                "effort": effort,
-                "tools": row.get("tools", False),
-                "presence_penalty": 0.0,
-                "max_tokens": max_tokens,
-                "prompt_turns": pt,
-                "reference": ref,
-            }
-        )
+        rec: dict[str, Any] = {
+            "id": f"mopd-{domain}-{rid}",
+            "source_id": rid,
+            "domain": domain,
+            "slice": slice_name,
+            "lang": row.get("lang"),
+            "effort": effort,
+            "tools": row.get("tools", False),
+            "presence_penalty": 0.0,
+            "max_tokens": max_tokens,
+            "prompt_turns": pt,
+            "reference": ref,
+        }
+        if expect_tc:
+            rec["expect_tool_call"] = True
+        prompts.append(rec)
 
     # Domain t1: Short 22-lang translations + transliteration/SFX + JA clean + light format
     t1_short = (
@@ -573,9 +698,9 @@ def build_r6_mopd_prompts(
     n_t2_mt = n_t2 - n_t2_ldoc - n_t2_batch
     for r in _stratified_sample_by_lang(t2_ldoc, n_t2_ldoc, rng):
         eff = str(r.get("effort") or "high")
-        _add(r, domain="t2", slice_name="trans_long", effort=eff, max_tokens=3072)
+        _add(r, domain="t2", slice_name="trans_long", effort=eff, max_tokens=4096)
     for r in t2_batch[:n_t2_batch]:
-        _add(r, domain="t2", slice_name="batch", effort=str(r.get("effort") or "high"), max_tokens=3072)
+        _add(r, domain="t2", slice_name="batch", effort=str(r.get("effort") or "high"), max_tokens=4096, batch_tool_turn=True)
     for r in t2_mt[:n_t2_mt]:
         _add(r, domain="t2", slice_name="trans_high", effort=str(r.get("effort") or "off"), max_tokens=1536)
 
@@ -591,9 +716,9 @@ def build_r6_mopd_prompts(
     n_t3_ag = min(len(t3_ag), n_t3 // 3)
     n_t3_gen = n_t3 - n_t3_ag
     for r in t3_gen[:n_t3_gen]:
-        _add(r, domain="t3", slice_name="preserve", effort=str(r.get("effort") or "high"), max_tokens=2048)
+        _add(r, domain="t3", slice_name="preserve", effort=str(r.get("effort") or "high"), max_tokens=4096)
     for r in t3_ag[:n_t3_ag]:
-        _add(r, domain="t3", slice_name="preserve", effort=str(r.get("effort") or "high"), max_tokens=2048)
+        _add(r, domain="t3", slice_name="preserve", effort=str(r.get("effort") or "high"), max_tokens=4096)
 
     rng.shuffle(prompts)
     out_path.parent.mkdir(parents=True, exist_ok=True)

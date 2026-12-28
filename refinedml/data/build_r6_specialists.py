@@ -628,6 +628,48 @@ def draft_t2_ldoc(
     print(f"[draft-t2-ldoc] DONE: +{written} new rows (total={len(existing) + written}) -> {out_path}", flush=True)
 
 
+_VALID_BATCH_LANGS = frozenset(
+    {"ko", "ja", "zh", "zh-TW", "en", "es", "fr", "de", "ru", "pt", "it", "ar", "hi", "vi", "th", "id", "tr", "pl", "nl", "sv", "uk", "el", "cs"}
+)
+_BATCH_PAIR_ID_RE = re.compile(r"^(?:b4doc|b4long|b4)-([a-z]{2}(?:-TW)?)-([a-z]{2}(?:-TW)?)-", re.I)
+_BATCH_TGT_ID_RE = re.compile(r"^(?:tbtr-(?:rw|edit|write)|p4zf-td-(?:rpg|tsv))-([a-z]{2}(?:-TW)?)-", re.I)
+_BATCH_DST_PATH_RE = re.compile(r"(?:dst|out|target)_([a-z]{2}(?:-TW)?)_", re.I)
+
+
+def _infer_batch_lang(row: dict[str, Any]) -> str | None:
+    """Preserve explicit `lang` or infer ISO target language from structured batch row id / destination path."""
+    raw_lang = row.get("lang")
+    if isinstance(raw_lang, str) and raw_lang.strip():
+        return raw_lang.strip()
+    rid = str(row.get("id") or "")
+    m = _BATCH_PAIR_ID_RE.match(rid)
+    if m:
+        cand = m.group(2)
+        if cand in _VALID_BATCH_LANGS:
+            return cand
+    m = _BATCH_TGT_ID_RE.match(rid)
+    if m:
+        cand = m.group(1)
+        if cand in _VALID_BATCH_LANGS:
+            return cand
+    turns = row.get("turns") or []
+    head_txt = " ".join(str(t.get("content") or "")[:400] for t in turns[:2])
+    m = _BATCH_DST_PATH_RE.search(head_txt)
+    if m and m.group(1) in _VALID_BATCH_LANGS:
+        return m.group(1)
+    # RPG batch rows without language code in ID: detect dominant Hangul in Write payload
+    if rid.startswith("rpgtr-"):
+        blob = " ".join(
+            json.dumps(t.get("tool_calls") or [], ensure_ascii=False)
+            for t in turns
+            if t.get("role") == "assistant"
+        )
+        ko_cnt = sum(1 for ch in blob if "\uac00" <= ch <= "\ud7a3")
+        if ko_cnt >= 20:
+            return "ko"
+    return None
+
+
 @app.command("build-t2")
 def build_t2(
     ldoc_file: Annotated[Path, typer.Option("--ldoc-file")] = Path("data_r6/t2_long_doc/06_t2_ldoc_wiki.jsonl"),
@@ -706,6 +748,7 @@ def build_t2(
         if bad:
             tb_drop["think_loop"] += 1
             continue
+        inferred_lang = _infer_batch_lang(r)
         cand = {
             "id": f"r6-t2-tb-{r['id']}",
             "group": str(r["group"]),
@@ -715,6 +758,8 @@ def build_t2(
             "part": "tool_calling_batch",
             "turns": fixed_turns,
         }
+        if inferred_lang:
+            cand["lang"] = inferred_lang
         pk = _prompt_key(cand)
         bk = _body_key(cand)
         if pk in seen_prompts or cand["id"] in seen_ids or (bk and bk in seen_bodies):

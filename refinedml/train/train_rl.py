@@ -220,6 +220,7 @@ def encode_rollout_candidate(
     effort: str,
     tools: Any,
     max_len: int,
+    mask_empty_think: bool = False,
 ) -> tuple[list[int], list[int]] | None:
     """Encode one rollout candidate; uses raw_gen when truncated inside <think> to avoid hallucinating </think>."""
     finish = str(rollout.get("finish") or "")
@@ -232,7 +233,9 @@ def encode_rollout_candidate(
         side = {"think": think, "answer": answer}
         if tcs:
             side["tool_calls"] = tcs
-    return TD.encode_pair_side(tok, prompt_turns, side, effort=effort, tools=tools, max_len=max_len)
+    return TD.encode_pair_side(
+        tok, prompt_turns, side, effort=effort, tools=tools, max_len=max_len, mask_empty_think=mask_empty_think
+    )
 
 
 def main() -> None:

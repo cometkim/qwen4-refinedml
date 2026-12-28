@@ -74,6 +74,7 @@ def encode_pair_side(
     effort: str,
     tools: Any,
     max_len: int,
+    mask_empty_think: bool = False,
 ) -> tuple[list[int], list[int]] | None:
     """Encode (prompt_turns + one assistant side) into (input_ids, labels) with loss only on the final assistant side.
 
@@ -123,7 +124,7 @@ def encode_pair_side(
         "preserve_thinking": effort != "off",
         "turns": [*prompt_turns, ass_turn],
     }
-    return TL.encode_conv(tok, conv_ex, max_len)
+    return TL.encode_conv(tok, conv_ex, max_len, mask_empty_think=mask_empty_think)
 
 
 def dpo_loss_fn(

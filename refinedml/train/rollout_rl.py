@@ -259,6 +259,10 @@ def main() -> None:
                     "prompt_turns": p["prompt_turns"],
                     "rollouts": grp,
                 }
+                if p.get("expect_tool_call"):
+                    rec["expect_tool_call"] = True
+                if p.get("expect_no_tool_call"):
+                    rec["expect_no_tool_call"] = True
                 out_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 out_fh.flush()
                 completed_prompts += 1

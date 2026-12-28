@@ -324,3 +324,180 @@ def test_reinforced_verifier_penalties_hierarchy_and_metricx_reward() -> None:
     )
     assert not loop_hit["passed"] and loop_hit["reward"] == -1.0
     assert any(r.startswith("loop:think_open_echo") for r in loop_hit["reasons"])
+
+
+def test_rl_rewards_catches_preserve_length_think_tool_leak_hesitation_yield_and_batch_json() -> None:
+    """Verify structural RL reward fixes:
+    1. `preserve` with `finish='length'` is NEVER exempt (hard -1.0 floor).
+    2. `<tool_call>` inside `<think>` and hesitation spirals (`Let me write...` x8+) are penalized.
+    3. Async-wait `expect_no_tool_call` penalizes spurious tool calls.
+    4. `batch` inspects `Write` JSON payload for script bleed, invalid JSON, and path mutations.
+    """
+    from refinedml.train.rl_rewards import (
+        BASALT_BUDGET_CUTOFF_MARKER,
+        _extract_prompt_and_ref_for_batch,
+        score_rollout_reinforced,
+    )
+
+    # 1. Preserve length truncation is no longer exempt!
+    pres_prompt = {
+        "slice": "preserve",
+        "lang": None,
+        "effort": "xhigh",
+        "prompt_turns": [{"role": "user", "content": "Solve the proof carefully."}],
+        "reference": "",
+    }
+    trunc = score_rollout_reinforced(
+        pres_prompt,
+        {"think": "Working...", "answer": "Partial answer", "finish": "length", "reasoning_tokens": 1800},
+    )
+    assert not trunc["passed"] and trunc["reward"] == -1.0
+    assert any(r.startswith("bad_finish:length") for r in trunc["reasons"])
+
+    # 2. Budget cutoff & <tool_call> inside <think> & hesitation spiral
+    cut = score_rollout_reinforced(
+        pres_prompt,
+        {"think": BASALT_BUDGET_CUTOFF_MARKER, "answer": "Done.", "finish": "stop", "reasoning_tokens": 500},
+    )
+    assert not cut["passed"] and cut["reward"] == -1.0 and "budget_cutoff" in cut["reasons"]
+
+    tc_leak = score_rollout_reinforced(
+        pres_prompt,
+        {"think": "Let me write <tool_call><function=Write>", "answer": "Done.", "finish": "stop", "reasoning_tokens": 20},
+    )
+    assert not tc_leak["passed"] and "think_tool_call_leak" in tc_leak["reasons"]
+
+    hes_loop = score_rollout_reinforced(
+        pres_prompt,
+        {"think": "Let me write the file now.\n" * 9, "answer": "Done.", "finish": "stop", "reasoning_tokens": 100},
+    )
+    assert not hes_loop["passed"] and hes_loop["reward"] == -1.0
+    assert any(r.startswith("loop:think_hesitation") for r in hes_loop["reasons"])
+
+    # 3. Async-wait turn yield (expect_no_tool_call=True)
+    wait_prompt = {
+        "slice": "preserve",
+        "lang": None,
+        "effort": "high",
+        "expect_no_tool_call": True,
+        "prompt_turns": [{"role": "user", "content": "Subagent launched in background; wait for notification."}],
+        "reference": "",
+    }
+    spurious = score_rollout_reinforced(
+        wait_prompt,
+        {
+            "think": "Check status.",
+            "answer": "",
+            "tool_calls": [{"name": "Bash", "arguments": {"command": "sleep 5"}}],
+            "finish": "tool_calls",
+            "reasoning_tokens": 15,
+        },
+    )
+    assert not spurious["passed"] and "spurious_tool_call" in spurious["reasons"]
+
+    # 4. Batch slice inspects Write JSON payload for script bleed, invalid JSON, and path mutation
+    batch_prompt = {
+        "slice": "batch",
+        "lang": "ko",
+        "effort": "high",
+        "expect_tool_call": True,
+        "prompt_turns": [
+            {"role": "user", "content": "Translate entries to Korean and write `work/星屑の記録/batch_001.json`."}
+        ],
+        "reference": "",
+    }
+    clean_batch = score_rollout_reinforced(
+        batch_prompt,
+        {
+            "think": "Translate cleanly.",
+            "answer": "",
+            "tool_calls": [
+                {
+                    "name": "Write",
+                    "arguments": {
+                        "file_path": "work/星屑の記録/batch_001.json",
+                        "content": '{"id": "item_01", "text": "별빛의 검을 발견했다."}',
+                    },
+                }
+            ],
+            "finish": "tool_calls",
+            "reasoning_tokens": 30,
+        },
+    )
+    assert clean_batch["passed"] and clean_batch["reward"] == 1.0
+
+    bleed_batch = score_rollout_reinforced(
+        batch_prompt,
+        {
+            "think": "Translate cleanly.",
+            "answer": "",
+            "tool_calls": [
+                {
+                    "name": "Write",
+                    "arguments": {
+                        "file_path": "work/星屑の記録/batch_001.json",
+                        "content": '{"id": "item_01", "text": "별빛의 剑을 発見했다."}',
+                    },
+                }
+            ],
+            "finish": "tool_calls",
+            "reasoning_tokens": 30,
+        },
+    )
+    assert not bleed_batch["passed"] and bleed_batch["reward"] < 0.0
+    assert any(r.startswith("other_script:") for r in bleed_batch["reasons"])
+
+    bad_json_batch = score_rollout_reinforced(
+        batch_prompt,
+        {
+            "think": "Translate.",
+            "answer": "",
+            "tool_calls": [
+                {
+                    "name": "Write",
+                    "arguments": {"file_path": "work/星屑の記録/batch_001.json", "content": '{"id": "item_01", broken'},
+                }
+            ],
+            "finish": "tool_calls",
+            "reasoning_tokens": 30,
+        },
+    )
+    assert not bad_json_batch["passed"] and any(r.startswith("invalid_json_payload:") for r in bad_json_batch["reasons"])
+
+    mut_path_batch = score_rollout_reinforced(
+        batch_prompt,
+        {
+            "think": "Translate.",
+            "answer": "",
+            "tool_calls": [
+                {
+                    "name": "Write",
+                    "arguments": {
+                        "file_path": "work/성설의기록/batch_001.json",
+                        "content": '{"id": "item_01", "text": "별빛의 검을 발견했다."}',
+                    },
+                }
+            ],
+            "finish": "tool_calls",
+            "reasoning_tokens": 30,
+        },
+    )
+    assert not mut_path_batch["passed"] and any(r.startswith("path_mutated:") for r in mut_path_batch["reasons"])
+
+    # 5. _extract_prompt_and_ref_for_batch targets the substantive Write turn, not only the 1-line post-Write confirm
+    multi_turn_row = {
+        "turns": [
+            {"role": "user", "content": "Read and translate."},
+            {"role": "assistant", "answer": "", "tool_calls": [{"name": "Read", "arguments": {"file_path": "a.json"}}]},
+            {"role": "tool", "content": '{"a": "hello"}'},
+            {
+                "role": "assistant",
+                "answer": "",
+                "tool_calls": [{"name": "Write", "arguments": {"file_path": "b.json", "content": '{"a": "안녕"}'}}],
+            },
+            {"role": "tool", "content": "ok"},
+            {"role": "assistant", "answer": "Done writing b.json."},
+        ]
+    }
+    pt, _ref, expect_tc = _extract_prompt_and_ref_for_batch(multi_turn_row)
+    assert expect_tc is True and len(pt) == 3 and pt[-1]["role"] == "tool"
