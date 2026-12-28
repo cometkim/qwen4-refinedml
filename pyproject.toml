@@ -81,7 +81,6 @@ line-length = 120
 target-version = "py311"
 extend-exclude = [
     "refinedml/train/train_lora.py",
-    "refinedml/train/train_dpo.py",
     "refinedml/eval/scripts",
     "engines/strata/merge_peft_gguf.py",
     "engines/strata/merge_lora_gguf.py",
@@ -100,7 +99,6 @@ python-version = "3.11"
 include = ["refinedml", "engines"]
 exclude = [
     "refinedml/train/train_lora.py",
-    "refinedml/train/train_dpo.py",
     "refinedml/eval/scripts",
     "engines/strata/merge_peft_gguf.py",
     "engines/strata/merge_lora_gguf.py",

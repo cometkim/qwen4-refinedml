@@ -2123,6 +2123,26 @@ def run(
         node = nodes[nid]
         node_vars = node_runtime_vars(node, variables)
         cmd_str = render_task_cmd(t, node, variables)
+        if not dry_run and not abort_event.is_set() and t.role in ("mopd", "oapl", "rollout"):
+            from refinedml.result_sync import sync_pipeline_artifacts
+
+            with sync_lock:
+                # Pull pipeline JSONLs from any other SSH peer, then push to target SSH node if remote.
+                for other_n in cfg.nodes:
+                    if getattr(other_n, "enabled", False) and other_n.id != nid and resolve_node_transport(other_n)[0] == "ssh":
+                        try:
+                            sync_pipeline_artifacts(
+                                cfg, run_name=run_name, node_id=other_n.id, direction="pull", emit=lambda msg: typer.echo(msg)
+                            )
+                        except Exception as exc:
+                            typer.echo(f"[sync-pipeline] WARN pre-pull from `{other_n.id}` failed: {exc}", err=True)
+                if resolve_node_transport(node)[0] == "ssh":
+                    try:
+                        sync_pipeline_artifacts(
+                            cfg, run_name=run_name, node_id=nid, direction="push", emit=lambda msg: typer.echo(msg)
+                        )
+                    except Exception as exc:
+                        typer.echo(f"[sync-pipeline] WARN pre-push to `{nid}` failed: {exc}", err=True)
         if not dry_run and not abort_event.is_set() and t.role == "teacher":
             from refinedml.result_sync import push_tag_inputs_to_remote, sync_results_from_remote
 
@@ -2174,6 +2194,16 @@ def run(
         )
         dry_est = estimate_duration_min(t, node, nodes)
         elapsed_min = max(0.05, (time.time() - t0) / 60.0) if not dry_run else round(dry_est * 0.01, 2)
+        if not dry_run and rc == 0 and t.role in ("rollout", "prompts") and resolve_node_transport(node)[0] == "ssh":
+            from refinedml.result_sync import sync_pipeline_artifacts
+
+            with sync_lock:
+                try:
+                    sync_pipeline_artifacts(
+                        cfg, run_name=run_name, node_id=nid, direction="pull", emit=lambda msg: typer.echo(msg)
+                    )
+                except Exception as exc:
+                    typer.echo(f"[sync-pipeline] WARN post-pull from `{nid}` failed: {exc}", err=True)
         return tid, rc, round(elapsed_min, 2)
 
     failed_hard = False

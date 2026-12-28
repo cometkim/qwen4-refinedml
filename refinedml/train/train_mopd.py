@@ -13,13 +13,10 @@ Key design guarantees (from MOPD + GKD papers & our verified Spark findings):
      `train_lora.py`) so teacher logprobs, initial student logprobs, and training steps have zero forward noise.
   2. **1ms `11.8 MB` LoRA hot-swap precomputation:** Precomputes exact BF16 teacher targets on the single loaded
      base before optimization starts and logs the exact `§4.4.2` initial KL gate per domain (`t3 == 0.0000`).
-  3. **Two loss modes (both `1/|y|` length-normalized per sequence so short `t1` is never starved):**
-     - `topk_hybrid` (default, GKD + MOPD): exact `(K+1)`-bucket distribution distillation (`top-32` teacher tokens
-       + exact `logsumexp` complement tail) combining Forward KL and log-space symmetric JSD (`(1-w)*FKL + w*(2*JSD)`).
-       Eliminates 1-token REINFORCE variance and directly teaches both `T1/T2`'s preferred tokens AND crushes
-       off-support `stock` script/English leakage (`tail`), while pinning `t3` to `stock` with 33-bucket exact KL.
-     - `pg` (MOPD Eq. 4): 1-token sampled reverse-KL PG `-(1/|y|) sum_t clip(log pi_T - log pi_s) * log pi_s`.
-  4. **Explicit per-step domain ratio stratification** (`--domain-ratios t1:0.42,t2:0.33,t3:0.25`).
+  3. **Dense `(K+1)`-bucket distribution distillation (`top-K` teacher tokens + exact `logsumexp` complement tail):**
+     Combines Forward KL and log-space symmetric JSD (`(1-w)*FKL + w*(2*JSD)`), `1/|y|` length-normalized per
+     sequence so short `t1` is never starved, directly teaching `T1`/`T2`'s preferred tokens while pinning `t3` to `stock`.
+  4. **Teacher-subspace QR+SVD `lora_A` initialization (`lora_B=0`), strict rollout hygiene, and `--mask-empty-think`.**
 """
 
 from __future__ import annotations
@@ -46,44 +43,6 @@ import train_lora as TL
 import train_rl as TRL
 
 BASALT_BUDGET_CUTOFF_MARKER = "I have thought about this long enough; time to give my answer."
-
-
-def mopd_sequence_loss(
-    student_tok_lp: torch.Tensor,
-    teacher_tok_lp: torch.Tensor,
-    mean_ent: torch.Tensor,
-    *,
-    adv_clip: float = 5.0,
-    entropy_coef: float = 0.001,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """Per-sequence `1/|y|` length-normalized reverse-KL policy gradient loss (MOPD Eq. 4).
-
-    When teacher logp > student logp, `adv > 0`, so minimizing `-mean(sg(adv) * student_tok_lp)` pushes
-    `student_tok_lp` UP toward the teacher; when teacher logp < student logp, `adv < 0`, pulling it DOWN.
-    """
-    if student_tok_lp.ndim != 1 or teacher_tok_lp.shape != student_tok_lp.shape:
-        raise ValueError(
-            f"mopd_sequence_loss: shape mismatch student={tuple(student_tok_lp.shape)} vs teacher={tuple(teacher_tok_lp.shape)}"
-        )
-    if student_tok_lp.numel() == 0:
-        raise ValueError("mopd_sequence_loss: zero learned tokens")
-    with torch.no_grad():
-        raw_adv = teacher_tok_lp.float() - student_tok_lp.detach().float()
-        adv = raw_adv.clamp(-adv_clip, adv_clip)
-        clip_frac = float((raw_adv.abs() > adv_clip).float().mean().item())
-        # Empirical reverse-KL proxy per token: E_{y ~ pi_s}[log pi_s(y_t) - log pi_T(y_t)]
-        rev_kl_est = float((-raw_adv).mean().item())
-        abs_gap = float(raw_adv.abs().mean().item())
-    pg_loss = -(adv.to(student_tok_lp.dtype) * student_tok_lp).mean()
-    loss = pg_loss - entropy_coef * mean_ent
-    return loss, {
-        "loss": float(loss.detach().item()),
-        "pg": float(pg_loss.detach().item()),
-        "rev_kl": rev_kl_est,
-        "abs_gap": abs_gap,
-        "clip_frac": clip_frac,
-        "ent": float(mean_ent.detach().item()),
-    }
 
 
 def topk_hybrid_token_losses(
@@ -336,52 +295,6 @@ def build_domain_step_plan(
     return plan
 
 
-def token_logp_and_entropy(
-    inner: Any,
-    ids: list[int],
-    labels: list[int],
-    *,
-    device: str,
-    head_chunk: int = 512,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute per-learned-token log-probabilities `[n_tok]` and scalar mean token entropy in one chunked pass."""
-    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
-
-    inp = torch.tensor([ids], dtype=torch.long, device=device)
-    lab = torch.tensor([labels], dtype=torch.long, device=device)
-    take = lab[:, 1:] != -100
-    q4m.Qwen4MoeTextExperts.pad_rows = None
-    hidden = inner.model(input_ids=inp, use_cache=False).last_hidden_state
-    states = hidden[:, :-1][take]
-    want = lab[:, 1:][take]
-    if int(want.numel()) == 0:
-        raise ValueError("token_logp_and_entropy: zero learned tokens")
-
-    def piece(s: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        logits = inner.lm_head(s).float()
-        logp_all = F.log_softmax(logits, dim=-1)
-        tok_lp = logp_all.gather(-1, y.unsqueeze(-1)).squeeze(-1)
-        tok_ent = -(logp_all.exp() * logp_all).sum(dim=-1)
-        return torch.stack([tok_lp, tok_ent], dim=-1)
-
-    if not head_chunk or states.shape[0] <= head_chunk:
-        packed = piece(states, want)
-    elif not torch.is_grad_enabled():
-        packed = torch.cat(
-            [piece(states[i : i + head_chunk], want[i : i + head_chunk]) for i in range(0, states.shape[0], head_chunk)],
-            dim=0,
-        )
-    else:
-        packed = torch.cat(
-            [
-                checkpoint(piece, states[i : i + head_chunk], want[i : i + head_chunk], use_reentrant=False)
-                for i in range(0, states.shape[0], head_chunk)
-            ],
-            dim=0,
-        )
-    return packed[:, 0], packed[:, 1].mean()
-
-
 def teacher_topk_logp(
     inner: Any,
     ids: list[int],
@@ -543,13 +456,11 @@ def main() -> None:
         default="t1:1.0,t2:1.0,t3:1.0",
         help="Optional per-domain loss multipliers (default uniform 1.0)",
     )
-    ap.add_argument("--loss-mode", choices=("topk_hybrid", "pg"), default="topk_hybrid")
-    ap.add_argument("--topk", type=int, default=32, help="Teacher top-K buckets (+1 exact complement tail) for topk_hybrid")
-    ap.add_argument("--jsd-weight", type=float, default=0.5, help="Blend (1-w)*FKL + w*(2*JSD) for topk_hybrid")
+    ap.add_argument("--topk", type=int, default=32, help="Teacher top-K buckets (+1 exact complement tail)")
+    ap.add_argument("--jsd-weight", type=float, default=0.5, help="Blend (1-w)*FKL + w*(2*JSD)")
     ap.add_argument("--steps", type=int, default=60, help="Total optimizer steps")
     ap.add_argument("--accum", type=int, default=16, help="Rollout sequences per optimizer step")
     ap.add_argument("--lr", type=float, default=1e-5)
-    ap.add_argument("--adv-clip", type=float, default=5.0, help="MOPD Eq. 4 token advantage clip (pg mode)")
     ap.add_argument("--entropy-coef", type=float, default=0.0)
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--max-len", type=int, default=8192)
@@ -614,10 +525,9 @@ def main() -> None:
     ratios = parse_domain_ratios(a.domain_ratios)
     dom_loss_weights = parse_domain_weights(a.domain_loss_weights)
 
-    from refinedml.train.router_lora import (
+    from refinedml.train.peft_targets import (
         build_target_regex,
         infer_peft_targets_from_adapter,
-        save_router_lora,
     )
 
     # Verify T1 and T2 share identical LoRA architecture (r, alpha, rslora, targets) for clean single-load hot-swap
@@ -721,10 +631,9 @@ def main() -> None:
     plan = build_domain_step_plan(by_domain, ratios, accum=a.accum, total_steps=a.steps, rng=rng)
     print(
         f"[mopd] Loaded {len(items)} rollouts ({dom_counts}, {dropped} dropped={dict(dropped_reasons)}, "
-        f"empty_think_masked={empty_think_masked}) | mode={a.loss_mode} "
-        f"(topk={a.topk}, jsd_w={a.jsd_weight}) | {a.steps} steps x {a.accum} seq/step | "
-        f"ratios={ratios} loss_w={dom_loss_weights} | init={a.init_adapter or a.init_mode} | "
-        f"lr={a.lr} ent={a.entropy_coef} targets={targets}",
+        f"empty_think_masked={empty_think_masked}) | topk={a.topk}, jsd_w={a.jsd_weight} | "
+        f"{a.steps} steps x {a.accum} seq/step | ratios={ratios} loss_w={dom_loss_weights} | "
+        f"init={a.init_adapter or a.init_mode} | lr={a.lr} ent={a.entropy_coef} targets={targets}",
         flush=True,
     )
     if a.dry_run:
@@ -806,16 +715,16 @@ def main() -> None:
         }
         print("[mopd] Student init: fresh random lora_A (lora_B=0 -> exact stock start)", flush=True)
 
-    # Step 1: Precompute exact BF16 teacher targets via 1ms LoRA hot-swap (single base load!)
+    # Step 1: Precompute exact BF16 teacher top-K+tail targets via 1ms LoRA hot-swap (single base load!)
     teacher_dirs = {"t1": a.teacher_t1, "t2": a.teacher_t2, "t3": "stock"}
     tfp = _teachers_fingerprint(teacher_dirs)
-    cache_tag = f"{tfp}:{a.loss_mode}:{a.topk}"
+    cache_tag = f"{tfp}:topk_hybrid:{a.topk}"
     cached_lps: dict[str, Any] = {}
     if a.teacher_cache and os.path.isfile(a.teacher_cache):
         blob = torch.load(a.teacher_cache, map_location="cpu", weights_only=True)
         if isinstance(blob, dict) and blob.get("teachers_fp") == cache_tag and isinstance(blob.get("items"), dict):
             cached_lps = blob["items"]
-            print(f"[mopd] Loaded teacher cache ({len(cached_lps)} entries, {a.loss_mode}) from {a.teacher_cache}", flush=True)
+            print(f"[mopd] Loaded teacher cache ({len(cached_lps)} entries, topk={a.topk}) from {a.teacher_cache}", flush=True)
 
     t_pre = time.time()
     model.eval()
@@ -848,27 +757,21 @@ def main() -> None:
                 ctx.__enter__()
             try:
                 for k_cnt, idx in enumerate(need_idxs, 1):
-                    if a.loss_mode == "topk_hybrid":
-                        t_idx_c, t_lp_c = teacher_topk_logp(
-                            inner,
-                            items[idx]["ids"],
-                            items[idx]["labels"],
-                            topk=a.topk,
-                            device=a.device,
-                            head_chunk=a.head_chunk,
-                        )
-                        tgt_obj: Any = (t_idx_c, t_lp_c)
-                    else:
-                        tlp, _ = token_logp_and_entropy(
-                            inner, items[idx]["ids"], items[idx]["labels"], device=a.device, head_chunk=a.head_chunk
-                        )
-                        tgt_obj = tlp.to(torch.float16).cpu()
+                    t_idx_c, t_lp_c = teacher_topk_logp(
+                        inner,
+                        items[idx]["ids"],
+                        items[idx]["labels"],
+                        topk=a.topk,
+                        device=a.device,
+                        head_chunk=a.head_chunk,
+                    )
+                    tgt_obj: Any = (t_idx_c, t_lp_c)
                     items[idx]["teacher_target"] = tgt_obj
                     cached_lps[items[idx]["ckey"]] = tgt_obj
                     cache_miss += 1
                     if k_cnt % 50 == 0 or k_cnt == len(need_idxs):
                         print(
-                            f"[mopd] Precomputed teacher={dom} ({a.loss_mode}): {k_cnt}/{len(need_idxs)} ({time.time() - t_pre:.1f}s)",
+                            f"[mopd] Precomputed teacher={dom} (topk={a.topk}): {k_cnt}/{len(need_idxs)} ({time.time() - t_pre:.1f}s)",
                             flush=True,
                         )
             finally:
@@ -894,34 +797,23 @@ def main() -> None:
                 continue
             gaps, rkl = [], []
             for idx in sample:
-                if a.loss_mode == "topk_hybrid":
-                    t_idx_c, t_lp_c = items[idx]["teacher_target"]
-                    _, m0 = student_topk_sequence_loss(
-                        inner,
-                        items[idx]["ids"],
-                        items[idx]["labels"],
-                        t_idx_c,
-                        t_lp_c,
-                        jsd_weight=a.jsd_weight,
-                        entropy_coef=0.0,
-                        device=a.device,
-                        head_chunk=a.head_chunk,
-                    )
-                    rkl.append(m0["rev_kl"])
-                    gaps.append(m0["abs_gap"])
-                else:
-                    slp, _ = token_logp_and_entropy(
-                        inner, items[idx]["ids"], items[idx]["labels"], device=a.device, head_chunk=a.head_chunk
-                    )
-                    tlp = items[idx]["teacher_target"].to(slp.device, torch.float32)
-                    diff = slp.float() - tlp
-                    rkl.append(float(diff.mean().item()))
-                    gaps.append(float(diff.abs().mean().item()))
-            lbl_a = "mean_jsd" if a.loss_mode == "topk_hybrid" else "mean_rev_kl"
-            lbl_b = "mean_fkl" if a.loss_mode == "topk_hybrid" else "mean_abs_gap"
+                t_idx_c, t_lp_c = items[idx]["teacher_target"]
+                _, m0 = student_topk_sequence_loss(
+                    inner,
+                    items[idx]["ids"],
+                    items[idx]["labels"],
+                    t_idx_c,
+                    t_lp_c,
+                    jsd_weight=a.jsd_weight,
+                    entropy_coef=0.0,
+                    device=a.device,
+                    head_chunk=a.head_chunk,
+                )
+                rkl.append(m0["rev_kl"])
+                gaps.append(m0["abs_gap"])
             print(
                 f"[mopd] init_kl_gate domain={dom} (n={len(sample)}): "
-                f"{lbl_a}={sum(rkl)/len(rkl):+.4f} nats, {lbl_b}={sum(gaps)/len(gaps):.4f} nats",
+                f"mean_jsd={sum(rkl)/len(rkl):+.4f} nats, mean_fkl={sum(gaps)/len(gaps):.4f} nats",
                 flush=True,
             )
     gc.collect()
@@ -966,27 +858,18 @@ def main() -> None:
             dom_w = dom_loss_weights.get(it["domain"], 1.0)
             grad_snap = [None if prm.grad is None else prm.grad.detach().clone() for prm in params]
             try:
-                if a.loss_mode == "topk_hybrid":
-                    t_idx_c, t_lp_c = it["teacher_target"]
-                    loss, m = student_topk_sequence_loss(
-                        inner,
-                        it["ids"],
-                        it["labels"],
-                        t_idx_c,
-                        t_lp_c,
-                        jsd_weight=a.jsd_weight,
-                        entropy_coef=a.entropy_coef,
-                        device=a.device,
-                        head_chunk=a.head_chunk,
-                    )
-                else:
-                    slp, ent = token_logp_and_entropy(
-                        inner, it["ids"], it["labels"], device=a.device, head_chunk=a.head_chunk
-                    )
-                    tlp = it["teacher_target"].to(slp.device, torch.float32)
-                    loss, m = mopd_sequence_loss(
-                        slp, tlp, ent, adv_clip=a.adv_clip, entropy_coef=a.entropy_coef
-                    )
+                t_idx_c, t_lp_c = it["teacher_target"]
+                loss, m = student_topk_sequence_loss(
+                    inner,
+                    it["ids"],
+                    it["labels"],
+                    t_idx_c,
+                    t_lp_c,
+                    jsd_weight=a.jsd_weight,
+                    entropy_coef=a.entropy_coef,
+                    device=a.device,
+                    head_chunk=a.head_chunk,
+                )
                 (loss * (scale * dom_w)).backward()
                 acc["loss"] += m["loss"]
                 acc["rev_kl"] += m["rev_kl"]
@@ -1050,7 +933,6 @@ def main() -> None:
         if step % a.save_every == 0 or step == a.steps:
             save_dir = os.path.join(a.out, "final" if step == a.steps else f"step-{step}")
             model.save_pretrained(save_dir)
-            save_router_lora(inner, save_dir)
 
     if a.eval_vals.strip():
         model.eval()

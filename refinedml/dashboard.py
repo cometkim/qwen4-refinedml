@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -235,7 +235,7 @@ def parse_train_log_line(
     *,
     plan_line: str = "",
 ) -> dict[str, Any]:
-    """Parse the latest JSON metrics line emitted by `train_lora.py` / `train_dpo.py`.
+    """Parse the latest JSON metrics line emitted by `train_lora.py`, `train_mopd.py`, or `train_rl.py`.
 
     Uses exact `total_tokens / tok_per_s` (or `passes / total_passes`) when `plan_line`
     is available so length-bucketed steps do not cause noisy ETA swings.
@@ -247,7 +247,8 @@ def parse_train_log_line(
     step = rec.get("step")
     total = rec.get("of")
     passes = rec.get("passes")
-    tok_s = _parse_float(str(rec.get("tok_per_s"))) if rec.get("tok_per_s") is not None else None
+    raw_tps = rec.get("tok_per_s") if rec.get("tok_per_s") is not None else rec.get("tok_s")
+    tok_s = _parse_float(str(raw_tps)) if raw_tps is not None else None
     elapsed_min = _parse_float(str(rec.get("min"))) if rec.get("min") is not None else None
 
     total_passes: int | None = None
@@ -266,12 +267,13 @@ def parse_train_log_line(
         eta_min = round(max(0.0, elapsed_min * (total_passes - passes) / passes), 1)
     elif isinstance(step, int) and isinstance(total, int) and step > 0 and total >= step and elapsed_min is not None:
         eta_min = round(max(0.0, elapsed_min * (total - step) / step), 1)
+    raw_kl = rec.get("kl") if rec.get("kl") is not None else rec.get("abs_gap")
     return {
         "active_train_run": run_name,
         "active_train_step": int(step) if isinstance(step, int) else None,
         "active_train_total": int(total) if isinstance(total, int) else None,
         "active_train_loss": _parse_float(str(rec.get("loss"))) if rec.get("loss") is not None else None,
-        "active_train_kl": _parse_float(str(rec.get("kl"))) if rec.get("kl") is not None else None,
+        "active_train_kl": _parse_float(str(raw_kl)) if raw_kl is not None else None,
         "active_train_tok_s": tok_s,
         "active_train_elapsed_min": round(elapsed_min, 1) if elapsed_min is not None else None,
         "active_train_eta_min": eta_min,
@@ -293,7 +295,15 @@ def _extract_plan_line(run_dir: Path) -> str:
 
 
 def _find_local_train_pid_and_out() -> tuple[int | None, str]:
-    """Detect any live local Python `train_lora.py` / `train_dpo.py` process and extract its `--out` run name."""
+    """Detect any live local Python `train_lora.py` / `train_mopd.py` / `train_rl.py` process and its `--out` run name."""
+    train_markers = (
+        "train_lora.py",
+        "train_mopd.py",
+        "train_rl.py",
+        "refinedml.train.train_lora",
+        "refinedml.train.train_mopd",
+        "refinedml.train.train_rl",
+    )
     for proc in psutil.process_iter(["pid", "cmdline"]):
         try:
             cmd = proc.info.get("cmdline") or []
@@ -303,8 +313,7 @@ def _find_local_train_pid_and_out() -> tuple[int | None, str]:
             if not exe.startswith("python"):
                 continue
             joined = " ".join(cmd)
-            # script path (train_lora.py / train_dpo.py) or module call (`-m refinedml.train.train_dpo`)
-            if not any(tok in joined for tok in ("train_lora.py", "train_dpo.py", "refinedml.train.train_lora", "refinedml.train.train_dpo")):
+            if not any(tok in joined for tok in train_markers):
                 continue
             rname = ""
             for i, tok in enumerate(cmd):
@@ -381,8 +390,7 @@ def _find_local_active_train(max_paused_age_s: float = 21600.0) -> dict[str, Any
 
 
 def _find_local_active_service() -> str | None:
-    """Detect any live inference/eval service (`strata`, `basalt`, `refinedml-eval`, `refinedml-teacher`, `build_r1_dpo`)."""
-    strata_tags: list[str] = []
+    """Detect any live inference/rollout/eval service (`basalt`, `rollout_rl`, `refinedml-eval`, `refinedml-teacher`)."""
     basalt_tags: list[str] = []
     others: list[str] = []
     for proc in psutil.process_iter(["name", "cmdline"]):
@@ -395,20 +403,18 @@ def _find_local_active_service() -> str | None:
             name = (proc.info.get("name") or "").lower()
             if name in ("ssh.exe", "ssh", "powershell.exe", "pwsh.exe", "cmd.exe", "bash", "sh"):
                 continue
-            if "strata" in name or (name.startswith("python") and "strata.py" in low and " serve" in low):
-                m_cfg = re.search(r"--config\s+([^\s]+)", joined)
-                tag = Path(m_cfg.group(1)).stem if m_cfg else ""
-                if tag and tag not in strata_tags:
-                    strata_tags.append(tag)
-                elif not strata_tags:
-                    strata_tags.append("serve")
-            elif "basalt" in name or (name.startswith("python") and "basalt" in low and " serve" in low):
+            if "basalt" in name or (name.startswith("python") and "basalt" in low and " serve" in low):
                 m_cfg = re.search(r"--config\s+([^\s]+)", joined)
                 tag = Path(m_cfg.group(1)).stem if m_cfg else ""
                 if tag and tag not in basalt_tags:
                     basalt_tags.append(tag)
                 elif not basalt_tags:
                     basalt_tags.append("serve")
+            elif name.startswith("python") and "rollout_rl.py" in low:
+                m_out = re.search(r"--out\s+([^\s]+)", joined)
+                lbl = f"rollout ({Path(m_out.group(1)).stem[:24]})" if m_out else "rollout"
+                if lbl not in others:
+                    others.append(lbl)
             elif ("refinedml-eval" in name or (name.startswith("python") and "refinedml-eval" in low)) and "--suites" in low:
                 m_api = re.search(r"--student-api\s+([^\s]+)", low)
                 if m_api and not any(h in m_api.group(1) for h in ("127.0.0.1", "localhost", "::1")):
@@ -423,12 +429,9 @@ def _find_local_active_service() -> str | None:
                     others.append(lbl)
         except Exception:
             continue
-    # Drop generic "serve" placeholder when a named `--config` tag was also found
-    if len(strata_tags) > 1 and "serve" in strata_tags:
-        strata_tags = [t for t in strata_tags if t != "serve"]
     if len(basalt_tags) > 1 and "serve" in basalt_tags:
         basalt_tags = [t for t in basalt_tags if t != "serve"]
-    found = [f"strata ({t})" for t in strata_tags[:1]] + [f"basalt ({t})" for t in basalt_tags[:1]] + others
+    found = [f"basalt ({t})" for t in basalt_tags[:1]] + others
     return " + ".join(found[:2]) if found else None
 
 
@@ -634,14 +637,16 @@ def probe_node(node: NodeProfile, timeout_s: float = 5.0, local_node_override: s
         f"nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,power.draw,power.limit,temperature.gpu "
         f"--format=csv,noheader,nounits 2>/dev/null | awk -F',' '$1+0=={eff_gpu_idx}{{print \"GPU|\"$0; exit}}'; "
         f'free -m 2>/dev/null | awk \'NR==2{{print "MEM|"$3"|"$2}}\'; '
-        f'svc=$(pgrep -af "strata.*serve|basalt.*serve" 2>/dev/null | grep -v pgrep | head -n 1 || true); '
+        f'svc=$(pgrep -af "basalt.*serve|rollout_rl\\.py" 2>/dev/null | grep -v pgrep | head -n 1 || true); '
         f'if [ -n "$svc" ]; then '
-        f'eng="strata"; echo "$svc" | grep -qi basalt && eng="basalt"; '
-        f'cfg=$(echo "$svc" | sed -n "s/.*--config \\([^ ]*\\).*/\\1/p"); '
-        f'if [ -n "$cfg" ]; then echo "SVC|$eng ($(basename "$cfg" .json))"; else echo "SVC|$eng serve"; fi; '
+        f'if echo "$svc" | grep -qi rollout_rl; then '
+        f'outf=$(echo "$svc" | sed -n "s/.*--out \\([^ ]*\\).*/\\1/p"); '
+        f'if [ -n "$outf" ]; then echo "SVC|rollout ($(basename "$outf" .jsonl))"; else echo "SVC|rollout"; fi; '
+        f'else cfg=$(echo "$svc" | sed -n "s/.*--config \\([^ ]*\\).*/\\1/p"); '
+        f'if [ -n "$cfg" ]; then echo "SVC|basalt ($(basename "$cfg" .json))"; else echo "SVC|basalt serve"; fi; fi; '
         f"fi; "
         f"cd {workdir} 2>/dev/null && "
-        f'proc=$(pgrep -af "python.*train_(lora|dpo)" 2>/dev/null | grep -v pgrep | head -n 1 || true); '
+        f'proc=$(pgrep -af "python.*train_(lora|mopd|rl)" 2>/dev/null | grep -v pgrep | head -n 1 || true); '
         f'if [ -n "$proc" ]; then '
         f"pid=$(echo \"$proc\" | awk '{{print $1}}'); "
         f'outarg=$(echo "$proc" | sed -n "s/.*--out \\([^ ]*\\).*/\\1/p"); '
@@ -1136,13 +1141,30 @@ def eval_tag_for_run(run_name: str) -> str:
     return f"{run_name}0"
 
 
-def detect_dpo_calibration() -> dict[str, Any]:
-    """Inspect Stage 2 DPO rollout, Gemma-4 edit, and 3-Signal Dual-Judge calibration artifacts."""
-    dpo_dir = resolve_path("runs/r1_dpo")
-    if not dpo_dir.is_dir():
+def _base_pipeline_run_name(run_name: str) -> str:
+    """Strip stage suffixes (`_t1`, `_t2`, `_mopd_r1`, `_mopd_r2`, `_oapl`) to locate `runs/pipeline/<base>/`."""
+    return re.sub(r"_(?:t1|t2|mopd_r\d+|mopd|oapl)$", "", (run_name or "").strip())
+
+
+def detect_mopd_pipeline(run_name: str = "") -> dict[str, Any]:
+    """Inspect 3-Stage MOPD + OAPL pipeline artifacts (`runs/pipeline/<base>/` and specialist/fused checkpoints)."""
+    pipe_root = resolve_path("runs/pipeline")
+    train_root = resolve_path("runs/train")
+    base = _base_pipeline_run_name(run_name)
+    pipe_dir = (pipe_root / base) if base else None
+    if (pipe_dir is None or not pipe_dir.is_dir()) and pipe_root.is_dir():
+        cands = sorted(
+            (d for d in pipe_root.iterdir() if d.is_dir() and not d.name.startswith("_")),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if cands:
+            pipe_dir = cands[0]
+            base = pipe_dir.name
+    if pipe_dir is None or not pipe_dir.is_dir():
         return {}
 
-    def _cnt_lines(p: Path) -> int:
+    def _cnt(p: Path) -> int:
         if not p.is_file():
             return 0
         try:
@@ -1151,65 +1173,58 @@ def detect_dpo_calibration() -> dict[str, Any]:
         except OSError:
             return 0
 
-    n_prompts = _cnt_lines(dpo_dir / "prompts.jsonl")
-    n_rollouts = _cnt_lines(dpo_dir / "rollouts.jsonl")
-    n_gemma = _cnt_lines(dpo_dir / "gemma_edits.jsonl")
-    n_pairs = 0
-    high_p = 0
-    off_p = 0
-    pairs_p = dpo_dir / "dpo_pairs.jsonl"
-    if pairs_p.is_file():
+    def _has_final(sub: str) -> bool:
+        return (train_root / f"{base}_{sub}" / "final" / "adapter_model.safetensors").is_file()
+
+    p_mopd = _cnt(pipe_dir / "prompts_mopd.jsonl")
+    r_m1 = _cnt(pipe_dir / "rollouts_mopd_r1.jsonl")
+    r_m2 = _cnt(pipe_dir / "rollouts_mopd_r2.jsonl")
+    p_oapl = _cnt(pipe_dir / "prompts_oapl.jsonl")
+    r_oapl = _cnt(pipe_dir / "rollouts_oapl.jsonl")
+    oapl_contrast = 0
+    oapl_file = pipe_dir / "rollouts_oapl.jsonl"
+    if oapl_file.is_file():
         try:
-            for ln in pairs_p.read_text(encoding="utf-8", errors="replace").splitlines():
+            for ln in oapl_file.read_text(encoding="utf-8", errors="replace").splitlines():
                 if not ln.strip():
                     continue
-                n_pairs += 1
-                obj = json.loads(ln)
-                if obj.get("effort") == "high":
-                    high_p += 1
-                elif obj.get("effort") == "off":
-                    off_p += 1
+                g = json.loads(ln)
+                rews = [float(x.get("reward", 0.0)) for x in (g.get("rollouts") or [])]
+                if len(rews) >= 2 and (max(rews) - min(rews)) > 1e-4:
+                    oapl_contrast += 1
         except Exception:
             pass
-    cal_p = dpo_dir / "dual_judge_calibration.json"
-    dual_checked = agree = strict_wins = vetoed = cal30_n = cal30_agree = cal30_wins = parse_err = 0
-    if cal_p.is_file():
-        try:
-            cal = json.loads(cal_p.read_text(encoding="utf-8", errors="replace"))
-            scored = [c for c in (cal.get("calibration") or []) if isinstance(c.get("stock"), dict)]
-            dual_checked = len(scored)
-            agree = sum(1 for c in scored if not c["stock"].get("vetoed"))
-            strict_wins = sum(1 for c in scored if c["stock"].get("chosen_wins"))
-            vetoed = sum(1 for c in scored if c["stock"].get("vetoed"))
-            parse_err = sum(1 for c in scored if c["stock"].get("winner_mapped") in ("parse_err", "json_err"))
-            first30 = scored[:30]
-            cal30_n = len(first30)
-            cal30_agree = sum(1 for c in first30 if not c["stock"].get("vetoed"))
-            cal30_wins = sum(1 for c in first30 if c["stock"].get("chosen_wins"))
-        except Exception:
-            pass
-    if n_prompts == 0 and n_pairs == 0 and dual_checked == 0:
+    if p_mopd == 0 and p_oapl == 0 and r_m1 == 0 and r_oapl == 0:
         return {}
-    status = "done" if (n_pairs > 0 and dual_checked > 0) else ("running" if (n_rollouts > 0 or n_gemma > 0) else "pending")
     return {
-        "status": status,
-        "prompts": n_prompts,
-        "rollouts": n_rollouts,
-        "gemma_edits": n_gemma,
-        "dual_checked": dual_checked,
-        "agree": agree,
-        "agree_pct": round(100.0 * agree / max(1, dual_checked), 1) if dual_checked else 0.0,
-        "strict_wins": strict_wins,
-        "vetoed": vetoed,
-        "parse_err": parse_err,
-        "cal30_n": cal30_n,
-        "cal30_agree": cal30_agree,
-        "cal30_agree_pct": round(100.0 * cal30_agree / max(1, cal30_n), 1) if cal30_n else 0.0,
-        "cal30_wins": cal30_wins,
-        "accepted_pairs": n_pairs,
-        "high_pairs": high_p,
-        "off_pairs": off_p,
+        "pipeline_run": base,
+        "t1_done": _has_final("t1"),
+        "t2_done": _has_final("t2"),
+        "mopd_r1_done": _has_final("mopd_r1"),
+        "mopd_r2_done": _has_final("mopd_r2"),
+        "oapl_done": _has_final("oapl"),
+        "prompts_mopd": p_mopd,
+        "rollouts_mopd_r1": r_m1,
+        "rollouts_mopd_r2": r_m2,
+        "prompts_oapl": p_oapl,
+        "rollouts_oapl": r_oapl,
+        "oapl_contrast": oapl_contrast,
     }
+
+
+def _infer_train_mode(run_name: str, last_rec: dict[str, Any] | None = None) -> str:
+    if isinstance(last_rec, dict):
+        algo = str(last_rec.get("algo") or "").lower()
+        if algo == "mopd" or "dom_gap" in last_rec or "abs_gap" in last_rec:
+            return "MOPD"
+        if algo == "oapl" or "delta_abs" in last_rec:
+            return "OAPL"
+    low = (run_name or "").lower()
+    if "mopd" in low:
+        return "MOPD"
+    if "oapl" in low or "_rl" in low:
+        return "OAPL"
+    return "SFT"
 
 
 def list_available_runs(tels: list[NodeTelemetry] | None = None) -> list[dict[str, Any]]:
@@ -1225,7 +1240,7 @@ def list_available_runs(tels: list[NodeTelemetry] | None = None) -> list[dict[st
         runs_by_name[rname] = {
             "run_name": rname,
             "state": t.active_train_state or "running",
-            "mode": "DPO" if "dpo" in rname.lower() or rname.endswith("b") else "SFT",
+            "mode": _infer_train_mode(rname),
             "eval_tag": eval_tag_for_run(rname),
             "steps": t.active_train_step,
             "total_steps": t.active_train_total,
@@ -1247,7 +1262,6 @@ def list_available_runs(tels: list[NodeTelemetry] | None = None) -> list[dict[st
                 last_rec = json.loads(lines[-1]) if lines else {}
             except Exception:
                 continue
-            is_dpo = isinstance(last_rec, dict) and ("dpo" in last_rec or "margin" in last_rec)
             has_final = (lp.parent / "final" / "adapter_model.safetensors").is_file()
             step = last_rec.get("step") if isinstance(last_rec, dict) else None
             tot = last_rec.get("of") if isinstance(last_rec, dict) else None
@@ -1255,7 +1269,7 @@ def list_available_runs(tels: list[NodeTelemetry] | None = None) -> list[dict[st
             runs_by_name[rname] = {
                 "run_name": rname,
                 "state": st,
-                "mode": "DPO" if is_dpo else "SFT",
+                "mode": _infer_train_mode(rname, last_rec if isinstance(last_rec, dict) else None),
                 "eval_tag": eval_tag_for_run(rname),
                 "steps": step,
                 "total_steps": tot,
@@ -1367,8 +1381,6 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
     tag = eval_tag or eval_tag_for_run(run_name)
     ev_dir = resolve_path("runs/eval")
     rec_dir = resolve_path("runs/records")
-    tr_dir = resolve_path(f"runs/train/{run_name}")
-    eng_dir = resolve_path("runs/engines")
     ext_pf = resolve_path(f"runs/ext/pfgen-bench/result/p4-{tag}")
     out: dict[str, dict[str, Any]] = {}
     now = time.time()
@@ -1405,11 +1417,27 @@ def detect_eval_progress(run_name: str, eval_tag: str | None = None) -> dict[str
             "projected_min": round(projected_min, 1) if projected_min is not None else None,
         }
 
-    has_merge = (any(tr_dir.glob("merge-q4*.json")) if tr_dir.is_dir() else False) or (
-        any(eng_dir.glob(f"strata-{tag}*.json")) if eng_dir.is_dir() else False
-    )
-    if has_merge:
-        out["merge-q4"] = _entry(1, 1, f"{tag} merged", elapsed_min=1.0)
+    pipe_info = detect_mopd_pipeline(run_name)
+    if pipe_info:
+        if pipe_info.get("prompts_mopd", 0) > 0:
+            if pipe_info.get("rollouts_mopd_r1", 0) > 0:
+                out["rollout-mopd-r1"] = _entry(
+                    pipe_info["rollouts_mopd_r1"],
+                    pipe_info["prompts_mopd"],
+                    f"mopd-r1:{pipe_info['rollouts_mopd_r1']}/{pipe_info['prompts_mopd']}",
+                )
+            if pipe_info.get("rollouts_mopd_r2", 0) > 0:
+                out["rollout-mopd-r2"] = _entry(
+                    pipe_info["rollouts_mopd_r2"],
+                    pipe_info["prompts_mopd"],
+                    f"mopd-r2:{pipe_info['rollouts_mopd_r2']}/{pipe_info['prompts_mopd']}",
+                )
+        if pipe_info.get("prompts_oapl", 0) > 0 and pipe_info.get("rollouts_oapl", 0) > 0:
+            out["rollout-oapl"] = _entry(
+                pipe_info["rollouts_oapl"],
+                pipe_info["prompts_oapl"],
+                f"oapl:{pipe_info['rollouts_oapl']}/{pipe_info['prompts_oapl']} (ct={pipe_info['oapl_contrast']})",
+            )
 
     ag_tot = _agentic_suite_total("tasks_agentic_eval.jsonl", 36)
     ag70_tot = _agentic_suite_total("tasks_agentic_70k.jsonl", 8)
@@ -2075,17 +2103,28 @@ def overlay_live_telemetry_on_schedule(
             continue
         if t.active_train_state == "idle":
             continue
-        # Match a train slot assigned to this node (preferring running/paused, else pending train slot)
+        # Match a train/mopd/oapl slot assigned to this node (preferring running, then exact stage suffix match)
+        train_roles = ("train", "mopd", "oapl")
         cands = [
             s
             for s in slots
-            if s.node_id == t.node_id and s.role == "train" and s.status in ("running", "paused", "pending")
+            if s.node_id == t.node_id and s.role in train_roles and s.status in ("running", "paused", "pending")
         ]
         if not cands:
-            cands = [s for s in slots if s.role == "train" and s.status in ("running", "paused", "pending")]
+            cands = [s for s in slots if s.role in train_roles and s.status in ("running", "paused", "pending")]
         if not cands:
             continue
-        tslot = cands[0]
+        rlow = (t.active_train_run or "").lower()
+
+        def _slot_match_rank(sl: ScheduledSlot, run_low: str = rlow) -> tuple[int, int]:
+            st_pri = 0 if sl.status == "running" else (1 if sl.status == "paused" else 2)
+            suffix = sl.task_id.removeprefix("train-").replace("-", "_")
+            name_pri = (
+                0 if (suffix and run_low.endswith("_" + suffix)) or sl.task_id.replace("-", "_") in run_low else 1
+            )
+            return (st_pri, name_pri)
+
+        tslot = sorted(cands, key=_slot_match_rank)[0]
         for anc in _ancestor_ids(cfg, tslot.task_id):
             if anc in slot_map and slot_map[anc].status == "pending":
                 slot_map[anc].status = "done"
@@ -2106,7 +2145,7 @@ def overlay_live_telemetry_on_schedule(
                 t_s = datetime.strptime(tslot.started_at, "%Y-%m-%dT%H:%M:%SZ")
                 tslot.start_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
                 if tslot.status == "running":
-                    started_el = round(max(0.0, (datetime.utcnow() - t_s).total_seconds() / 60.0), 1)
+                    started_el = round(max(0.0, (datetime.now(UTC).replace(tzinfo=None) - t_s).total_seconds() / 60.0), 1)
             except ValueError:
                 started_el = None
         if t.active_train_step is not None and t.active_train_total and tslot.status != "done":
@@ -2151,7 +2190,7 @@ def overlay_live_telemetry_on_schedule(
     if has_scheduler_lifecycle and run_started_utc and any(s.status == "running" for s in slots):
         try:
             t_run_w = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
-            wall_now_min = round(max(0.0, (datetime.utcnow() - t_run_w).total_seconds() / 60.0), 2)
+            wall_now_min = round(max(0.0, (datetime.now(UTC).replace(tzinfo=None) - t_run_w).total_seconds() / 60.0), 2)
             live_now_min = wall_now_min if live_now_min is None else max(live_now_min, wall_now_min)
         except ValueError:
             wall_now_min = None
@@ -2218,7 +2257,7 @@ def overlay_live_telemetry_on_schedule(
                     t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
                     t_s = datetime.strptime(s.started_at, "%Y-%m-%dT%H:%M:%SZ")
                     started_min = round(max(0.0, (t_s - t_run).total_seconds() / 60.0), 2)
-                    started_el = round(max(0.0, (datetime.utcnow() - t_s).total_seconds() / 60.0), 1)
+                    started_el = round(max(0.0, (datetime.now(UTC).replace(tzinfo=None) - t_s).total_seconds() / 60.0), 1)
                 except ValueError:
                     started_min = None
                     started_el = None
@@ -2460,7 +2499,7 @@ def overlay_live_telemetry_on_schedule(
         if eff_now <= 0.0 and run_started_utc and any(s.status in ("running", "done", "failed") for s in slots):
             try:
                 t_run = datetime.strptime(run_started_utc, "%Y-%m-%dT%H:%M:%SZ")
-                eff_now = round(max(0.0, (datetime.utcnow() - t_run).total_seconds() / 60.0), 2)
+                eff_now = round(max(0.0, (datetime.now(UTC).replace(tzinfo=None) - t_run).total_seconds() / 60.0), 2)
                 live_now_min = eff_now
             except ValueError:
                 pass
@@ -2576,7 +2615,7 @@ def _parse_eval_diag_text(text: str) -> dict[str, Any]:
 
 
 def parse_train_series_lines(lines: list[str]) -> list[dict[str, Any]]:
-    """Parse JSONL training step rows into compact chart-ready metric points."""
+    """Parse JSONL training step rows (SFT, MOPD, OAPL) into compact chart-ready metric points."""
     pts: list[dict[str, Any]] = []
     for ln in lines:
         if not ln.strip():
@@ -2589,8 +2628,20 @@ def parse_train_series_lines(lines: list[str]) -> list[dict[str, Any]]:
             continue
         oom = r.get("oom")
         oom_tot = int(oom[0]) if isinstance(oom, list) and oom else 0
+        algo = str(r.get("algo") or "").lower()
+        if not algo:
+            if "dom_gap" in r or "abs_gap" in r:
+                algo = "mopd"
+            elif "delta_abs" in r:
+                algo = "oapl"
+            else:
+                algo = "sft"
+        dom_gap = r.get("dom_gap") if isinstance(r.get("dom_gap"), dict) else None
+        dom_jsd = r.get("dom_jsd") if isinstance(r.get("dom_jsd"), dict) else None
+        raw_tps = r.get("tok_per_s") if r.get("tok_per_s") is not None else r.get("tok_s")
         pts.append(
             {
+                "algo": algo,
                 "step": int(r["step"]),
                 "of": int(r.get("of", 0) or 0),
                 "loss": _parse_float(str(r.get("loss"))) if r.get("loss") is not None else None,
@@ -2598,13 +2649,18 @@ def parse_train_series_lines(lines: list[str]) -> list[dict[str, Any]]:
                 "ban": _parse_float(str(r.get("ban"))) if r.get("ban") is not None else None,
                 "words": _parse_float(str(r.get("words"))) if r.get("words") is not None else None,
                 "kl": _parse_float(str(r.get("kl"))) if r.get("kl") is not None else None,
-                "dpo": _parse_float(str(r.get("dpo"))) if r.get("dpo") is not None else None,
-                "nll": _parse_float(str(r.get("nll"))) if r.get("nll") is not None else None,
-                "margin": _parse_float(str(r.get("margin"))) if r.get("margin") is not None else None,
-                "acc": _parse_float(str(r.get("acc"))) if r.get("acc") is not None else None,
-                "tok_per_s": _parse_float(str(r.get("tok_per_s") if r.get("tok_per_s") is not None else r.get("tok_s")))
-                if (r.get("tok_per_s") is not None or r.get("tok_s") is not None)
-                else None,
+                "kl_only": _parse_float(str(r.get("kl_only"))) if r.get("kl_only") is not None else None,
+                "abs_gap": _parse_float(str(r.get("abs_gap"))) if r.get("abs_gap") is not None else None,
+                "rev_kl": _parse_float(str(r.get("rev_kl"))) if r.get("rev_kl") is not None else None,
+                "dom_t1": _parse_float(str(dom_gap.get("t1"))) if dom_gap and dom_gap.get("t1") is not None else None,
+                "dom_t2": _parse_float(str(dom_gap.get("t2"))) if dom_gap and dom_gap.get("t2") is not None else None,
+                "dom_t3": _parse_float(str(dom_gap.get("t3"))) if dom_gap and dom_gap.get("t3") is not None else None,
+                "dom_jsd": dom_jsd,
+                "delta_abs": _parse_float(str(r.get("delta_abs"))) if r.get("delta_abs") is not None else None,
+                "ratio": _parse_float(str(r.get("ratio"))) if r.get("ratio") is not None else None,
+                "ent": _parse_float(str(r.get("ent"))) if r.get("ent") is not None else None,
+                "gnorm": _parse_float(str(r.get("gnorm"))) if r.get("gnorm") is not None else None,
+                "tok_per_s": _parse_float(str(raw_tps)) if raw_tps is not None else None,
                 "lr": _parse_float(str(r.get("lr"))) if r.get("lr") is not None else None,
                 "peak_gib": _parse_float(str(r.get("peak_gib"))) if r.get("peak_gib") is not None else None,
                 "min": _parse_float(str(r.get("min"))) if r.get("min") is not None else None,
@@ -2937,33 +2993,6 @@ def fetch_train_metrics_series(
     }
 
 
-def _adapt_topology_for_run(
-    cfg: MultiNodeTopologyConfig,
-    run_name: str,
-    tels: list[NodeTelemetry],
-    train_metrics: dict[str, Any],
-) -> MultiNodeTopologyConfig:
-    """When overlaying a Stage 2 DPO round onto an SFT topology template, adapt baseline train/eval estimates."""
-    pts = train_metrics.get("points") or []
-    is_dpo = any(p.get("dpo") is not None or p.get("margin") is not None for p in pts)
-    rlow = (run_name or "").lower()
-    if not is_dpo and ("dpo" in rlow or re.search(r"r\d+b$", rlow)):
-        is_dpo = True
-    if not is_dpo:
-        return cfg
-    tot_steps = next(
-        (t.active_train_total for t in tels if t.online and t.active_train_run == run_name and t.active_train_total),
-        None,
-    ) or (pts[-1].get("of") if pts else None) or 20
-    dpo_est = round(max(6.0, float(tot_steps) * 0.45), 1)
-    cloned = cfg.model_copy(deep=True)
-    for task in cloned.tasks:
-        if task.role == "train":
-            task.name = f"Stage 2 DPO ({run_name})"
-            task.est_minutes = dpo_est
-    return cloned
-
-
 _TOPO_NAME_CACHE: dict[str, tuple[Path, float, MultiNodeTopologyConfig]] = {}
 
 
@@ -3080,15 +3109,12 @@ def collect_dashboard_snapshot(
 
     history = [r.model_dump() for r in _load_recent_history(limit=8)]
     train_metrics = fetch_train_metrics_series(cfg, tels, limit=160, run_override=requested_run or None)
-    dpo_cal = detect_dpo_calibration()
+    mopd_pipe = detect_mopd_pipeline(active_run_label)
 
     live_nodes = {} if viewing_history else detect_live_eval_nodes(cfg)
     sched_tels = _historical_train_telemetry(cfg, active_run_label) if viewing_history else tels
     eff_run_key = active_run_label or (state.run_name if state else "planned")
-    if state is None:
-        eff_cfg = _adapt_topology_for_run(cfg, eff_run_key, sched_tels, train_metrics)
-    else:
-        eff_cfg = _resolve_topology_for_state(cfg, state)
+    eff_cfg = cfg if state is None else _resolve_topology_for_state(cfg, state)
     saved_migs = load_task_migrations(eff_run_key)
     if state is None:
         base_slots, base_ms = compute_schedule(eff_cfg, optimize=True)
@@ -3169,7 +3195,7 @@ def collect_dashboard_snapshot(
         "live_run": live_run_name,
         "viewing_history": viewing_history,
         "available_runs": available_runs,
-        "dpo_calibration": dpo_cal,
+        "mopd_pipeline": mopd_pipe,
         "topology": cfg.topology.model_dump(),
         "nodes_cfg": [n.model_dump() for n in cfg.nodes],
         "telemetries": [t.model_dump() for t in tels],
@@ -3349,17 +3375,27 @@ def render_tui_snapshot(
                 )
                 return f"  {label:8s}: {bar}  {vals[0]:{fmt}} -> {vals[-1]:{fmt}} (min {lo:{fmt}} / max {hi:{fmt}})"
 
-            is_dpo = any(p.get("dpo") is not None or p.get("margin") is not None for p in pts)
-            if is_dpo:
-                lines.append(_metric_spark("loss", "Tot loss", ".4f"))
-                lines.append(_metric_spark("dpo", "DPO loss", ".4f"))
-                lines.append(_metric_spark("nll", "Chos NLL", ".4f"))
-                lines.append(_metric_spark("margin", "Margin", ".4f"))
-                lines.append(_metric_spark("acc", "Pref acc", ".3f"))
+            algo = str(pts[-1].get("algo") or "sft").lower()
+            if algo == "mopd":
+                lines.append(_metric_spark("loss", "MOPD los", ".4f"))
+                lines.append(_metric_spark("dom_t1", "T1 FKL", ".4f"))
+                lines.append(_metric_spark("dom_t2", "T2 FKL", ".4f"))
+                lines.append(_metric_spark("dom_t3", "T3 FKL", ".4f"))
+                lines.append(_metric_spark("rev_kl", "Dist JSD", ".4f"))
+                lines.append(_metric_spark("tok_per_s", "tok/s", ".0f"))
+            elif algo == "oapl":
+                lines.append(_metric_spark("loss", "OAPL los", ".4f"))
+                lines.append(_metric_spark("delta_abs", "|d logp|", ".5f"))
+                lines.append(_metric_spark("kl", "KL (k3)", ".5f"))
+                lines.append(_metric_spark("ent", "Entropy", ".4f"))
+                lines.append(_metric_spark("tok_per_s", "tok/s", ".0f"))
             else:
                 lines.append(_metric_spark("loss", "SFT loss", ".4f"))
-                lines.append(_metric_spark("ban", "Scr ban", ".4f"))
-                lines.append(_metric_spark("words", "EN words", ".4f"))
+                if any(p.get("ban") is not None for p in pts):
+                    lines.append(_metric_spark("ban", "Scr ban", ".4f"))
+                    lines.append(_metric_spark("words", "EN words", ".4f"))
+                elif any(p.get("kl_only") is not None for p in pts):
+                    lines.append(_metric_spark("kl_only", "KL-only", ".4f"))
                 lines.append(_metric_spark("kl", "Fwd KL", ".4f"))
                 lines.append(_metric_spark("tok_per_s", "tok/s", ".0f"))
             ev = tm.get("eval") or {}
@@ -3375,39 +3411,58 @@ def render_tui_snapshot(
                         f"CE={dg.get('ce')}  H={dg.get('h')}"
                     )
             lines.append("-" * rule_w)
-            if is_dpo:
+            if algo == "mopd":
                 lines.append(
-                    f"  {'step':9s} | {'loss':7s} | {'dpo':7s} | {'nll':7s} | {'margin':7s} | {'acc':5s} | {'lr':8s} | {'peak':5s}"
+                    f"  {'step':9s} | {'loss':7s} | {'t1_fkl':6s} | {'t2_fkl':6s} | {'t3_fkl':6s} | {'jsd':6s} | {'tok/s':5s} | {'lr':8s} | {'peak':5s}"
                 )
                 lines.append("  " + "-" * (rule_w - 4))
                 for p in pts[-12:]:
                     st_s = f"{p['step']}/{p['of']}" if p.get("of") else str(p["step"])
                     l_s = f"{p['loss']:.4f}" if p.get("loss") is not None else "-"
-                    d_s = f"{p['dpo']:.4f}" if p.get("dpo") is not None else "-"
-                    n_s = f"{p['nll']:.4f}" if p.get("nll") is not None else "-"
-                    m_s = f"{p['margin']:.4f}" if p.get("margin") is not None else "-"
-                    a_s = f"{p['acc']:.3f}" if p.get("acc") is not None else "-"
+                    t1_s = f"{p['dom_t1']:.4f}" if p.get("dom_t1") is not None else "-"
+                    t2_s = f"{p['dom_t2']:.4f}" if p.get("dom_t2") is not None else "-"
+                    t3_s = f"{p['dom_t3']:.4f}" if p.get("dom_t3") is not None else "-"
+                    j_s = f"{p['rev_kl']:.4f}" if p.get("rev_kl") is not None else "-"
+                    t_s = f"{p['tok_per_s']:.0f}" if p.get("tok_per_s") is not None else "-"
                     lr_s = f"{p['lr']:.2e}" if p.get("lr") is not None else "-"
                     pk_s = f"{p['peak_gib']:.1f}" if p.get("peak_gib") is not None else "-"
                     lines.append(
-                        f"  {st_s:9s} | {l_s:>7s} | {d_s:>7s} | {n_s:>7s} | {m_s:>7s} | {a_s:>5s} | {lr_s:>8s} | {pk_s:>5s}"
+                        f"  {st_s:9s} | {l_s:>7s} | {t1_s:>6s} | {t2_s:>6s} | {t3_s:>6s} | {j_s:>6s} | {t_s:>5s} | {lr_s:>8s} | {pk_s:>5s}"
+                    )
+            elif algo == "oapl":
+                lines.append(
+                    f"  {'step':9s} | {'loss':7s} | {'d_logp':7s} | {'kl_k3':7s} | {'ent':6s} | {'gnorm':6s} | {'tok/s':5s} | {'lr':8s} | {'peak':5s}"
+                )
+                lines.append("  " + "-" * (rule_w - 4))
+                for p in pts[-12:]:
+                    st_s = f"{p['step']}/{p['of']}" if p.get("of") else str(p["step"])
+                    l_s = f"{p['loss']:.4f}" if p.get("loss") is not None else "-"
+                    d_s = f"{p['delta_abs']:.5f}" if p.get("delta_abs") is not None else "-"
+                    k_s = f"{p['kl']:.5f}" if p.get("kl") is not None else "-"
+                    e_s = f"{p['ent']:.4f}" if p.get("ent") is not None else "-"
+                    g_s = f"{p['gnorm']:.3f}" if p.get("gnorm") is not None else "-"
+                    t_s = f"{p['tok_per_s']:.0f}" if p.get("tok_per_s") is not None else "-"
+                    lr_s = f"{p['lr']:.2e}" if p.get("lr") is not None else "-"
+                    pk_s = f"{p['peak_gib']:.1f}" if p.get("peak_gib") is not None else "-"
+                    lines.append(
+                        f"  {st_s:9s} | {l_s:>7s} | {d_s:>7s} | {k_s:>7s} | {e_s:>6s} | {g_s:>6s} | {t_s:>5s} | {lr_s:>8s} | {pk_s:>5s}"
                     )
             else:
                 lines.append(
-                    f"  {'step':9s} | {'loss':7s} | {'ban':7s} | {'words':7s} | {'kl':7s} | {'tok/s':5s} | {'lr':8s} | {'peak':5s} | oom"
+                    f"  {'step':9s} | {'loss':7s} | {'ban':7s} | {'kl_only':7s} | {'kl':7s} | {'tok/s':5s} | {'lr':8s} | {'peak':5s} | oom"
                 )
                 lines.append("  " + "-" * (rule_w - 4))
                 for p in pts[-12:]:
                     st_s = f"{p['step']}/{p['of']}" if p.get("of") else str(p["step"])
                     l_s = f"{p['loss']:.4f}" if p.get("loss") is not None else "-"
                     b_s = f"{p['ban']:.4f}" if p.get("ban") is not None else "-"
-                    w_s = f"{p['words']:.4f}" if p.get("words") is not None else "-"
+                    ko_s = f"{p['kl_only']:.4f}" if p.get("kl_only") is not None else "-"
                     k_s = f"{p['kl']:.4f}" if p.get("kl") is not None else "-"
                     t_s = f"{p['tok_per_s']:.0f}" if p.get("tok_per_s") is not None else "-"
                     lr_s = f"{p['lr']:.2e}" if p.get("lr") is not None else "-"
                     pk_s = f"{p['peak_gib']:.1f}" if p.get("peak_gib") is not None else "-"
                     lines.append(
-                        f"  {st_s:9s} | {l_s:>7s} | {b_s:>7s} | {w_s:>7s} | {k_s:>7s} | {t_s:>5s} | {lr_s:>8s} | {pk_s:>5s} | {p.get('oom', 0)}"
+                        f"  {st_s:9s} | {l_s:>7s} | {b_s:>7s} | {ko_s:>7s} | {k_s:>7s} | {t_s:>5s} | {lr_s:>8s} | {pk_s:>5s} | {p.get('oom', 0)}"
                     )
         else:
             lines.append("  No step metrics recorded yet.")
@@ -4126,7 +4181,7 @@ _WEB_HTML = """<!DOCTYPE html>
     </div>
     <div class="eval-strip" id="tm-eval-strip"></div>
     <div class="eval-strip" id="eval-prog-strip"></div>
-    <div class="eval-strip" id="dpo-cal-strip"></div>
+    <div class="eval-strip" id="mopd-pipe-strip"></div>
   </div>
 
   <div class="card" style="margin-bottom:16px;">
@@ -4290,8 +4345,9 @@ function renderTrainMetrics(tm) {
   }
   const first = pts[0], last = pts[pts.length - 1];
   const oomSum = pts.reduce((a, p) => a + (p.oom || 0), 0);
-  const isDpo = pts.some(p => p.dpo != null || p.margin != null);
-  meta.textContent = `${tm.run_name} @ ${tm.node_id} (${tm.state}${isDpo ? ', DPO' : ''}) | step ${first.step}..${last.step}/${last.of || '?'} | ${pts.length} pts${isDpo ? '' : ` | OOM=${oomSum}`}`;
+  const algo = (last.algo || 'sft').toLowerCase();
+  const algoLbl = algo === 'mopd' ? 'MOPD' : (algo === 'oapl' ? 'OAPL' : 'SFT');
+  meta.textContent = `${tm.run_name} @ ${tm.node_id} (${tm.state}, ${algoLbl}) | step ${first.step}..${last.step}/${last.of || '?'} | ${pts.length} pts${algo === 'sft' ? ` | OOM=${oomSum}` : ''}`;
 
   const ema = (arr, a = 0.25) => {
     let cur = null;
@@ -4306,54 +4362,94 @@ function renderTrainMetrics(tm) {
     return v.length ? `${v[0].toFixed(d)} -> ${v[v.length - 1].toFixed(d)}` : '--';
   };
   const losses = pts.map(p => p.loss);
+  const tps = pts.map(p => p.tok_per_s);
   const lrs = pts.map(p => p.lr);
   const lastLr = lrs.filter(x => x != null).slice(-1)[0];
+  const maxTps = Math.max(1, ...tps.filter(x => x != null));
+  const maxLr = Math.max(1e-12, ...lrs.filter(x => x != null));
+  const scaledLr = lrs.map(v => v != null ? (v / maxLr) * maxTps * 0.95 : null);
 
-  if (isDpo) {
-    const dpos = pts.map(p => p.dpo);
-    const nlls = pts.map(p => p.nll);
-    const margins = pts.map(p => p.margin);
-    const accs = pts.map(p => p.acc);
-    document.getElementById('tm-loss-lbl').textContent = 'Total Loss (DPO + NLL)';
-    document.getElementById('tm-ban-lbl').textContent = 'DPO Loss / Chosen NLL';
-    document.getElementById('tm-kl-lbl').textContent = 'Reward Margin (chosen - rej)';
-    document.getElementById('tm-tps-lbl').textContent = 'Preference Accuracy & LR';
+  if (algo === 'mopd') {
+    const t1s = pts.map(p => p.dom_t1);
+    const t2s = pts.map(p => p.dom_t2);
+    const t3s = pts.map(p => p.dom_t3);
+    const jsds = pts.map(p => p.rev_kl);
+    const ents = pts.map(p => p.ent);
+    const lt1 = t1s.filter(x => x != null).slice(-1)[0];
+    const lt2 = t2s.filter(x => x != null).slice(-1)[0];
+    const lt3 = t3s.filter(x => x != null).slice(-1)[0];
+    document.getElementById('tm-loss-lbl').textContent = 'MOPD Distill Loss (FKL + JSD)';
+    document.getElementById('tm-ban-lbl').textContent = 'Teacher Domain FKL (t1 / t2 / t3)';
+    document.getElementById('tm-kl-lbl').textContent = 'Distill JSD & Policy Entropy';
+    document.getElementById('tm-tps-lbl').textContent = 'Throughput (tok/s) & LR';
     document.getElementById('tm-loss-val').textContent = fLast(losses, 4);
-    document.getElementById('tm-ban-val').textContent = `dpo ${fLast(dpos, 3)}`;
-    document.getElementById('tm-kl-val').textContent = fLast(margins, 4);
+    document.getElementById('tm-ban-val').textContent =
+      `t1=${lt1 != null ? lt1.toFixed(3) : '-'} t2=${lt2 != null ? lt2.toFixed(3) : '-'} t3=${lt3 != null ? lt3.toFixed(3) : '-'}`;
+    document.getElementById('tm-kl-val').textContent = `jsd ${fLast(jsds, 4)}`;
     document.getElementById('tm-tps-val').textContent =
-      `acc ${fLast(accs, 3)}${lastLr != null ? ` | lr ${lastLr.toExponential(1)}` : ''}`;
+      `${fLast(tps, 0)} tok/s${lastLr != null ? ` | lr ${lastLr.toExponential(1)}` : ''}`;
     renderMiniChart('tm-loss-svg', [
       {vals: losses, color: 'rgba(37,99,235,0.35)', width: 1.3},
       {vals: ema(losses), color: 'var(--accent)', width: 2.2, fill: 'rgba(37,99,235,0.10)'},
-    ], {zeroMin: false, fmt: v => v.toFixed(3)});
+    ], {zeroMin: true, fmt: v => v.toFixed(3)});
     renderMiniChart('tm-ban-svg', [
-      {vals: nlls, color: 'var(--crit)', width: 1.4, dash: '3,2'},
-      {vals: dpos, color: 'rgba(217,119,6,0.38)', width: 1.2},
-      {vals: ema(dpos), color: 'var(--warn)', width: 2.1, fill: 'rgba(217,119,6,0.10)'},
-    ], {zeroMin: false, fmt: v => v.toFixed(3)});
+      {vals: ema(t1s), color: 'var(--accent)', width: 2.1},
+      {vals: ema(t2s), color: 'var(--warn)', width: 2.1},
+      {vals: ema(t3s), color: 'var(--ok)', width: 1.8, dash: '4,2'},
+    ], {zeroMin: true, fmt: v => v.toFixed(3)});
     renderMiniChart('tm-kl-svg', [
-      {vals: margins, color: 'rgba(22,163,74,0.35)', width: 1.2},
-      {vals: ema(margins), color: 'var(--ok)', width: 2.1, fill: 'rgba(22,163,74,0.10)'},
-    ], {zeroMin: false, fmt: v => v.toFixed(3)});
-    const maxLr = Math.max(1e-12, ...lrs.filter(x => x != null));
-    const scaledLr = lrs.map(v => v != null ? (v / maxLr) * 0.95 : null);
+      {vals: ents, color: 'var(--muted)', width: 1.3, dash: '3,2'},
+      {vals: jsds, color: 'rgba(22,163,74,0.35)', width: 1.2},
+      {vals: ema(jsds), color: 'var(--ok)', width: 2.1, fill: 'rgba(22,163,74,0.10)'},
+    ], {zeroMin: true, fmt: v => v.toFixed(3)});
     renderMiniChart('tm-tps-svg', [
       {vals: scaledLr, color: 'var(--muted)', width: 1.3, dash: '4,3'},
-      {vals: accs, color: 'rgba(37,99,235,0.32)', width: 1.2},
-      {vals: ema(accs), color: 'var(--accent)', width: 2.2, fill: 'rgba(37,99,235,0.10)'},
-    ], {zeroMin: true, maxVal: 1.0, fmt: v => v.toFixed(2)});
+      {vals: tps, color: 'var(--accent)', width: 2.2, fill: 'rgba(37,99,235,0.10)'},
+    ], {zeroMin: true, fmt: v => v.toFixed(0)});
+  } else if (algo === 'oapl') {
+    const deltas = pts.map(p => p.delta_abs);
+    const kls = pts.map(p => p.kl);
+    const ents = pts.map(p => p.ent);
+    const gnorms = pts.map(p => p.gnorm);
+    document.getElementById('tm-loss-lbl').textContent = 'OAPL Squared Advantage Loss';
+    document.getElementById('tm-ban-lbl').textContent = 'Policy Shift |d logp| & KL (k3)';
+    document.getElementById('tm-kl-lbl').textContent = 'Token Entropy & Grad Norm';
+    document.getElementById('tm-tps-lbl').textContent = 'Throughput (tok/s) & LR';
+    document.getElementById('tm-loss-val').textContent = fLast(losses, 4);
+    document.getElementById('tm-ban-val').textContent = `|d| ${fLast(deltas, 4)}`;
+    document.getElementById('tm-kl-val').textContent = `ent ${fLast(ents, 3)}`;
+    document.getElementById('tm-tps-val').textContent =
+      `${fLast(tps, 0)} tok/s${lastLr != null ? ` | lr ${lastLr.toExponential(1)}` : ''}`;
+    renderMiniChart('tm-loss-svg', [
+      {vals: losses, color: 'rgba(37,99,235,0.35)', width: 1.3},
+      {vals: ema(losses), color: 'var(--accent)', width: 2.2, fill: 'rgba(37,99,235,0.10)'},
+    ], {zeroMin: true, fmt: v => v.toFixed(3)});
+    renderMiniChart('tm-ban-svg', [
+      {vals: kls, color: 'var(--crit)', width: 1.5, dash: '3,2'},
+      {vals: deltas, color: 'rgba(217,119,6,0.38)', width: 1.2},
+      {vals: ema(deltas), color: 'var(--warn)', width: 2.1, fill: 'rgba(217,119,6,0.10)'},
+    ], {zeroMin: true, fmt: v => v.toFixed(4)});
+    renderMiniChart('tm-kl-svg', [
+      {vals: gnorms, color: 'var(--muted)', width: 1.3, dash: '3,2'},
+      {vals: ents, color: 'rgba(22,163,74,0.35)', width: 1.2},
+      {vals: ema(ents), color: 'var(--ok)', width: 2.1, fill: 'rgba(22,163,74,0.10)'},
+    ], {zeroMin: true, fmt: v => v.toFixed(3)});
+    renderMiniChart('tm-tps-svg', [
+      {vals: scaledLr, color: 'var(--muted)', width: 1.3, dash: '4,3'},
+      {vals: tps, color: 'var(--accent)', width: 2.2, fill: 'rgba(37,99,235,0.10)'},
+    ], {zeroMin: true, fmt: v => v.toFixed(0)});
   } else {
     const bans = pts.map(p => p.ban);
     const words = pts.map(p => p.words);
+    const klOnly = pts.map(p => p.kl_only);
     const kls = pts.map(p => p.kl);
-    const tps = pts.map(p => p.tok_per_s);
+    const hasBan = bans.some(x => x != null);
     document.getElementById('tm-loss-lbl').textContent = 'SFT Loss (CE)';
-    document.getElementById('tm-ban-lbl').textContent = 'Script-Ban Hinge (ban / words)';
+    document.getElementById('tm-ban-lbl').textContent = hasBan ? 'Script-Ban (ban / words)' : 'Preserve Anchor (kl_only)';
     document.getElementById('tm-kl-lbl').textContent = 'Selective Forward-KL (vs stock)';
     document.getElementById('tm-tps-lbl').textContent = 'Throughput (tok/s) & LR';
     document.getElementById('tm-loss-val').textContent = fLast(losses, 4);
-    document.getElementById('tm-ban-val').textContent = `ban ${fLast(bans, 3)}`;
+    document.getElementById('tm-ban-val').textContent = hasBan ? `ban ${fLast(bans, 3)}` : `kl_only ${fLast(klOnly, 4)}`;
     document.getElementById('tm-kl-val').textContent = fLast(kls, 4);
     document.getElementById('tm-tps-val').textContent =
       `${fLast(tps, 0)} tok/s${lastLr != null ? ` | lr ${lastLr.toExponential(1)}` : ''}`;
@@ -4361,18 +4457,22 @@ function renderTrainMetrics(tm) {
       {vals: losses, color: 'rgba(37,99,235,0.35)', width: 1.3},
       {vals: ema(losses), color: 'var(--accent)', width: 2.2, fill: 'rgba(37,99,235,0.10)'},
     ], {zeroMin: true, fmt: v => v.toFixed(2)});
-    renderMiniChart('tm-ban-svg', [
-      {vals: words, color: 'var(--crit)', width: 1.4, dash: '3,2'},
-      {vals: bans, color: 'rgba(217,119,6,0.38)', width: 1.2},
-      {vals: ema(bans), color: 'var(--warn)', width: 2.1, fill: 'rgba(217,119,6,0.10)'},
-    ], {zeroMin: true, fmt: v => v.toFixed(2)});
+    if (hasBan) {
+      renderMiniChart('tm-ban-svg', [
+        {vals: words, color: 'var(--crit)', width: 1.4, dash: '3,2'},
+        {vals: bans, color: 'rgba(217,119,6,0.38)', width: 1.2},
+        {vals: ema(bans), color: 'var(--warn)', width: 2.1, fill: 'rgba(217,119,6,0.10)'},
+      ], {zeroMin: true, fmt: v => v.toFixed(2)});
+    } else {
+      renderMiniChart('tm-ban-svg', [
+        {vals: klOnly, color: 'rgba(217,119,6,0.38)', width: 1.2},
+        {vals: ema(klOnly), color: 'var(--warn)', width: 2.1, fill: 'rgba(217,119,6,0.10)'},
+      ], {zeroMin: true, fmt: v => v.toFixed(3)});
+    }
     renderMiniChart('tm-kl-svg', [
       {vals: kls, color: 'rgba(22,163,74,0.35)', width: 1.2},
       {vals: ema(kls), color: 'var(--ok)', width: 2.1, fill: 'rgba(22,163,74,0.10)'},
     ], {zeroMin: true, fmt: v => v.toFixed(2)});
-    const maxTps = Math.max(1, ...tps.filter(x => x != null));
-    const maxLr = Math.max(1e-12, ...lrs.filter(x => x != null));
-    const scaledLr = lrs.map(v => v != null ? (v / maxLr) * maxTps * 0.95 : null);
     renderMiniChart('tm-tps-svg', [
       {vals: scaledLr, color: 'var(--muted)', width: 1.3, dash: '4,3'},
       {vals: tps, color: 'var(--accent)', width: 2.2, fill: 'rgba(37,99,235,0.10)'},
@@ -4467,26 +4567,28 @@ async function refresh() {
         }).join('')
       : '';
 
-    const dpoStrip = document.getElementById('dpo-cal-strip');
-    const dc = d.dpo_calibration || {};
-    if (dc.prompts || dc.accepted_pairs || dc.dual_checked) {
-      const stCls = dc.status === 'done' ? 'on' : 'crit';
+    const pipeStrip = document.getElementById('mopd-pipe-strip');
+    const mp2 = d.mopd_pipeline || {};
+    if (mp2.pipeline_run) {
       const pills = [
-        `<span class="pill ${stCls}">Rollouts: ${dc.rollouts}/${dc.prompts}</span>`,
-        `<span class="pill ${stCls}">Gemma-4 Edits: ${dc.gemma_edits}</span>`,
+        `<span class="pill ${mp2.t1_done ? 'on' : ''}">T1 ${mp2.t1_done ? 'DONE' : '...'}</span>`,
+        `<span class="pill ${mp2.t2_done ? 'on' : ''}">T2 ${mp2.t2_done ? 'DONE' : '...'}</span>`,
       ];
-      if (dc.cal30_n) {
-        pills.push(`<span class="pill on">Cal-30 Agree: ${dc.cal30_agree}/${dc.cal30_n} (${dc.cal30_agree_pct}%)</span>`);
+      if (mp2.prompts_mopd) {
+        pills.push(`<span class="pill ${mp2.rollouts_mopd_r1 >= mp2.prompts_mopd ? 'on' : 'crit'}">MOPD R1 Roll: ${mp2.rollouts_mopd_r1}/${mp2.prompts_mopd}</span>`);
       }
-      if (dc.dual_checked) {
-        pills.push(`<span class="pill on">Dual-Judge: ${dc.agree}/${dc.dual_checked} (${dc.agree_pct}% | wins ${dc.strict_wins} | veto ${dc.vetoed})</span>`);
+      pills.push(`<span class="pill ${mp2.mopd_r1_done ? 'on' : ''}">MOPD R1 ${mp2.mopd_r1_done ? 'DONE' : '...'}</span>`);
+      if (mp2.rollouts_mopd_r2) {
+        pills.push(`<span class="pill ${mp2.rollouts_mopd_r2 >= mp2.prompts_mopd ? 'on' : 'crit'}">MOPD R2 Roll: ${mp2.rollouts_mopd_r2}/${mp2.prompts_mopd}</span>`);
       }
-      if (dc.accepted_pairs) {
-        pills.push(`<span class="pill on">DPO Pairs: ${dc.accepted_pairs} (high ${dc.high_pairs} / off ${dc.off_pairs})</span>`);
+      pills.push(`<span class="pill ${mp2.mopd_r2_done ? 'on' : ''}">MOPD R2 ${mp2.mopd_r2_done ? 'DONE' : '...'}</span>`);
+      if (mp2.prompts_oapl) {
+        pills.push(`<span class="pill ${mp2.rollouts_oapl >= mp2.prompts_oapl ? 'on' : 'crit'}">OAPL Roll: ${mp2.rollouts_oapl}/${mp2.prompts_oapl} (ct ${mp2.oapl_contrast})</span>`);
       }
-      dpoStrip.innerHTML = '<span class="sub" style="margin-right:4px;">Stage 2 DPO &amp; Calibration:</span>' + pills.join('');
+      pills.push(`<span class="pill ${mp2.oapl_done ? 'on' : ''}">OAPL ${mp2.oapl_done ? 'DONE' : '...'}</span>`);
+      pipeStrip.innerHTML = `<span class="sub" style="margin-right:4px;">3-Stage MOPD Pipeline (${esc(mp2.pipeline_run)}):</span>` + pills.join('');
     } else {
-      dpoStrip.innerHTML = '';
+      pipeStrip.innerHTML = '';
     }
 
     const ng = document.getElementById('nodes-grid');

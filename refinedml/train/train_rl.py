@@ -1,24 +1,13 @@
-"""train_rl.py WEIGHTS ROLLOUTS.jsonl --algo gspo|oapl --resume STAGE1_ADAPTER --out RUNDIR [options]
+"""train_rl.py WEIGHTS ROLLOUTS.jsonl --resume ADAPTER --out RUNDIR [options]
 
-Unified Stage 2 RL trainer for Qwen4-35B-A3B-RefinedML supporting head-to-head controlled A/B between:
-  - **GSPO** (Group Sequence Policy Optimization, Zheng et al. 2025, arXiv:2507.18071):
-      Sequence-level geometric-mean importance ratio `s_i = exp(avg_lp_i - old_avg_lp_i)` with tight
-      sequence clipping (`eps_low=3e-4, eps_high=4e-4`), unbiased non-negative Schulman k3 KL anchor
-      against `--resume`, and matched entropy bonus.
-  - **OAPL** (Optimal Advantage-based Policy Optimization with Lagged Inference policy, Ritter et al., ICLR 2027):
-      Off-policy least-squares regression onto `r_i - V*(x)` where `V*(x) = beta1 * log(mean(exp(r_i/beta1)))`
-      and `beta2 * (sum_lp_i - old_sum_lp_i)` provides a linear self-quenching restoring force with zero IS
-      ratios, zero clipping, and automatic KL anchoring on zero-contrast (`all-pass` preservation) groups.
+Stage 3 Optimal Advantage-based Policy Optimization with Lagged Inference Policy (OAPL, Ritter et al., ICLR 2027)
+for Qwen4-35B-A3B-RefinedML.
 
-Design highlights:
-  - Reuses `train_lora.load_int8` (`experts=bf16`, mapped n-gram table) + Blackwell Triton fusions + `AdamWBF16`
-    so it runs cleanly on a single 128 GB DGX Spark GB10 with ~74 GiB peak VRAM and 0 OOM.
-  - Precomputes exact BF16 `old_logp` (`sum_logp`, `avg_logp`, `entropy`, `n_tok`) under `--resume` once
-    before optimization (exact BF16 parity per GEPO Appx B.1, zero extra frozen reference model in VRAM).
-  - Exact sequence-by-sequence group accumulation: both GSPO and OAPL objectives decompose linearly across
-    the `G` rollouts once group advantages (`A_i` or `A*_i`) are computed, giving exact group gradients at
-    batch=1 sequence VRAM.
-  - Optional post-training validation via `train_lora.evaluate()` on `val-r5-core` / `val-r5-preserve`.
+Regresses `beta2 * Delta_logp` onto `A*_i = r_i - V*(x)` where `V*(x) = beta1 * log(mean(exp(r_i / beta1)))`:
+  - Zero importance-sampling ratios, zero clipping instabilities, linear self-quenching restoring force
+  - Automatic KL anchoring on zero-contrast (`all-pass` preservation) groups (`A*_i == 0`)
+  - Single-load exact BF16 `old_logp` precomputation with step-0 parity check (`0.00e+00` MoE determinism)
+  - Supports `--oapl-length-norm` (per-token `avg_logp` regression) for long-horizon stability across varied lengths
 """
 
 from __future__ import annotations
@@ -39,20 +28,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import train_dpo as TD
 import train_lora as TL
-
-
-def compute_gspo_advantages(rewards: list[float], *, std_floor: float = 0.10) -> list[float]:
-    """Compute within-group advantages with a std floor to prevent micro-noise blow-up on continuous rewards."""
-    if not rewards:
-        return []
-    if max(rewards) - min(rewards) < 1e-6:
-        return [0.0] * len(rewards)
-    mean_r = sum(rewards) / float(len(rewards))
-    var_r = sum((r - mean_r) ** 2 for r in rewards) / float(len(rewards))
-    denom = max(math.sqrt(var_r), std_floor) if std_floor > 0.0 else (math.sqrt(var_r) + 1e-8)
-    return [(r - mean_r) / denom for r in rewards]
 
 
 def compute_oapl_vstar_and_advantages(rewards: list[float], *, beta1: float = 1.0) -> tuple[float, list[float]]:
@@ -64,46 +40,6 @@ def compute_oapl_vstar_and_advantages(rewards: list[float], *, beta1: float = 1.
     lse = m + math.log(sum(math.exp(x - m) for x in scaled) / float(len(scaled)))
     v_star = beta1 * lse
     return v_star, [r - v_star for r in rewards]
-
-
-def gspo_item_loss(
-    pol_avg_lp: torch.Tensor,
-    old_avg_lp: torch.Tensor,
-    adv: float,
-    ent: torch.Tensor,
-    *,
-    eps_low: float = 3e-4,
-    eps_high: float = 4e-4,
-    kl_beta: float = 0.01,
-    entropy_coef: float = 0.001,
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """Sequence-level GSPO loss for one rollout: clipped seq ratio + non-negative Schulman k3 KL + entropy bonus."""
-    log_ratio = pol_avg_lp - old_avg_lp
-    ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
-    clipped = ratio.clamp(1.0 - eps_low, 1.0 + eps_high)
-    if abs(adv) > 1e-9:
-        adv_t = pol_avg_lp.new_tensor(adv)
-        surr1 = ratio * adv_t
-        surr2 = clipped * adv_t
-        pg_loss = -torch.minimum(surr1, surr2)
-        is_clipped = float((adv > 0.0 and float(ratio.detach()) > 1.0 + eps_high) or (adv < 0.0 and float(ratio.detach()) < 1.0 - eps_low))
-    else:
-        pg_loss = pol_avg_lp.new_zeros(())
-        is_clipped = 0.0
-
-    # Non-negative Schulman k3 KL surrogate: exp(-Delta) - 1 + Delta >= 0
-    neg_delta = (-log_ratio).clamp(-20.0, 20.0)
-    kl_k3 = torch.exp(neg_delta) - 1.0 - neg_delta
-    loss = pg_loss + kl_beta * kl_k3 - entropy_coef * ent
-    return loss, {
-        "loss": float(loss.detach()),
-        "pg": float(pg_loss.detach()),
-        "kl": float(kl_k3.detach()),
-        "ent": float(ent.detach()),
-        "ratio": float(ratio.detach()),
-        "clipped": is_clipped,
-        "delta_abs": float(log_ratio.detach().abs()),
-    }
 
 
 def oapl_item_loss(
@@ -212,6 +148,66 @@ def _adapter_fingerprint(resume_dir: str) -> str:
     return h.hexdigest()[:16]
 
 
+def encode_pair_side(
+    tok: Any,
+    prompt_turns: list[dict[str, Any]],
+    side: dict[str, Any],
+    *,
+    effort: str,
+    tools: Any,
+    max_len: int,
+    mask_empty_think: bool = False,
+) -> tuple[list[int], list[int]] | None:
+    """Encode `(prompt_turns + one assistant side)` into `(input_ids, labels)` with loss only on the final turn.
+
+    Preserves prior assistant `<think>` in context (`preserve_thinking=True`) to match rollout sampling and eval
+    (TITO parity), while restricting loss strictly to the final candidate turn.
+    """
+    if "raw_gen" in side and side["raw_gen"] is not None:
+        tool_defs = tools if isinstance(tools, list) else ([TL.WRITE] if tools else None)
+        preserve = effort != "off"
+        msgs, _ = TL._normalize_chat_messages(prompt_turns, effort=effort, preserve=preserve)
+        try:
+            prompt_txt = tok.apply_chat_template(
+                msgs,
+                tools=tool_defs,
+                add_generation_prompt=True,
+                tokenize=False,
+                reasoning_effort=effort,
+                preserve_thinking=preserve,
+            )
+        except TypeError:
+            prompt_txt = tok.apply_chat_template(
+                msgs, tools=tool_defs, add_generation_prompt=True, tokenize=False, reasoning_effort=effort
+            )
+        raw_txt = str(side["raw_gen"])
+        if effort != "off" and raw_txt and not raw_txt.startswith(TL.NL):
+            raw_txt = TL.NL + raw_txt
+        p_ids = tok(prompt_txt, add_special_tokens=False)["input_ids"]
+        g_ids = tok(raw_txt, add_special_tokens=False)["input_ids"]
+        if not g_ids or len(p_ids) + len(g_ids) > max_len:
+            return None
+        ids = p_ids + g_ids
+        labels = [-100] * len(p_ids) + g_ids
+        return ids, labels
+
+    ass_turn: dict[str, Any] = {
+        "role": "assistant",
+        "think": side.get("think") or "",
+        "answer": side.get("answer") or "",
+    }
+    if side.get("tool_calls"):
+        ass_turn["tool_calls"] = side["tool_calls"]
+    conv_ex = {
+        "effort": effort,
+        "tools": tools,
+        "history": "drop",
+        "preserve_thinking": effort != "off",
+        "turns": [*prompt_turns, ass_turn],
+    }
+    return TL.encode_conv(tok, conv_ex, max_len, mask_empty_think=mask_empty_think)
+
+
 def encode_rollout_candidate(
     tok: Any,
     prompt_turns: list[dict[str, Any]],
@@ -233,7 +229,7 @@ def encode_rollout_candidate(
         side = {"think": think, "answer": answer}
         if tcs:
             side["tool_calls"] = tcs
-    return TD.encode_pair_side(
+    return encode_pair_side(
         tok, prompt_turns, side, effort=effort, tools=tools, max_len=max_len, mask_empty_think=mask_empty_think
     )
 
@@ -242,30 +238,27 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("weights", help="Base Qwen4-35B-A3B HF weights directory")
     ap.add_argument("rollouts", help="Scored group rollouts JSONL from rollout_rl.py")
-    ap.add_argument("--algo", choices=("gspo", "oapl"), required=True)
-    ap.add_argument("--resume", required=True, help="Stage 1 LoRA adapter directory (also exact pi_old reference)")
-    ap.add_argument("--out", required=True, help="Output directory for RL adapter & log.jsonl")
-    ap.add_argument("--epochs", type=float, default=2.0)
-    ap.add_argument("--lr", type=float, default=3e-6)
+    ap.add_argument("--resume", required=True, help="Starting LoRA adapter directory (also exact pi_old reference)")
+    ap.add_argument("--out", required=True, help="Output directory for OAPL adapter & log.jsonl")
+    ap.add_argument("--epochs", type=float, default=1.0)
+    ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--accum-groups", type=int, default=8, help="Prompt groups per optimizer step")
     ap.add_argument("--max-len", type=int, default=8192)
     ap.add_argument("--head-chunk", type=int, default=512)
-    # GSPO knobs
-    ap.add_argument("--eps-low", type=float, default=3e-4, help="GSPO lower sequence clip (Zheng et al. 2025)")
-    ap.add_argument("--eps-high", type=float, default=4e-4, help="GSPO upper sequence clip (Zheng et al. 2025)")
-    ap.add_argument("--kl-beta", type=float, default=0.01, help="GSPO Schulman k3 KL anchor coefficient")
-    ap.add_argument("--adv-std-floor", type=float, default=0.10, help="GSPO std floor for advantage normalization")
-    # OAPL knobs
-    ap.add_argument("--beta1", type=float, default=1.0, help="OAPL V* logsumexp temperature")
-    ap.add_argument("--beta2", type=float, default=1e-3, help="OAPL KL regression coefficient")
-    ap.add_argument("--oapl-length-norm", action="store_true", help="Use avg_logp instead of sum_logp in OAPL")
-    # Shared knobs
-    ap.add_argument("--entropy-coef", type=float, default=0.001, help="Matched token entropy bonus for both algos")
+    ap.add_argument("--beta1", type=float, default=0.7, help="OAPL V* logsumexp temperature")
+    ap.add_argument("--beta2", type=float, default=1.2, help="OAPL KL regression coefficient")
+    ap.add_argument(
+        "--oapl-length-norm",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use per-token avg_logp instead of sum_logp in OAPL (default: True)",
+    )
+    ap.add_argument("--entropy-coef", type=float, default=0.001, help="Token entropy regularization bonus")
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--log-every", type=int, default=2)
     ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--eval-vals", default="", help="Comma-separated val JSONLs to evaluate after training")
-    ap.add_argument("--old-logp-cache", default="", help="Optional JSON cache path to share exact BF16 old_logp across A/B runs")
+    ap.add_argument("--old-logp-cache", default="", help="Optional JSON cache path for exact BF16 old_logp")
     ap.add_argument("--parity-tol", type=float, default=1e-4, help="Max allowed |train - eval| avg_logp diff at step 0")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--experts", choices=("bf16", "int8"), default="bf16")
@@ -284,11 +277,9 @@ def main() -> None:
     torch.manual_seed(a.seed)
     random.seed(a.seed)
 
-    from refinedml.train.router_lora import (
+    from refinedml.train.peft_targets import (
         build_target_regex,
         infer_peft_targets_from_adapter,
-        load_router_lora,
-        save_router_lora,
     )
 
     with open(os.path.join(a.resume, "adapter_config.json"), encoding="utf-8") as cfg_fh:
@@ -306,7 +297,7 @@ def main() -> None:
 
         tito_rep = probe_chat_template(tok)
         print(
-            f"[rl:{a.algo}] tito_probe: ok={tito_rep.ok} effort_think={tito_rep.effort_opens_think} "
+            f"[rl:oapl] tito_probe: ok={tito_rep.ok} effort_think={tito_rep.effort_opens_think} "
             f"tool_think={tito_rep.tool_chain_keeps_think} preserve_think={tito_rep.preserve_thinking_keeps_think}",
             flush=True,
         )
@@ -344,11 +335,7 @@ def main() -> None:
         if len(items) < 2:
             continue
         rewards = [x["reward"] for x in items]
-        if a.algo == "gspo":
-            advs = compute_gspo_advantages(rewards, std_floor=a.adv_std_floor)
-            v_star = sum(rewards) / float(len(rewards))
-        else:
-            v_star, advs = compute_oapl_vstar_and_advantages(rewards, beta1=a.beta1)
+        v_star, advs = compute_oapl_vstar_and_advantages(rewards, beta1=a.beta1)
         for x, adv in zip(items, advs, strict=True):
             x["adv"] = adv
         groups.append(
@@ -366,9 +353,9 @@ def main() -> None:
     steps_per_ep = max(1, math.ceil(len(groups) / a.accum_groups))
     total_steps = max(1, round(steps_per_ep * a.epochs))
     print(
-        f"[rl:{a.algo}] Loaded {len(groups)} groups ({n_items} rollouts, {n_contrast} with contrast, "
+        f"[rl:oapl] Loaded {len(groups)} groups ({n_items} rollouts, {n_contrast} with contrast, "
         f"{dropped_rollouts} dropped) | {total_steps} steps ({a.epochs} ep x {a.accum_groups} groups/step) | "
-        f"lr={a.lr} ent={a.entropy_coef} targets={targets}",
+        f"beta1={a.beta1} beta2={a.beta2} len_norm={a.oapl_length_norm} lr={a.lr} ent={a.entropy_coef} targets={targets}",
         flush=True,
     )
     if not groups:
@@ -376,7 +363,7 @@ def main() -> None:
     if a.dry_run:
         lens = [len(x["ids"]) for g in groups for x in g["items"]]
         print(
-            f"[rl:{a.algo}] DRY RUN OK: seq_len med={sorted(lens)[len(lens) // 2]} max={max(lens)} "
+            f"[rl:oapl] DRY RUN OK: seq_len med={sorted(lens)[len(lens) // 2]} max={max(lens)} "
             f"contrast={n_contrast}/{len(groups)}",
             flush=True,
         )
@@ -412,8 +399,7 @@ def main() -> None:
                 named[nk].copy_(v.to(a.device, named[nk].dtype))
                 copied += 1
     inner = model.base_model.model
-    router_params, rtr_meta = load_router_lora(inner, a.resume, a.device)
-    print(f"[rl:{a.algo}] Loaded {copied}/{len(named)} Stage-1 adapter tensors from {a.resume} (router={rtr_meta or 'none'})", flush=True)
+    print(f"[rl:oapl] Loaded {copied}/{len(named)} adapter tensors from {a.resume}", flush=True)
     model.print_trainable_parameters()
 
     from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
@@ -426,15 +412,14 @@ def main() -> None:
         q4m.Qwen4MoeTextExperts.use_triton_grouped_mm = bool(a.triton_grouped_mm)
     if a.blackwell_fuse and str(a.device).startswith("cuda"):
         fused_counts = enable_blackwell_fusions(inner, enabled=True, use_fla_conv1d=a.fla_conv1d)
-        print(f"[rl:{a.algo}] blackwell_fuse: {fused_counts}", flush=True)
+        print(f"[rl:oapl] blackwell_fuse: {fused_counts}", flush=True)
         if fused_counts["fla_causal_conv1d"]:
             warmup_fla_causal_conv1d(a.device, next(inner.parameters()).dtype)
 
-    rtr_set = {id(p) for p in router_params}
     if a.lora_dtype == "bf16":
         with torch.no_grad():
             for p in model.parameters():
-                if p.requires_grad and id(p) not in rtr_set and p.dtype != torch.bfloat16:
+                if p.requires_grad and p.dtype != torch.bfloat16:
                     p.data = p.data.to(torch.bfloat16)
 
     # Step 1: Precompute (or load verified cached) exact BF16 old_logp & baseline entropy under --resume once
@@ -482,7 +467,7 @@ def main() -> None:
                 done_cnt += 1
                 if done_cnt % 100 == 0 or done_cnt == n_items:
                     print(
-                        f"[rl:{a.algo}] Precomputed BF16 old_logp: {done_cnt}/{n_items} "
+                        f"[rl:oapl] Precomputed BF16 old_logp: {done_cnt}/{n_items} "
                         f"(hits={cache_hits}, {time.time() - t_ref:.1f}s, mean_init_ent={sum(init_ents)/len(init_ents):.3f})",
                         flush=True,
                     )
@@ -494,9 +479,9 @@ def main() -> None:
         with open(tmp_cache, "w", encoding="utf-8") as cfh:
             json.dump({"resume_fp": resume_fp, "n_items": len(cache_entries), "items": cache_entries}, cfh)
         os.replace(tmp_cache, a.old_logp_cache)
-        print(f"[rl:{a.algo}] Saved BF16 old_logp cache ({len(cache_entries)} items) -> {a.old_logp_cache}", flush=True)
+        print(f"[rl:oapl] Saved BF16 old_logp cache ({len(cache_entries)} items) -> {a.old_logp_cache}", flush=True)
 
-    # Step 1b: Fail-fast step-0 train-vs-eval logp parity check (guards GSPO tight eps_low/eps_high against forward drift)
+    # Step 1b: Fail-fast step-0 train-vs-eval logp parity check
     probe_item = groups[0]["items"][0]
     model.train(True)
     with torch.enable_grad():
@@ -506,27 +491,22 @@ def main() -> None:
         avg_diff = abs(float(p_avg.detach().item()) - probe_item["old_avg_lp"])
         sum_diff = abs(float(p_sum.detach().item()) - probe_item["old_sum_lp"])
         del p_sum, p_avg
-    print(f"[rl:{a.algo}] step0_logp_parity: |train - old| avg={avg_diff:.6f} sum={sum_diff:.6f}", flush=True)
+    print(f"[rl:oapl] step0_logp_parity: |train - old| avg={avg_diff:.6f} sum={sum_diff:.6f}", flush=True)
     if a.parity_tol > 0.0 and avg_diff > a.parity_tol:
         sys.exit(
-            f"[rl:{a.algo}] FATAL step0_logp_parity mismatch: |train - old| avg={avg_diff:.6f} > tol={a.parity_tol}"
+            f"[rl:oapl] FATAL step0_logp_parity mismatch: |train - old| avg={avg_diff:.6f} > tol={a.parity_tol}"
         )
     gc.collect()
     torch.cuda.empty_cache()
 
     # Step 2: Optimizer & cosine LR schedule
-    base_named = [(n, p) for n, p in model.named_parameters() if p.requires_grad and id(p) not in rtr_set]
-    base_params = [p for _, p in base_named]
-    params = base_params + list(router_params)
-    param_groups = [{"params": base_params, "param_names": [n for n, _ in base_named], "lr": a.lr}]
-    if router_params:
-        param_groups.append(
-            {"params": list(router_params), "param_names": [f"router_lora.{i}" for i in range(len(router_params))], "lr": a.lr * 0.25}
-        )
+    base_named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    params = [p for _, p in base_named]
+    param_groups = [{"params": params, "param_names": [n for n, _ in base_named], "lr": a.lr}]
     has_bf16 = any(p.dtype == torch.bfloat16 for p in params)
     if a.optimizer == "adamw_bf16" or (a.optimizer == "auto" and has_bf16):
         opt = AdamWBF16(param_groups, lr=a.lr, betas=(0.9, 0.95), weight_decay=0.0)
-        print(f"[rl:{a.algo}] optimizer: {opt.describe()}", flush=True)
+        print(f"[rl:oapl] optimizer: {opt.describe()}", flush=True)
     else:
         opt = torch.optim.AdamW(
             [{"params": g["params"], "lr": g["lr"]} for g in param_groups], a.lr, betas=(0.9, 0.95), weight_decay=0.0, fused=True
@@ -546,7 +526,7 @@ def main() -> None:
     step = 0
     t0 = time.time()
     step_t0 = time.time()
-    acc = {"loss": 0.0, "kl": 0.0, "ent": 0.0, "ratio": 0.0, "clipped": 0.0, "delta": 0.0, "n": 0, "tok": 0}
+    acc = {"loss": 0.0, "kl": 0.0, "ent": 0.0, "ratio": 0.0, "delta": 0.0, "n": 0, "tok": 0}
     done = False
     while not done:
         order = list(range(len(groups)))
@@ -566,41 +546,28 @@ def main() -> None:
                         )
                         old_s = s_lp.new_tensor(item["old_sum_lp"])
                         old_a = a_lp.new_tensor(item["old_avg_lp"])
-                        if a.algo == "gspo":
-                            loss, m = gspo_item_loss(
-                                a_lp,
-                                old_a,
-                                item["adv"],
-                                m_ent,
-                                eps_low=a.eps_low,
-                                eps_high=a.eps_high,
-                                kl_beta=a.kl_beta,
-                                entropy_coef=a.entropy_coef,
-                            )
-                        else:
-                            loss, m = oapl_item_loss(
-                                s_lp,
-                                old_s,
-                                a_lp,
-                                old_a,
-                                item["adv"],
-                                m_ent,
-                                beta2=a.beta2,
-                                entropy_coef=a.entropy_coef,
-                                length_norm=a.oapl_length_norm,
-                            )
+                        loss, m = oapl_item_loss(
+                            s_lp,
+                            old_s,
+                            a_lp,
+                            old_a,
+                            item["adv"],
+                            m_ent,
+                            beta2=a.beta2,
+                            entropy_coef=a.entropy_coef,
+                            length_norm=a.oapl_length_norm,
+                        )
                         (loss * g_scale).backward()
                         acc["loss"] += m["loss"]
                         acc["kl"] += m["kl"]
                         acc["ent"] += m["ent"]
                         acc["ratio"] += m["ratio"]
-                        acc["clipped"] += m["clipped"]
                         acc["delta"] += m["delta_abs"]
                         acc["n"] += 1
                         acc["tok"] += len(item["ids"])
                         valid_items += 1
                     except torch.cuda.OutOfMemoryError:
-                        print(f"[rl:{a.algo}] OOM on group {g['id']}, rolling back item grad", flush=True)
+                        print(f"[rl:oapl] OOM on group {g['id']}, rolling back item grad", flush=True)
                         for prm, g_old in zip(params, grad_snap, strict=True):
                             prm.grad = g_old
                         gc.collect()
@@ -623,14 +590,13 @@ def main() -> None:
                 n = max(1, acc["n"])
                 dt = max(1e-3, time.time() - step_t0)
                 rec = {
-                    "algo": a.algo,
+                    "algo": "oapl",
                     "step": step,
                     "of": total_steps,
                     "loss": round(acc["loss"] / n, 5),
                     "kl": round(acc["kl"] / n, 5),
                     "ent": round(acc["ent"] / n, 4),
                     "ratio": round(acc["ratio"] / n, 5),
-                    "clip_frac": round(acc["clipped"] / n, 4),
                     "delta_abs": round(acc["delta"] / n, 5),
                     "gnorm": round(grad_norm, 3),
                     "lr": sched.get_last_lr()[0],
@@ -641,12 +607,11 @@ def main() -> None:
                 print(json.dumps(rec), flush=True)
                 with open(log_path, "a", encoding="utf-8") as lfh:
                     lfh.write(json.dumps(rec) + "\n")
-                acc = {"loss": 0.0, "kl": 0.0, "ent": 0.0, "ratio": 0.0, "clipped": 0.0, "delta": 0.0, "n": 0, "tok": 0}
+                acc = {"loss": 0.0, "kl": 0.0, "ent": 0.0, "ratio": 0.0, "delta": 0.0, "n": 0, "tok": 0}
                 step_t0 = time.time()
             if step % a.save_every == 0 or step == total_steps:
                 save_dir = os.path.join(a.out, "final" if step == total_steps else f"step-{step}")
                 model.save_pretrained(save_dir)
-                save_router_lora(inner, save_dir)
             if step >= total_steps:
                 done = True
                 break
@@ -656,7 +621,7 @@ def main() -> None:
         model.eval()
         for vp in [p.strip() for p in a.eval_vals.split(",") if p.strip()]:
             if os.path.isfile(vp):
-                print(f"[rl:{a.algo}] === BF16 val: {os.path.basename(vp)} ===", flush=True)
+                print(f"[rl:oapl] === BF16 val: {os.path.basename(vp)} ===", flush=True)
                 eval_ns = argparse.Namespace(
                     eval_only=True,
                     resume=a.resume,

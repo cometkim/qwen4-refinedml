@@ -344,7 +344,7 @@ def test_script_ban_cone_convergence_n_eng_and_qat_guard() -> None:
 def test_evaluate_eval_only_with_resume_runs_without_nameerror(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Regression guard for peer-review v2 P0: evaluate() must import disable_router_lora cleanly, tolerate blank lines,
+    """Regression guard: evaluate() must run cleanly with resume set, tolerate blank lines,
     and print both val loss and ref_kl when eval_only=True and resume is set."""
     import contextlib
     import json

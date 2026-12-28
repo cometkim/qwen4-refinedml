@@ -1969,3 +1969,100 @@ cmd = "echo ok"
     assert state_fail.slots[0].status == "failed"
 
 
+def test_mopd_and_oapl_dashboard_parsing_tui_and_pipeline_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify dashboard natively parses MOPD (dom_gap t1/t2/t3, rev_kl, tok_s) and OAPL (delta_abs, kl, ent),
+    renders distinct TUI views, and tracks `runs/pipeline/<base>/` rollout & adapter milestones."""
+    from refinedml.dashboard import detect_mopd_pipeline
+
+    mopd_lines = [
+        '{"algo": "mopd", "step": 4, "of": 80, "loss": 0.241, "rev_kl": 0.042, "abs_gap": 0.285, "dom_gap": {"t1": 0.39, "t2": 0.21, "t3": 0.01}, "ent": 0.62, "gnorm": 0.85, "lr": 1e-5, "tok_s": 512.0, "min": 2.0, "peak_gib": 71.2}',
+        '{"algo": "mopd", "step": 8, "of": 80, "loss": 0.132, "rev_kl": 0.025, "abs_gap": 0.140, "dom_gap": {"t1": 0.18, "t2": 0.11, "t3": 0.01}, "ent": 0.60, "gnorm": 0.55, "lr": 9e-6, "tok_s": 530.0, "min": 4.0, "peak_gib": 71.4}',
+    ]
+    m_pts = parse_train_series_lines(mopd_lines)
+    assert len(m_pts) == 2 and m_pts[-1]["algo"] == "mopd"
+    assert m_pts[-1]["dom_t1"] == pytest.approx(0.18) and m_pts[-1]["dom_t2"] == pytest.approx(0.11)
+    assert m_pts[-1]["tok_per_s"] == pytest.approx(530.0)
+
+    m_live = parse_train_log_line("demo_mopd_r1", mopd_lines[-1])
+    assert m_live["active_train_step"] == 8 and m_live["active_train_total"] == 80
+    assert m_live["active_train_tok_s"] == pytest.approx(530.0)
+    assert m_live["active_train_kl"] == pytest.approx(0.140)
+
+    oapl_lines = [
+        '{"algo": "oapl", "step": 2, "of": 40, "loss": 0.195, "kl": 0.0002, "ent": 0.45, "ratio": 0.996, "delta_abs": 0.012, "gnorm": 0.52, "lr": 1e-5, "tok_s": 560.0, "min": 2.5, "peak_gib": 70.4}',
+    ]
+    o_pts = parse_train_series_lines(oapl_lines)
+    assert len(o_pts) == 1 and o_pts[0]["algo"] == "oapl" and o_pts[0]["delta_abs"] == pytest.approx(0.012)
+
+    cfg = _make_dual_topology()
+    slots, ms = compute_schedule(cfg, optimize=True)
+    snap = {
+        "at_utc": "2026-12-28T00:00:00Z",
+        "local_time": "2026-12-28 10:30:00",
+        "topology": cfg.topology.model_dump(),
+        "nodes_cfg": [n.model_dump() for n in cfg.nodes],
+        "telemetries": [],
+        "energy": {
+            "live_cluster_w": 80.0,
+            "avg_power_w": 75.0,
+            "peak_power_w": 110.0,
+            "total_wh": 100.0,
+            "total_kwh": 0.1,
+            "today_wh": 100.0,
+            "session_wh": 10.0,
+            "sample_count": 5,
+            "metered_hours": 0.5,
+            "by_node_wh": {},
+            "by_node_live_w": {},
+            "by_run_wh": {},
+            "inferred_active_wh": 0.0,
+            "kwh_rate": 0.0,
+            "currency": "KRW",
+            "meter_pid": None,
+            "meter_active": False,
+        },
+        "power_series": [],
+        "train_metrics": {"run_name": "demo_mopd_r1", "node_id": "node_big", "state": "running", "points": m_pts, "eval": {}},
+        "schedule": {
+            "saved": False,
+            "run_name": "demo_mopd_r1",
+            "status": "running",
+            "makespan_min": ms,
+            "node_speed_scale": {"node_big": 1.0},
+            "slots": [s.model_dump() for s in slots],
+            "rebalance_events": [],
+        },
+        "audit": {"saved_min": 0.0, "findings": []},
+        "history": [],
+    }
+    tui_mopd = render_tui_snapshot(snap, view="train", term_cols=110)
+    assert "MOPD los" in tui_mopd and "T1 FKL" in tui_mopd and "T2 FKL" in tui_mopd and "Dist JSD" in tui_mopd
+
+    snap["train_metrics"] = {"run_name": "demo_oapl", "node_id": "node_big", "state": "running", "points": o_pts, "eval": {}}
+    tui_oapl = render_tui_snapshot(snap, view="train", term_cols=110)
+    assert "OAPL los" in tui_oapl and "|d logp|" in tui_oapl and "KL (k3)" in tui_oapl
+
+    # Pipeline artifact detection strips stage suffix `_mopd_r1` -> finds `runs/pipeline/demo/`
+    monkeypatch.setattr("refinedml.dashboard.resolve_path", lambda rel: tmp_path / rel)
+    pdir = tmp_path / "runs" / "pipeline" / "demo"
+    pdir.mkdir(parents=True)
+    (pdir / "prompts_mopd.jsonl").write_text('{"id":"1"}\n{"id":"2"}\n', encoding="utf-8")
+    (pdir / "rollouts_mopd_r1.jsonl").write_text('{"id":"1"}\n', encoding="utf-8")
+    (pdir / "prompts_oapl.jsonl").write_text('{"id":"o1"}\n', encoding="utf-8")
+    (pdir / "rollouts_oapl.jsonl").write_text(
+        '{"id":"o1","rollouts":[{"reward":1.0},{"reward":-0.5}]}\n', encoding="utf-8"
+    )
+    t1_ad = tmp_path / "runs" / "train" / "demo_t1" / "final"
+    t1_ad.mkdir(parents=True)
+    (t1_ad / "adapter_model.safetensors").write_bytes(b"ok")
+
+    pinfo = detect_mopd_pipeline("demo_mopd_r1")
+    assert pinfo["pipeline_run"] == "demo"
+    assert pinfo["t1_done"] is True and pinfo["t2_done"] is False
+    assert pinfo["prompts_mopd"] == 2 and pinfo["rollouts_mopd_r1"] == 1
+    assert pinfo["rollouts_oapl"] == 1 and pinfo["oapl_contrast"] == 1
+
+
+

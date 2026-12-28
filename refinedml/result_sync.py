@@ -583,3 +583,84 @@ def push_tag_inputs_to_remote(
             say(f"[sync-inputs] -> {node_id}: synced runs/ibench/meme/pred.{nd}.jsonl")
 
     return {"node_id": node_id, "tag": tag, "rows_pushed": rows_pushed, "files_pushed": files_pushed}
+
+
+def sync_pipeline_artifacts(
+    cfg: Any,
+    *,
+    run_name: str,
+    node_id: str,
+    direction: str = "push",
+    dry_run: bool = False,
+    emit: Any = None,
+) -> dict[str, Any]:
+    """Sync `runs/pipeline/<run_name>/*.jsonl` (MOPD/OAPL prompts & rollouts) between controller and an SSH node.
+
+    Enables seamless multi-node pipelining where a fast inference GPU generates on-policy rollouts
+    and a high-memory training GPU consumes them for Stage-2 MOPD or Stage-3 OAPL without manual `scp`.
+    """
+    say = emit or (lambda msg: print(msg, flush=True))
+    if direction not in ("push", "pull"):
+        raise ValueError(f"sync_pipeline_artifacts: invalid direction {direction!r}")
+    node = next((n for n in cfg.nodes if n.id == node_id and getattr(n, "enabled", False)), None)
+    if node is None:
+        return {"node_id": node_id, "direction": direction, "files": []}
+    mode, host, _ = resolve_node_transport(node)
+    if mode != "ssh" or not host:
+        return {"node_id": node_id, "direction": direction, "files": []}
+
+    ssh_bin = resolve_ssh_bin()
+    scp_bin = resolve_scp_bin()
+    local_dir = Path(resolve_path("runs")) / "pipeline" / run_name
+    manifest = _manifest_for_node(node, host, "", run_name, ssh_bin)
+    remote_dir = f"{manifest['runs_dir']}/pipeline/{run_name}".replace("//", "/")
+    synced: list[str] = []
+
+    if direction == "push":
+        if not local_dir.is_dir():
+            return {"node_id": node_id, "direction": direction, "files": []}
+        files = sorted(p for p in local_dir.glob("*.jsonl") if p.is_file())
+        if not files:
+            return {"node_id": node_id, "direction": direction, "files": []}
+        if not dry_run:
+            _ssh_capture(ssh_bin, host, f"import os; os.makedirs({json.dumps(remote_dir)}, exist_ok=True)", timeout_s=30)
+        for fp in files:
+            synced.append(fp.name)
+            if dry_run:
+                say(f"[sync-pipeline] DRY-RUN push -> {node_id}: runs/pipeline/{run_name}/{fp.name}")
+                continue
+            rc = run_capture(
+                [scp_bin, "-q", "-o", "BatchMode=yes", str(fp), f"{host}:{remote_dir}/{fp.name}"],
+                timeout_s=300,
+            ).returncode
+            if rc != 0:
+                raise RuntimeError(f"sync-pipeline: scp push failed ({rc}) for {fp.name} -> {host}")
+        if not dry_run and synced:
+            say(f"[sync-pipeline] -> {node_id}: pushed {len(synced)} file(s) ({', '.join(synced)})")
+    else:
+        list_sc = (
+            f"import glob, json, os; d = {json.dumps(remote_dir)}; "
+            "print(json.dumps(sorted(os.path.basename(p) for p in glob.glob(os.path.join(d, '*.jsonl')) if os.path.isfile(p))))"
+        )
+        out = _ssh_capture(ssh_bin, host, list_sc, timeout_s=60)
+        names = json.loads(out.strip().splitlines()[-1]) if out.strip() else []
+        if not names:
+            return {"node_id": node_id, "direction": direction, "files": []}
+        local_dir.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            synced.append(name)
+            if dry_run:
+                say(f"[sync-pipeline] DRY-RUN pull <- {node_id}: runs/pipeline/{run_name}/{name}")
+                continue
+            dest = local_dir / name
+            tmp = dest.with_name(dest.name + ".sync-part")
+            rc = run_capture(
+                [scp_bin, "-q", "-o", "BatchMode=yes", f"{host}:{remote_dir}/{name}", str(tmp)],
+                timeout_s=300,
+            ).returncode
+            if rc != 0 or not tmp.is_file():
+                raise RuntimeError(f"sync-pipeline: scp pull failed ({rc}) for {name} <- {host}")
+            os.replace(tmp, dest)
+        if not dry_run and synced:
+            say(f"[sync-pipeline] <- {node_id}: pulled {len(synced)} file(s) ({', '.join(synced)})")
+    return {"node_id": node_id, "direction": direction, "files": synced}

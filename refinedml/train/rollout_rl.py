@@ -1,10 +1,10 @@
 """rollout_rl.py --prompts PROMPTS.jsonl --out ROLLOUTS.jsonl --api http://127.0.0.1:8096/v1 [options]
 
-Concurrent rollout sampler & deterministic verifiable scorer for Stage 2 RL (GSPO / OAPL).
+Concurrent rollout sampler & deterministic verifiable scorer for Stage 2/3 MOPD & OAPL.
 
 Generates `G` candidate responses per prompt from a running OpenAI-compatible inference server (e.g. Basalt
-serving the current Stage-1 / round-k student checkpoint), scores every rollout via `rl_rewards.score_rollout`,
-and writes group-structured JSONL consumed directly by `train_rl.py --algo gspo|oapl`.
+serving the current stock or fused student checkpoint), scores every rollout via `rl_rewards.score_rollout`,
+and writes group-structured JSONL consumed directly by `train_mopd.py` or `train_rl.py` (OAPL).
 
 Resumable: existing completed prompt IDs in `--out` are preserved and skipped on restart.
 """

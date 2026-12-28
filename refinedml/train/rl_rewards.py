@@ -726,3 +726,125 @@ def build_r6_mopd_prompts(
         for p in prompts:
             fh.write(json.dumps(p, ensure_ascii=False) + "\n")
     return prompts
+
+
+build_mopd_prompts = build_r6_mopd_prompts
+
+
+def build_oapl_prompts(
+    t1_dir: Path,
+    t2_dir: Path,
+    r5_dir: Path,
+    out_path: Path,
+    *,
+    n_trans: int = 100,
+    n_long: int = 36,
+    n_translit: int = 48,
+    n_ja: int = 64,
+    n_batch: int = 24,
+    n_preserve: int = 48,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Build balanced 6-slice contamination-free prompt set for Stage-3 Reinforced-Verifier OAPL."""
+    rng = random.Random(seed)
+    prompts: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _add(
+        row: dict[str, Any],
+        *,
+        slice_name: str,
+        effort: str,
+        max_tokens: int,
+        batch_tool_turn: bool = False,
+    ) -> None:
+        rid = str(row["id"])
+        if rid in seen_ids:
+            return
+        expect_tc = False
+        if batch_tool_turn:
+            pt, ref, expect_tc = _extract_prompt_and_ref_for_batch(row)
+        else:
+            pt, ref = _extract_prompt_and_ref(row)
+        if not pt:
+            return
+        seen_ids.add(rid)
+        rec: dict[str, Any] = {
+            "id": f"oapl-{slice_name}-{rid}",
+            "source_id": rid,
+            "slice": slice_name,
+            "lang": row.get("lang"),
+            "effort": effort,
+            "tools": row.get("tools", False),
+            "presence_penalty": 0.0,
+            "max_tokens": max_tokens,
+            "prompt_turns": pt,
+            "reference": ref,
+        }
+        if expect_tc:
+            rec["expect_tool_call"] = True
+        prompts.append(rec)
+
+    # 1. Multilingual high-effort translations (non-EN targets)
+    core_rows = (
+        _load_jsonl(t1_dir / "core_translation" / "05_r5_curated_core_off.jsonl")
+        + _load_jsonl(t1_dir / "core_translation" / "05_r5_starved_core_high.jsonl")
+        + _load_jsonl(t1_dir / "euro6_multilingual" / "05_r5_starved_euro6_high.jsonl")
+    )
+    non_en = {str(r.get("lang")) for r in core_rows if r.get("lang") and r.get("lang") != "en"}
+    for r in _stratified_sample_by_lang(core_rows, n_trans, rng, preferred_langs=non_en):
+        _add(r, slice_name="trans_high", effort="high", max_tokens=2048)
+
+    # 2. Long-document 22-lang translations
+    ldoc_rows = _load_jsonl(t2_dir / "core_translation" / "06_t2_ldoc_train.jsonl")
+    for r in _stratified_sample_by_lang(ldoc_rows, n_long, rng):
+        _add(r, slice_name="trans_long", effort=str(r.get("effort") or "high"), max_tokens=4096)
+
+    # 3. Transliteration & SFX (half high, half off)
+    tr_hi = _load_jsonl(t1_dir / "transliteration_sfx" / "06_t1_translit_high.jsonl")
+    tr_off = _load_jsonl(t1_dir / "transliteration_sfx" / "06_t1_translit_off.jsonl") + _load_jsonl(
+        t1_dir / "transliteration_sfx" / "06_t1_translit_extra_off.jsonl"
+    )
+    for r in _stratified_sample_by_lang(tr_hi, n_translit // 2, rng):
+        _add(r, slice_name="translit", effort="high", max_tokens=1536)
+    for r in _stratified_sample_by_lang(tr_off, n_translit - n_translit // 2, rng):
+        _add(r, slice_name="translit", effort="off", max_tokens=1024)
+
+    # 4. Japanese pp=0 conversational anti-loop & script purity
+    ja_rows = _load_jsonl(t1_dir / "core_translation" / "05_r5_ja_clean_conv.jsonl")
+    rng.shuffle(ja_rows)
+    for r in ja_rows[:n_ja]:
+        _add(r, slice_name="ja_conv_pp0", effort="off", max_tokens=1536)
+
+    # 5. Structured batch localization targeting real Write/Edit tool turns
+    batch_rows = _load_jsonl(t2_dir / "tool_calling_batch" / "06_t2_batch_curated.jsonl")
+    rng.shuffle(batch_rows)
+    for r in batch_rows[:n_batch]:
+        _add(r, slice_name="batch", effort=str(r.get("effort") or "high"), max_tokens=4096, batch_tool_turn=True)
+
+    # 6. General & agentic preservation anchors (4096 max_tokens so xhigh/high reasoning never truncates)
+    gen_rows = [
+        r
+        for r in _load_jsonl(r5_dir / "capability_anchors" / "05_r5_preserve_general_kl.jsonl")
+        if r.get("effort") in ("high", "xhigh")
+    ]
+    ag_rows = [
+        r
+        for r in _load_jsonl(r5_dir / "tool_calling_batch" / "05_r5_preserve_agentic_kl.jsonl")
+        if len(json.dumps(r.get("turns") or [], ensure_ascii=False)) < 16000
+    ]
+    rng.shuffle(gen_rows)
+    rng.shuffle(ag_rows)
+    n_ag = min(len(ag_rows), n_preserve // 2)
+    n_gen = n_preserve - n_ag
+    for r in gen_rows[:n_gen]:
+        _add(r, slice_name="preserve", effort=str(r.get("effort") or "high"), max_tokens=4096)
+    for r in ag_rows[:n_ag]:
+        _add(r, slice_name="preserve", effort=str(r.get("effort") or "high"), max_tokens=4096)
+
+    rng.shuffle(prompts)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8", newline="\n") as fh:
+        for p in prompts:
+            fh.write(json.dumps(p, ensure_ascii=False) + "\n")
+    return prompts

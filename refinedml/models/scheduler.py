@@ -35,8 +35,8 @@ BUILTIN_NODE_TYPES: dict[str, dict[str, Any]] = {
         "compute_speed": 1.0,
         "memory_path_speed": 1.0,
         "capabilities": [
-            "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long",
-            "agentic", "long-ctx", "basalt-long", "strata-q8", "teacher", "metricx", "cpu",
+            "train", "mopd", "oapl", "rollout", "merge", "eval-short", "eval-medium", "eval-long",
+            "agentic", "long-ctx", "basalt-long", "teacher", "metricx", "cpu",
         ],
         "vars": {
             "vram_reserve_mib": "4096",
@@ -54,7 +54,7 @@ BUILTIN_NODE_TYPES: dict[str, dict[str, Any]] = {
         "tdp_w": 575.0,
         "compute_speed": 4.20,
         "memory_path_speed": 3.80,
-        "capabilities": ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu"],
+        "capabilities": ["rollout", "eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu"],
         "vars": {
             "vram_reserve_mib": "512",
             "max_running": "12",
@@ -71,7 +71,7 @@ BUILTIN_NODE_TYPES: dict[str, dict[str, Any]] = {
         "tdp_w": 175.0,
         "compute_speed": 2.40,
         "memory_path_speed": 1.90,
-        "capabilities": ["eval-short", "eval-medium", "agentic", "merge", "cpu"],
+        "capabilities": ["rollout", "eval-short", "eval-medium", "agentic", "merge", "cpu"],
         "vars": {
             "vram_reserve_mib": "512",
             "max_running": "6",
@@ -88,7 +88,7 @@ BUILTIN_NODE_TYPES: dict[str, dict[str, Any]] = {
         "tdp_w": 175.0,
         "compute_speed": 1.60,
         "memory_path_speed": 1.25,
-        "capabilities": ["eval-short", "eval-medium", "agentic", "merge", "cpu"],
+        "capabilities": ["rollout", "eval-short", "eval-medium", "agentic", "merge", "cpu"],
         "vars": {
             "vram_reserve_mib": "512",
             "max_running": "6",
@@ -105,7 +105,7 @@ BUILTIN_NODE_TYPES: dict[str, dict[str, Any]] = {
         "compute_speed": 4.80,
         "memory_path_speed": 4.20,
         "capabilities": [
-            "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long",
+            "train", "mopd", "oapl", "rollout", "merge", "eval-short", "eval-medium", "eval-long",
             "agentic", "long-ctx", "basalt-long", "teacher", "metricx", "cpu",
         ],
         "vars": {
@@ -124,7 +124,7 @@ BUILTIN_NODE_TYPES: dict[str, dict[str, Any]] = {
         "compute_speed": 5.50,
         "memory_path_speed": 5.20,
         "capabilities": [
-            "train", "dpo", "merge", "eval-short", "eval-medium", "eval-long",
+            "train", "mopd", "oapl", "rollout", "merge", "eval-short", "eval-medium", "eval-long",
             "agentic", "long-ctx", "basalt-long", "teacher", "metricx", "cpu",
         ],
         "vars": {

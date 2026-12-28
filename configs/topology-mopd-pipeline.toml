@@ -1,0 +1,279 @@
+# Hardware-Agnostic Automated 3-Stage MOPD + Reinforced-OAPL Multi-Node Pipeline DAG
+#
+# End-to-end orchestration across any heterogeneous GPU cluster (e.g. 128 GB UMA training node + 32 GB fast rollout/eval GPU):
+#   Stage 1: Specialist Teachers T1 (short/translit) & T2 (long-doc/batch) with parallel fast screening
+#   Stage 2: 3-Teacher Dense Top-32 FKL/JSD MOPD (T1 + T2 + T3=stock) — Round 1 (`svd_teachers` init) -> Round 2 on-policy refresh
+#   Stage 3: Reinforced-Verifier OAPL (6-slice + wrapper-stripped MetricX-24 QE) -> Agentic Guardrail -> Fast Final Scorecard
+#
+# Launch full automated pipeline:
+#   uv run refinedml-schedule run --topology configs/topology-mopd-pipeline.toml --run-name r7 --tag r7o0
+# Resume or skip already-trained specialists cleanly:
+#   uv run refinedml-schedule run --topology configs/topology-mopd-pipeline.toml --run-name r7 --tag r7o0 --skip-tasks data-t1,train-t1,eval-t1-fast
+
+[topology]
+name = "mopd-oapl-pipeline"
+mode = "multi-node-dag"
+description = "Automated 3-Stage Specialist SFT -> Dense Top-32 MOPD (R1/R2) -> Reinforced-Verifier OAPL multi-node DAG"
+max_hours = 10.0
+rebalance_drift_pct = 0.15
+rebalance_min_delta_min = 2.0
+
+[vars]
+t1_data_dir = "data_r6/t1_short_translit"
+t2_data_dir = "data_r6/t2_long_doc"
+preserve_dir = "data_r5"
+t1_config = "configs/train-t1-short.toml"
+t2_config = "configs/train-t2-long.toml"
+mopd_ratios = "t1:0.42,t2:0.33,t3:0.25"
+mopd_r1_steps = "80"
+mopd_r2_steps = "60"
+mopd_lr = "1e-5"
+oapl_lr = "1e-5"
+oapl_beta1 = "0.7"
+oapl_beta2 = "1.2"
+rollout_workers = "12"
+ensure_stock = "uv run --extra merge python engines/basalt/prepare_eval.py --tag stock --suffix -{node_id} --ctx 32768 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {max_running} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log}"
+ensure_lora_base = "uv run --extra merge python engines/basalt/prepare_eval.py --suffix -{node_id} --ctx 32768 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {max_running} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
+
+# ---------------- Logical GPU Workers ----------------
+
+[[nodes]]
+id = "train_node"
+node_type = "uma-128g"
+label = "Primary 128 GB UMA Training & Long-Ctx Node"
+transport = "auto"
+match_gpu = "GB10"
+ssh_host_env = "SPARK_SSH_HOST"
+remote_workdir = "~/Workspace/src/github.com/cometkim/qwen4-refinedml"
+gpu_index = 0
+enabled = true
+optional = false
+capabilities = [
+    "train", "mopd", "oapl", "rollout", "merge", "eval-short", "eval-medium", "eval-long",
+    "agentic", "long-ctx", "basalt-long", "teacher", "cpu",
+]
+
+[[nodes]]
+id = "eval_node"
+node_type = "blackwell-32g"
+label = "Fast 32 GB Rollout & Evaluation GPU"
+transport = "auto"
+match_gpu = "RTX 5090"
+ssh_host_env = "RTX5090_SSH_HOST"
+gpu_index = 1
+enabled = true
+optional = true
+capabilities = ["rollout", "eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu"]
+[nodes.vars]
+sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
+
+# ---------------- Stage 1: Specialist Teachers (T1 Short/Translit & T2 Long-Doc/Batch) ----------------
+
+[[tasks]]
+id = "data-t1"
+name = "Verify & Assemble Specialist T1 Corpus"
+role = "data"
+workload = "io_cpu"
+work_units = 0.5
+requires = ["train"]
+movable = false
+priority = 100
+cmd = "uv run refinedml-data verify --data-dir {t1_data_dir} --eval-dir data/eval_suites --strict && uv run refinedml-data assemble --data-dir {t1_data_dir} --mode full --out runs/assembled/train-{run_name}_t1.jsonl"
+
+[[tasks]]
+id = "train-t1"
+name = "Stage 1 SFT: Specialist T1 ({run_name}_t1)"
+role = "train"
+workload = "train"
+work_units = 65.0
+depends_on = ["data-t1"]
+requires = ["train"]
+movable = false
+priority = 100
+cmd = "uv run refinedml-train sft --config {t1_config} --train runs/assembled/train-{run_name}_t1.jsonl --run-name {run_name}_t1"
+
+[[tasks]]
+id = "eval-t1-fast"
+name = "Specialist T1 Fast Screen (t1-fast + MetricX)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 15.0
+depends_on = ["train-t1"]
+requires = ["eval-short", "metricx"]
+allow_fail = true
+priority = 85
+cmd = "{ensure_lora_base} --tag {tag}t1 --lora runs/train/{run_name}_t1/final && uv run --extra eval refinedml-eval --suites t1-fast --tag {tag}t1 --workers {student_workers} --student-api {student_api} && uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate refinedml-eval --score t1-fast --tags stock,{tag}t1"
+
+[[tasks]]
+id = "data-t2"
+name = "Verify & Assemble Specialist T2 Corpus"
+role = "data"
+workload = "io_cpu"
+work_units = 0.5
+requires = ["train"]
+movable = false
+priority = 98
+cmd = "uv run refinedml-data verify --data-dir {t2_data_dir} --eval-dir data/eval_suites --strict && uv run refinedml-data assemble --data-dir {t2_data_dir} --mode full --out runs/assembled/train-{run_name}_t2.jsonl"
+
+[[tasks]]
+id = "train-t2"
+name = "Stage 1 SFT: Specialist T2 ({run_name}_t2)"
+role = "train"
+workload = "train"
+work_units = 35.0
+depends_on = ["data-t2"]
+requires = ["train"]
+movable = false
+priority = 96
+cmd = "uv run refinedml-train sft --config {t2_config} --train runs/assembled/train-{run_name}_t2.jsonl --run-name {run_name}_t2"
+
+[[tasks]]
+id = "eval-t2-fast"
+name = "Specialist T2 Fast Screen (t2-fast + MetricX)"
+role = "eval"
+workload = "memory_heavy"
+work_units = 12.0
+depends_on = ["train-t2"]
+requires = ["eval-long", "metricx"]
+allow_fail = true
+priority = 82
+cmd = "{ensure_lora_base} --tag {tag}t2 --lora runs/train/{run_name}_t2/final && uv run --extra eval refinedml-eval --suites t2-fast --tag {tag}t2 --workers {student_workers} --student-api {student_api} && uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate refinedml-eval --score t2-fast --tags stock,{tag}t2"
+
+# ---------------- Stage 2: 3-Teacher Dense Top-32 MOPD (Round 1 -> Round 2 On-Policy Refresh) ----------------
+
+[[tasks]]
+id = "prompts-mopd"
+name = "Build 3-Domain MOPD Prompts (t1/t2/t3)"
+role = "prompts"
+workload = "io_cpu"
+work_units = 0.2
+requires = ["cpu"]
+priority = 99
+cmd = "uv run refinedml-train prompts --kind mopd --t1-dir {t1_data_dir} --t2-dir {t2_data_dir} --preserve-dir {preserve_dir} --out runs/pipeline/{run_name}/prompts_mopd.jsonl"
+
+[[tasks]]
+id = "rollout-mopd-r1"
+name = "MOPD R1 On-Policy Rollouts (stock)"
+role = "rollout"
+workload = "compute_heavy"
+work_units = 18.0
+depends_on = ["prompts-mopd"]
+requires = ["rollout"]
+priority = 97
+cmd = "{ensure_stock} && uv run --extra eval refinedml-train rollout --prompts runs/pipeline/{run_name}/prompts_mopd.jsonl --out runs/pipeline/{run_name}/rollouts_mopd_r1.jsonl --api {student_api} --group-size 2 --workers {rollout_workers} --seed 42 --reinforced"
+
+[[tasks]]
+id = "train-mopd-r1"
+name = "Stage 2 MOPD R1 (svd_teachers -> {run_name}_mopd_r1)"
+role = "mopd"
+workload = "train"
+work_units = 48.0
+depends_on = ["train-t1", "train-t2", "rollout-mopd-r1"]
+requires = ["mopd"]
+movable = false
+priority = 95
+cmd = "uv run refinedml-train mopd --run-name {run_name}_mopd_r1 --rollouts runs/pipeline/{run_name}/rollouts_mopd_r1.jsonl --teacher-t1 runs/train/{run_name}_t1/final --teacher-t2 runs/train/{run_name}_t2/final --init-mode svd_teachers --domain-ratios {mopd_ratios} --steps {mopd_r1_steps} --lr {mopd_lr} --teacher-cache runs/pipeline/{run_name}/teacher_topk32_r1.pt"
+
+[[tasks]]
+id = "rollout-mopd-r2"
+name = "MOPD R2 On-Policy Refresh Rollouts"
+role = "rollout"
+workload = "compute_heavy"
+work_units = 18.0
+depends_on = ["train-mopd-r1"]
+requires = ["rollout"]
+priority = 93
+cmd = "{ensure_lora_base} --tag {tag}m1 --lora runs/train/{run_name}_mopd_r1/final && uv run --extra eval refinedml-train rollout --prompts runs/pipeline/{run_name}/prompts_mopd.jsonl --out runs/pipeline/{run_name}/rollouts_mopd_r2.jsonl --api {student_api} --group-size 2 --workers {rollout_workers} --seed 1042 --reinforced"
+
+[[tasks]]
+id = "train-mopd-r2"
+name = "Stage 2 MOPD R2 ({run_name}_mopd_r2)"
+role = "mopd"
+workload = "train"
+work_units = 38.0
+depends_on = ["train-mopd-r1", "rollout-mopd-r2"]
+requires = ["mopd"]
+movable = false
+priority = 92
+cmd = "uv run refinedml-train mopd --run-name {run_name}_mopd_r2 --rollouts runs/pipeline/{run_name}/rollouts_mopd_r2.jsonl --teacher-t1 runs/train/{run_name}_t1/final --teacher-t2 runs/train/{run_name}_t2/final --init-adapter runs/train/{run_name}_mopd_r1/final --domain-ratios {mopd_ratios} --steps {mopd_r2_steps} --lr {mopd_lr} --teacher-cache runs/pipeline/{run_name}/teacher_topk32_r2.pt"
+
+[[tasks]]
+id = "eval-mopd-fast"
+name = "MOPD R2 Fast Screen (student-fast)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 22.0
+depends_on = ["train-mopd-r2"]
+requires = ["eval-short", "metricx"]
+allow_fail = true
+priority = 78
+cmd = "{ensure_lora_base} --tag {tag}m2 --lora runs/train/{run_name}_mopd_r2/final && uv run --extra eval refinedml-eval --suites student-fast --tag {tag}m2 --workers {student_workers} --student-api {student_api} && uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate refinedml-eval --score student-fast --tags stock,{tag}m2"
+
+# ---------------- Stage 3: Reinforced-Verifier OAPL + Guardrail + Final Fast Verification ----------------
+
+[[tasks]]
+id = "prompts-oapl"
+name = "Build 6-Slice OAPL Prompts"
+role = "prompts"
+workload = "io_cpu"
+work_units = 0.2
+requires = ["cpu"]
+priority = 90
+cmd = "uv run refinedml-train prompts --kind oapl --t1-dir {t1_data_dir} --t2-dir {t2_data_dir} --preserve-dir {preserve_dir} --out runs/pipeline/{run_name}/prompts_oapl.jsonl"
+
+[[tasks]]
+id = "rollout-oapl"
+name = "Stage 3 OAPL G=4 Rollouts + MetricX-24 QE"
+role = "rollout"
+workload = "compute_heavy"
+work_units = 26.0
+depends_on = ["train-mopd-r2", "prompts-oapl"]
+requires = ["rollout", "metricx"]
+priority = 89
+cmd = "{ensure_lora_base} --tag {tag}m2 --lora runs/train/{run_name}_mopd_r2/final && uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate --extra eval refinedml-train rollout --prompts runs/pipeline/{run_name}/prompts_oapl.jsonl --out runs/pipeline/{run_name}/rollouts_oapl.jsonl --api {student_api} --group-size 4 --workers {rollout_workers} --seed 2042 --reinforced --metricx"
+
+[[tasks]]
+id = "train-oapl"
+name = "Stage 3 Reinforced OAPL ({run_name}_oapl)"
+role = "oapl"
+workload = "train"
+work_units = 44.0
+depends_on = ["train-mopd-r2", "rollout-oapl"]
+requires = ["oapl"]
+movable = false
+priority = 88
+cmd = "uv run refinedml-train oapl --run-name {run_name}_oapl --rollouts runs/pipeline/{run_name}/rollouts_oapl.jsonl --resume runs/train/{run_name}_mopd_r2/final --lr {oapl_lr} --beta1 {oapl_beta1} --beta2 {oapl_beta2} --old-logp-cache runs/pipeline/{run_name}/old_logp_oapl.json"
+
+[[tasks]]
+id = "gate-agentic"
+name = "Final Non-Regression Agentic Guardrail (33)"
+role = "gate"
+workload = "compute_heavy"
+work_units = 10.0
+depends_on = ["train-oapl"]
+requires = ["agentic"]
+priority = 87
+cmd = "{ensure_lora_base} --tag {tag} --lora runs/train/{run_name}_oapl/final && uv run --extra eval refinedml-eval --suites agentic --tag {tag} --workers 4 --min-pass-rate 0.55 --student-api {student_api}"
+
+[[tasks]]
+id = "eval-student-fast"
+name = "Final Fast Student Screen (student-fast)"
+role = "eval"
+workload = "compute_heavy"
+work_units = 22.0
+depends_on = ["gate-agentic"]
+requires = ["eval-short"]
+priority = 86
+cmd = "{ensure_lora_base} --tag {tag} --lora runs/train/{run_name}_oapl/final && uv run --extra eval refinedml-eval --suites student-fast --tag {tag} --workers {student_workers} --student-api {student_api}"
+
+[[tasks]]
+id = "score-summary"
+name = "Unified Final Scorecard (MetricX + Fast Suite)"
+role = "score"
+workload = "io_cpu"
+work_units = 2.0
+depends_on = ["eval-student-fast"]
+requires = ["cpu", "metricx"]
+movable = false
+priority = 80
+cmd = "uv run refinedml-schedule sync-results --topology {topology} --tag {tag} --run-name {run_name}_oapl && uv run python engines/basalt/serve_basalt.py stop --pid-file {basalt_pid} && uv run --with torch --with transformers --with sentencepiece --with protobuf --with accelerate refinedml-eval --score student-fast --tags stock,{tag}"

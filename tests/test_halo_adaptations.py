@@ -1,4 +1,4 @@
-"""Unit tests for Blackwell SM120/SM121 AdamWBF16, TITO probes, pass@k filtering, and verifier hardening."""
+"""Unit tests for Blackwell SM120/SM121 AdamWBF16, TITO probes, and verifier hardening."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from pathlib import Path
 
 import torch
 
-from refinedml.data.difficulty_filter import bernoulli_variance, score_prompt_difficulty, unbiased_pass_at_k
 from refinedml.data.verifier_hardening import (
     audit_agentic_verifiers,
     audit_contamination,
@@ -18,7 +17,6 @@ from refinedml.data.verifier_hardening import (
 )
 from refinedml.eval.tito_probe import probe_chat_template
 from refinedml.train.adamw_bf16 import MULTI_TENSOR_LAUNCH_CAPABILITIES, AdamWBF16, clip_and_step
-from refinedml.train.router_lora import attach_router_lora
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -86,31 +84,6 @@ def test_adamw_bf16_mixed_dtype_and_deferred_clip() -> None:
     assert float(p_bf16.detach().float().mean()) < 0.1
 
 
-def test_router_lora_defaults_to_fp32_to_prevent_bf16_stall() -> None:
-    class _FakeGate(torch.nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.hidden_dim = 16
-            self.num_experts = 8
-            self.top_k = 2
-            self.norm_topk_prob = True
-            self.weight = torch.nn.Parameter(torch.zeros((8, 16), dtype=torch.bfloat16))
-
-        def forward(self, hs: torch.Tensor):
-            return hs, hs, hs
-
-    class _FakeInner:
-        def __init__(self) -> None:
-            gate = _FakeGate()
-            layer = type("L", (), {"mlp": type("M", (), {"gate": gate})()})()
-            self.model = type("Model", (), {"layers": [layer]})()
-
-    inner = _FakeInner()
-    params = attach_router_lora(inner, rank=4, alpha=4.0, layer_ids=[0])
-    assert len(params) == 2
-    assert all(p.dtype == torch.float32 for p in params)
-
-
 def test_tito_probe_detects_good_and_broken_templates() -> None:
     class _MockTok:
         def __init__(self, *, strip_tool_think: bool = False) -> None:
@@ -153,29 +126,6 @@ def test_tito_probe_detects_good_and_broken_templates() -> None:
     bad = probe_chat_template(_MockTok(strip_tool_think=True))
     assert not bad.ok
     assert not bad.tool_chain_keeps_think
-
-
-def test_passk_and_variance_difficulty_filter() -> None:
-    assert unbiased_pass_at_k(8, 0, 1) == 0.0
-    assert unbiased_pass_at_k(8, 8, 1) == 1.0
-    assert abs(unbiased_pass_at_k(8, 4, 1) - 0.5) < 1e-9
-    assert abs(unbiased_pass_at_k(8, 1, 8) - 1.0) < 1e-9
-    assert bernoulli_variance(0.5) == 0.25
-    assert bernoulli_variance(0.0) == 0.0
-    assert bernoulli_variance(1.0) == 0.0
-
-    # Multi-turn prompt with 6/8 passes exceeds multi-turn 4/8 cap, whereas 3/8 stays frontier
-    mt_prompt = {"id": "mt-1", "group": "tool", "expect_tool": "Bash", "prompt_turns": [{"role": "user", "content": "hi"}]}
-    above = score_prompt_difficulty(mt_prompt, [{"rule_ok": i < 6, "answer": "ok"} for i in range(8)])
-    assert above.bucket == "above_cap" and not above.keep_for_onpolicy
-
-    front = score_prompt_difficulty(mt_prompt, [{"rule_ok": i < 4, "answer": "ok"} for i in range(8)])
-    assert front.bucket == "frontier" and front.keep_for_onpolicy and front.recommended_repeats == 3
-
-    strag = score_prompt_difficulty(
-        mt_prompt, [{"rule_ok": i < 2, "completion_tokens": 26000} for i in range(4)], max_median_tokens=24000
-    )
-    assert strag.bucket == "straggler" and not strag.keep_for_onpolicy
 
 
 def test_verifier_hardening_and_guarded_persona_rewriting() -> None:

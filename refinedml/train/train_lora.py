@@ -1156,12 +1156,6 @@ def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of
         fail("%s/final is there already: another run's last checkpoint (give this run its own --out)" % a.out)
     if os.path.isfile(os.path.join(a.out, "log.jsonl")):
         caution("%s/log.jsonl is there already: an earlier run wrote there" % a.out)
-    if a.head_edit:
-        try:
-            A, B, s = head_edit(a.head_edit, a.head_scale)
-            print("the head edit: %s, A %s, B %s, at %.3f - in the model, frozen, while it trains" % (a.head_edit, tuple(A.shape), tuple(B.shape), s))
-        except Exception as ex:  # noqa: BLE001 - anything wrong there is a reason not to start
-            fail("the head edit (%s): %r" % (a.head_edit, ex))
     if a.script_ban > 0 or a.script_ban_answer > 0:
         eng_on = a.script_ban_english > 0 or a.script_ban_english_answer > 0
         try:
@@ -1179,12 +1173,11 @@ def dry_run(a, tok, data, kd_of, rows, long, unmatched, exempt_of=None, focus_of
                 print("  exempted (<tool_call> + fenced code): %d tokens across %d lines" % (sum(len(v) for v in exempt_of.values()), len(exempt_of)))
         except Exception as ex:  # noqa: BLE001
             fail("the script-ban loss: %r" % ex)
-    from refinedml.train.router_lora import parse_target_list
+    from refinedml.train.peft_targets import parse_target_list
 
     targets = parse_target_list(getattr(a, "targets", ""), TARGETS, no_lm_head=a.no_lm_head)
     scale_eff = float(a.alpha) / (float(a.rank) ** 0.5 if a.rslora else float(a.rank))
-    rtr_info = f" router_lora=r{a.router_lora_rank}/a{a.router_lora_alpha:g}(x{a.router_lr_mult:g})" if getattr(a, "router_lora_rank", 0) > 0 else ""
-    print("LoRA: r=%d alpha=%d rslora=%s (scale %.2f) targets=%s%s" % (a.rank, a.alpha, a.rslora, scale_eff, targets, rtr_info))
+    print("LoRA: r=%d alpha=%d rslora=%s (scale %.2f) targets=%s" % (a.rank, a.alpha, a.rslora, scale_eff, targets))
     if a.kl_anchor > 0:
         klo_set_dry = set(kl_only_rows or ())
         n_learn_tot = sum(sum(1 for x in lab if x >= 0) for j, (_, lab) in enumerate(data) if j not in klo_set_dry)
@@ -1260,11 +1253,6 @@ def main():
     ap.add_argument("--check-kd", action="store_true", help="on a few distillation lines: the model's own log p of its answer tokens read off the states the loss uses and off their neighbours, then go on")
     ap.add_argument("--resume", help="a saved adapter directory (RUNDIR/step-N) to go on from, with the optimizer and the schedule from the start")
     ap.add_argument("--check-head", action="store_true", help="the chunked head against the whole one on a few examples, then train")
-    ap.add_argument("--head-edit", help="a LoRA on the output head that was not trained (a directory with adapter_model.safetensors and adapter_config.json): "
-                                        "in the model, frozen, while it trains - the edit the round will be served under, so that what it learns stands with it")
-    ap.add_argument("--head-scale", type=float, default=1.0, help="that edit's strength on top of alpha / r")
-    ap.add_argument("--static-edit", default="", help="a JSON of static weight edits against loops (refinedml.train.static_edit; the file the served trunk is "
-                                                     "baked with): in the weights, frozen, while it trains - loop heads' readout columns and router rows scaled")
     ap.add_argument("--script-ban", type=float, default=0.0, help="the weight of the script-ban loss beside the cross-entropy: where a token of one script is to come, the "
                                                                  "probability of a token of a script that one never writes (the LoRA learns what the head edit overrides; no head edit then)")
     ap.add_argument("--script-ban-eps", type=float, default=1e-3, help="that probability is brought under this and no further")
@@ -1293,11 +1281,7 @@ def main():
                                                      "one expert's slab)")
     ap.add_argument("--checkpoint", action="store_true", help="start every pass with gradient checkpointing enabled (avoids wasted uncheckpointed OOM attempts)")
     ap.add_argument("--no-lm-head", action="store_true", help="freeze lm_head (exclude lm_head from LoRA targets)")
-    ap.add_argument("--targets", default="", help="comma-separated LoRA target suffixes or regexes (e.g. self_attn.o_proj,self_attn.q_proj,linear_attn.out_proj,shared_expert.gate_proj,shared_expert.up_proj,shared_expert.down_proj)")
-    ap.add_argument("--router-lora-rank", type=int, default=0, help="attach low-rank Router LoRA onto mlp.gate (Qwen4MoeTextTopKRouter); 0 disables")
-    ap.add_argument("--router-lora-alpha", type=float, default=4.0, help="alpha for mlp.gate Router LoRA")
-    ap.add_argument("--router-lora-layers", default="", help="optional layer range/list for Router LoRA (e.g. '12..39'; empty = all 40 layers)")
-    ap.add_argument("--router-lr-mult", type=float, default=0.25, help="LR multiplier for mlp.gate Router LoRA params relative to --lr")
+    ap.add_argument("--targets", default="", help="comma-separated LoRA target suffixes or regexes (e.g. self_attn.o_proj,shared_expert.gate_proj,shared_expert.up_proj,shared_expert.down_proj)")
     ap.add_argument("--rslora", action="store_true", help="enable rank-stabilized LoRA scaling (alpha / sqrt(r))")
     ap.add_argument("--exempt-tool-calls", action=argparse.BooleanOptionalAction, default=True,
                     help="exempt tokens inside <tool_call>...</tool_call> and fenced code blocks (```...```) from script-ban losses (default: True)")
@@ -1535,20 +1519,14 @@ def main():
         dry_run(a, tok, data, kd_of, kept, long, unmatched, exempt_of=exempt_of, focus_of=focus_of, exit_rows=exit_rows, dropped_by_group=dropped_by_group, kl_only_rows=kl_only_rows, think_of=think_of)
         return
 
-    from refinedml.train.router_lora import (
-        attach_router_lora,
+    from refinedml.train.peft_targets import (
         build_target_regex,
-        disable_router_lora,
         infer_peft_targets_from_adapter,
-        load_router_lora,
-        parse_layer_ids,
         parse_target_list,
-        save_router_lora,
     )
 
     inferred_targets: list[str] = []
     if a.eval_only and a.resume:
-        # Auto-match LoRA rank, alpha, rsLoRA, exact target modules, and router_lora from the checkpoint being evaluated.
         cfg_path = os.path.join(a.resume, "adapter_config.json")
         if os.path.isfile(cfg_path):
             rcfg = json.load(open(cfg_path, encoding="utf-8"))
@@ -1557,31 +1535,11 @@ def main():
             a.rslora = bool(rcfg.get("use_rslora", a.rslora))
             inferred_targets = infer_peft_targets_from_adapter(a.resume)
             a.no_lm_head = "lm_head" not in inferred_targets
-            print("eval-only auto-matched adapter config: r=%d alpha=%d rslora=%s targets=%s router_lora=%s" % (
-                a.rank, a.alpha, a.rslora, inferred_targets, bool(rcfg.get("router_lora"))), flush=True)
+            print("eval-only auto-matched adapter config: r=%d alpha=%d rslora=%s targets=%s" % (
+                a.rank, a.alpha, a.rslora, inferred_targets), flush=True)
 
     torch.cuda.set_per_process_memory_fraction(a.mem_cap, torch.cuda.current_device())
     model = load_int8(a.weights, a.device, a.experts, a.ngram)
-    if a.static_edit:
-        # the edit the checkpoint is trained, probed and served under, in the weights the loss reads; frozen - the
-        # round's LoRA learns on top of it, and the KL anchor holds to this edited model
-        from refinedml.train.static_edit import apply_static_edit, load_edit
-
-        edit = load_edit(a.static_edit)
-        print("the static edit %s: %d matrices scaled" % (a.static_edit, apply_static_edit(model, edit)), flush=True)
-    if a.head_edit:
-        # the edit the round will be served under, in the weight the loss reads: scale x B A on the output head, as
-        # merge_lora_gguf.py adds it to the served trunk (the round's own LoRA is added after it there: sums are free
-        # of order); frozen - the LoRA on the head that this round trains learns on top of it
-        A, B, s = head_edit(a.head_edit, a.head_scale)
-        with torch.no_grad():
-            W = model.lm_head.weight
-            delta = (s * (B.to(W.device, torch.float32) @ A.to(W.device, torch.float32))).to(W.dtype)
-            rms = float(delta.float().pow(2).mean().sqrt())
-            W.add_(delta)
-            del delta
-            base = float(W[:20000].float().pow(2).mean().sqrt())
-            print("the head edit on the output head: %.3f x B A added (delta rms %.5f against the weight's %.5f over its first rows)" % (s, rms, base), flush=True)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.enable_input_require_grads()
     targets = inferred_targets or parse_target_list(a.targets, TARGETS, no_lm_head=a.no_lm_head)
@@ -1589,12 +1547,11 @@ def main():
                                              use_rslora=a.rslora,
                                              target_modules=build_target_regex(targets)))
     inner_base = model.base_model.model
-    router_params = []
     if a.resume:
         from safetensors.torch import load_file
         saved = load_file(os.path.join(a.resume, "adapter_model.safetensors"))
         named = {k.replace(".default.", "."): p for k, p in model.named_parameters() if p.requires_grad}
-        loras = {k: v for k, v in saved.items() if k.replace(".default.", ".") in named}   # (the checkpoint also carries the head's own weight: peft saves it with the adapter)
+        loras = {k: v for k, v in saved.items() if k.replace(".default.", ".") in named}
         with torch.no_grad():
             for k, v in loras.items():
                 t = named[k.replace(".default.", ".")]
@@ -1602,26 +1559,12 @@ def main():
         if not loras:
             sys.exit("resume: no tensor of %s is one of the model's: %s... against %s..." % (
                 a.resume, sorted(saved)[:2], sorted(named)[:2]))
-        router_params, rtr_meta = load_router_lora(inner_base, a.resume, a.device)
-        print("resume: %d adapter tensors of %d in %s copied, among the model's %d that learn (router_lora=%s)" % (
-            len(loras), len(saved), a.resume, len(named), rtr_meta or "none"), flush=True)
-    if not router_params and a.router_lora_rank > 0:
-        rtr_layers = parse_layer_ids(a.router_lora_layers, len(inner_base.model.layers))
-        router_params = attach_router_lora(
-            inner_base,
-            rank=a.router_lora_rank,
-            alpha=a.router_lora_alpha,
-            rslora=a.rslora,
-            layer_ids=rtr_layers,
-        )
-        print("router_lora: attached r=%d alpha=%.1f rslora=%s on %d layers (%d params, lr_mult=%.2f)" % (
-            a.router_lora_rank, a.router_lora_alpha, a.rslora, len(rtr_layers),
-            sum(p.numel() for p in router_params), a.router_lr_mult), flush=True)
+        print("resume: %d adapter tensors of %d in %s copied, among the model's %d that learn" % (
+            len(loras), len(saved), a.resume, len(named)), flush=True)
     model.print_trainable_parameters()
     from refinedml.train.adamw_bf16 import AdamWBF16, clip_and_step
     from refinedml.train.triton_kernels import enable_blackwell_fusions, precompute_live_rows, warmup_fla_causal_conv1d
     from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
-    from refinedml.train.triton_kernels import precompute_live_rows
 
     if a.triton_grouped_mm is not None:
         q4m.Qwen4MoeTextExperts.use_triton_grouped_mm = bool(a.triton_grouped_mm)
@@ -1640,21 +1583,14 @@ def main():
         for path in a.diag or []:
             forb_diag(a, tok, model, path)
         return
-    rtr_set = {id(p) for p in router_params}
     if a.lora_dtype == "bf16":
         with torch.no_grad():
             for p in model.parameters():
-                if p.requires_grad and id(p) not in rtr_set and p.dtype != torch.bfloat16:
+                if p.requires_grad and p.dtype != torch.bfloat16:
                     p.data = p.data.to(torch.bfloat16)
-    base_named = [(n, p) for n, p in model.named_parameters() if p.requires_grad and id(p) not in rtr_set]
-    rtr_named = [(f"router_lora.{i}", p) for i, p in enumerate(router_params)]
-    base_params = [p for _, p in base_named]
-    params = base_params + list(router_params)
-    param_groups = [{"params": base_params, "param_names": [n for n, _ in base_named], "lr": a.lr}]
-    if router_params:
-        param_groups.append(
-            {"params": list(router_params), "param_names": [n for n, _ in rtr_named], "lr": a.lr * a.router_lr_mult}
-        )
+    base_named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    params = [p for _, p in base_named]
+    param_groups = [{"params": params, "param_names": [n for n, _ in base_named], "lr": a.lr}]
     has_bf16_trainable = any(p.dtype == torch.bfloat16 for p in params)
     use_adamw_bf16 = a.optimizer == "adamw_bf16" or (a.optimizer == "auto" and has_bf16_trainable)
     if use_adamw_bf16:
@@ -1808,7 +1744,7 @@ def main():
             was_train = inner.training
             inner.eval()
             try:
-                with region("pass.ref_forward"), torch.no_grad(), model.disable_adapter(), disable_router_lora(inner):
+                with region("pass.ref_forward"), torch.no_grad(), model.disable_adapter():
                     ref_hidden = inner.model(input_ids=t["input_ids"]).last_hidden_state
                 ref_states = ref_hidden[:, :-1][take]
                 del ref_hidden
@@ -2414,7 +2350,6 @@ def main():
             if step % a.save_every == 0 or step == total_steps:
                 save_dir = os.path.join(a.out, "final" if step == total_steps else "step-%d" % step)
                 model.save_pretrained(save_dir)
-                save_router_lora(inner, save_dir)
             if step >= total_steps:
                 done = True
                 break
@@ -2428,7 +2363,6 @@ def evaluate(a, tok, model, path=None):
     caught): the mean over the lines as every round's end prints it, then by kind of line - what tells the rounds
     apart on one and the same lines (scripts/_evals.sh on the Spark, --eval-only)"""
     from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
-    from refinedml.train.router_lora import disable_router_lora
     from refinedml.train.triton_kernels import precompute_live_rows
     model.eval()
     q4m.Qwen4MoeTextExperts.pad_rows = None
@@ -2456,7 +2390,7 @@ def evaluate(a, tok, model, path=None):
                 y_tok = lbl[:, 1:][take]
                 h_ref = None
                 if has_ref:
-                    with model.disable_adapter(), disable_router_lora(inner):
+                    with model.disable_adapter():
                         h_ref = inner.model(input_ids=inp).last_hidden_state[:, :-1][take]
                 # Map taken positions to answer vs think masks when marks are available
                 ans_mask_take = think_mask_take = None

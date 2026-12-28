@@ -8,12 +8,12 @@
 #     KL-bounded relative to `stock` for Stage-2 MOPD 3-teacher fusion (§4.4.2).
 
 [run]
-name = "r6_t1"
-description = "R6 Stage-1 Specialist T1: Short 22-lang translation + boosted transliteration/SFX + ~9% format compliance"
+name = "t1_short"
+description = "Stage-1 Specialist T1: Short 22-lang translation + boosted transliteration/SFX + ~9% format compliance"
 
 [paths]
 weights = "weights/Qwen4-35B-A3B"
-train_jsonl = "runs/assembled/train-r6-t1.jsonl"
+train_jsonl = "runs/assembled/train-t1.jsonl"
 runs_dir = "runs"
 resume_adapter = ""
 eval_vals = [
@@ -36,7 +36,6 @@ targets = [
     "shared_expert.up_proj",
     "shared_expert.down_proj",
 ]
-router_lora_rank = 0
 accum = 8
 batch = 16
 token_cap = 8192
@@ -71,4 +70,3 @@ blackwell_fuse = true
 triton_grouped_mm = true
 fla_conv1d = true
 mask_empty_think = true
-static_edit = ""

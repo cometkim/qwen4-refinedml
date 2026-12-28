@@ -5,12 +5,12 @@
 # language switching, and ~12% light format compliance, with bounded KL anchor for Stage-2 MOPD fusion.
 
 [run]
-name = "r6_t2"
-description = "R6 Stage-1 Specialist T2: Multi-paragraph 22-lang long-doc (high/off) + structured batch + multiturn + light format"
+name = "t2_long"
+description = "Stage-1 Specialist T2: Multi-paragraph 22-lang long-doc (high/off) + structured batch + multiturn + light format"
 
 [paths]
 weights = "weights/Qwen4-35B-A3B"
-train_jsonl = "runs/assembled/train-r6-t2.jsonl"
+train_jsonl = "runs/assembled/train-t2.jsonl"
 runs_dir = "runs"
 resume_adapter = ""
 eval_vals = [
@@ -33,7 +33,6 @@ targets = [
     "shared_expert.up_proj",
     "shared_expert.down_proj",
 ]
-router_lora_rank = 0
 accum = 8
 batch = 8
 token_cap = 8192
@@ -68,4 +67,3 @@ blackwell_fuse = true
 triton_grouped_mm = true
 fla_conv1d = true
 mask_empty_think = true
-static_edit = ""

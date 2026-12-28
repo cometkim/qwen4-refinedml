@@ -16,7 +16,7 @@ if str(EVAL_SCRIPTS) not in sys.path:
 
 
 class _StrictCharTok:
-    """Minimal deterministic tokenizer supporting preserve_thinking and offsets for encode_conv / train_dpo tests."""
+    """Minimal deterministic tokenizer supporting preserve_thinking and offsets for encode_conv / train_rl tests."""
 
     def apply_chat_template(
         self,
@@ -151,9 +151,9 @@ def test_p0_encode_conv_tito_newlines_marks_inline_backticks_and_learn_last_n() 
     assert "`projects/星屑の記録/out.json`" in exempt_txt
 
 
-def test_p0_dpo_raw_gen_newline_and_shared_prefix_mask() -> None:
+def test_p0_rollout_raw_gen_newline_and_empty_think_mask() -> None:
     pytest.importorskip("torch")
-    from refinedml.train import train_dpo as td
+    from refinedml.train import train_rl as trl
 
     tok = _StrictCharTok()
     pturns = [
@@ -161,7 +161,7 @@ def test_p0_dpo_raw_gen_newline_and_shared_prefix_mask() -> None:
         {"role": "assistant", "think": "Earlier CoT kept.", "answer": "Step 1"},
         {"role": "user", "content": "Now finish"},
     ]
-    raw_ids, raw_lab = td.encode_pair_side(
+    raw_ids, raw_lab = trl.encode_pair_side(
         tok, pturns, {"raw_gen": "Still thinking..."}, effort="high", tools=False, max_len=4096
     )
     rendered = tok.decode(raw_ids)
@@ -169,19 +169,15 @@ def test_p0_dpo_raw_gen_newline_and_shared_prefix_mask() -> None:
     assert "<think>\nStill thinking..." in rendered
     assert any(x >= 0 for x in raw_lab)
 
-    ch = td.encode_pair_side(
-        tok, pturns, {"think": "Shared CoT.", "answer": "Good longer answer here."}, effort="high", tools=False, max_len=4096
+    # Empty-think high turn with mask_empty_think=True masks the leading `</think>` token
+    ids_unm, lab_unm = trl.encode_pair_side(
+        tok, pturns, {"think": "", "answer": "Direct."}, effort="high", tools=False, max_len=4096, mask_empty_think=False
     )
-    rj = td.encode_pair_side(
-        tok, pturns, {"think": "Shared CoT.", "answer": "Bad."}, effort="high", tools=False, max_len=4096
+    ids_msk, lab_msk = trl.encode_pair_side(
+        tok, pturns, {"think": "", "answer": "Direct."}, effort="high", tools=False, max_len=4096, mask_empty_think=True
     )
-    assert ch is not None and rj is not None
-    c_dpo_lab, r_dpo_lab = td.mask_shared_learned_prefix(ch[0], ch[1], rj[0], rj[1])
-    c_kept = tok.decode([tid for tid, lab in zip(ch[0], c_dpo_lab, strict=True) if lab >= 0])
-    r_kept = tok.decode([tid for tid, lab in zip(rj[0], r_dpo_lab, strict=True) if lab >= 0])
-    assert "Shared CoT." not in c_kept and "Shared CoT." not in r_kept
-    assert "Good longer answer here." in c_kept
-    assert "Bad." in r_kept
+    assert ids_unm == ids_msk
+    assert sum(1 for x in lab_msk if x >= 0) < sum(1 for x in lab_unm if x >= 0)
 
 
 def test_p0_p4_lang_quote_arrow_single_splice_ja_simp_and_uk() -> None:

@@ -1,4 +1,4 @@
-"""Unit tests for Stage 2 RL rewards (`rl_rewards.py`) and GSPO / OAPL trainers (`train_rl.py`)."""
+"""Unit tests for Stage 3 OAPL rewards (`rl_rewards.py`) and OAPL trainer (`train_rl.py`)."""
 
 from __future__ import annotations
 
@@ -9,9 +9,7 @@ import torch
 
 from refinedml.train.rl_rewards import detect_repetition_loop, score_rollout, strip_harmless_wrapper
 from refinedml.train.train_rl import (
-    compute_gspo_advantages,
     compute_oapl_vstar_and_advantages,
-    gspo_item_loss,
     oapl_item_loss,
 )
 
@@ -108,40 +106,6 @@ def test_preserve_reward_checks_verbatim_paths_and_cot_collapse() -> None:
     )
     assert not collapsed["passed"] and collapsed["reward"] == 0.0
     assert any(x.startswith("cot_collapsed:") for x in collapsed["reasons"])
-
-
-def test_gspo_loss_gradient_direction_clipping_and_k3_kl_anchor() -> None:
-    # 1. Positive advantage pushes pol_avg_lp UP; negative advantage pushes pol_avg_lp DOWN
-    old_lp = torch.tensor(-1.5)
-    ent = torch.tensor(0.5)
-
-    p_pos = torch.tensor(-1.5, requires_grad=True)
-    loss_pos, m_pos = gspo_item_loss(p_pos, old_lp, adv=+1.0, ent=ent, kl_beta=0.0, entropy_coef=0.0)
-    loss_pos.backward()
-    assert p_pos.grad is not None and float(p_pos.grad) < 0.0  # descending loss increases p_pos!
-    assert m_pos["clipped"] == 0.0
-
-    p_neg = torch.tensor(-1.5, requires_grad=True)
-    loss_neg, _ = gspo_item_loss(p_neg, old_lp, adv=-1.0, ent=ent, kl_beta=0.0, entropy_coef=0.0)
-    loss_neg.backward()
-    assert p_neg.grad is not None and float(p_neg.grad) > 0.0  # descending loss decreases p_neg!
-
-    # 2. Tight GSPO upper clip (4e-4): once ratio > 1 + 4e-4 with adv > 0, PG gradient clips to 0
-    p_over = torch.tensor(-1.5 + 0.01, requires_grad=True)  # exp(0.01) ~ 1.01 > 1.0004
-    loss_over, m_over = gspo_item_loss(p_over, old_lp, adv=+1.0, ent=ent, eps_high=4e-4, kl_beta=0.0, entropy_coef=0.0)
-    loss_over.backward()
-    assert m_over["clipped"] == 1.0
-    assert float(p_over.grad) == pytest.approx(0.0, abs=1e-7)
-
-    # 3. Zero-advantage preservation item still gets exact restoring KL gradient toward old_lp
-    p_drift = torch.tensor(-1.4, requires_grad=True)  # drifted +0.1 above old_lp
-    loss_kl, m_kl = gspo_item_loss(p_drift, old_lp, adv=0.0, ent=ent, kl_beta=0.05, entropy_coef=0.0)
-    loss_kl.backward()
-    assert m_kl["kl"] > 0.0
-    assert float(p_drift.grad) > 0.0  # pulls p_drift back DOWN toward old_lp!
-
-    # 4. Zero-variance reward group returns exact zero advantages
-    assert compute_gspo_advantages([1.0, 1.0, 1.0, 1.0]) == [0.0, 0.0, 0.0, 0.0]
 
 
 def test_oapl_vstar_and_self_quenching_restoring_force() -> None:
