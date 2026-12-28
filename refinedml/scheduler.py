@@ -1582,6 +1582,7 @@ def _run_on_node(
         exports = " ".join(f"{k}={json.dumps(v)}" for k, v in env_extra.items())
         inner_sh = (
             f'export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$PATH"; '
+            f"export UV_NO_SYNC=1; "
             f"{('export ' + exports + '; ') if exports else ''}"
             f"cd {node.remote_workdir or '.'} && {cmd_str}"
         )

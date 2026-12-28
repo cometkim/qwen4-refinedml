@@ -245,6 +245,8 @@ def _run_cmd(cmd: list[str], log_path: Path, extra_env: dict[str, str] | None = 
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("MALLOC_ARENA_MAX", "4")
     env.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+    env.setdefault("MALLOC_ARENA_MAX", "4")
+    env.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
     if extra_env:
         env.update(extra_env)
     with log_path.open("w", encoding="utf-8") as log_fh:
@@ -594,7 +596,7 @@ def mopd(
     eval_vals: Annotated[
         str,
         typer.Option("--eval-vals", help="Comma-separated BF16 val JSONLs after training."),
-    ] = "data_r6/t1_short_translit/validation/val-r5-core.jsonl,data_r6/t2_long_doc/validation/val-r6-t2-ldoc.jsonl,data_r6/t1_short_translit/validation/val-r5-preserve.jsonl",
+    ] = "data_r6/t1_short_translit/validation/val-r5-core.jsonl,data_r6/t1_short_translit/validation/val-r5-euro6-translit.jsonl,data_r6/t2_long_doc/validation/val-r6-t2-ldoc.jsonl,data_r6/t1_short_translit/validation/val-r5-preserve.jsonl",
     save_every: Annotated[int, typer.Option("--save-every", min=1)] = 40,
     log_every: Annotated[int, typer.Option("--log-every", min=1)] = 4,
     seed: Annotated[int, typer.Option("--seed")] = 42,
@@ -710,7 +712,7 @@ def oapl(
     eval_vals: Annotated[
         str,
         typer.Option("--eval-vals", help="Comma-separated BF16 val JSONLs after training."),
-    ] = "data_r6/t1_short_translit/validation/val-r5-core.jsonl,data_r6/t2_long_doc/validation/val-r6-t2-ldoc.jsonl,data_r6/t1_short_translit/validation/val-r5-preserve.jsonl",
+    ] = "data_r6/t1_short_translit/validation/val-r5-core.jsonl,data_r6/t1_short_translit/validation/val-r5-euro6-translit.jsonl,data_r6/t2_long_doc/validation/val-r6-t2-ldoc.jsonl,data_r6/t1_short_translit/validation/val-r5-preserve.jsonl",
     save_every: Annotated[int, typer.Option("--save-every", min=1)] = 40,
     log_every: Annotated[int, typer.Option("--log-every", min=1)] = 2,
     seed: Annotated[int, typer.Option("--seed")] = 0,
