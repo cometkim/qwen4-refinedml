@@ -6361,7 +6361,14 @@ def run_web_dashboard(
                 return
             self.send_error(HTTPStatus.NOT_FOUND)
 
-    server = ThreadingHTTPServer((host, port), _Handler)
+    class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                return
+            super().handle_error(request, client_address)
+
+    server = _QuietThreadingHTTPServer((host, port), _Handler)
     typer.echo(f"[dashboard] Web UI listening at http://{host}:{port}/  (Ctrl+C to detach; jobs keep running)")
     try:
         server.serve_forever()
