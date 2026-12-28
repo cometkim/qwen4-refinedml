@@ -2,6 +2,8 @@
 #
 # Run comprehensive release verification on ANY trained adapter (`runs/train/{run_name}/final`):
 #   uv run refinedml-schedule run --topology configs/topology-eval-full.toml --run-name r7_oapl --tag r7o0
+# Enable the optional air-gapped SWE-bench Verified final gate (50-100 samples):
+#   uv run refinedml-schedule run --topology configs/topology-eval-full.toml --run-name r7_oapl --tag r7o0 --enable-tasks eval-swebench --var swebench_limit=50
 
 [topology]
 name = "eval-full-basalt"
@@ -17,7 +19,10 @@ teacher_model = "gemma-4-31b-it"
 teacher_port = "8086"
 teacher_api = "http://127.0.0.1:8086/v1"
 teacher_workers = "4"
+swebench_limit = "50"
+swebench_workers = "8"
 ensure_student = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -{node_id} --ctx 32768 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {max_running} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
+ensure_student_64k = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -{node_id}-64k --ctx 65536 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {swebench_workers} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
 ensure_student_96k = "uv run --extra merge python engines/basalt/prepare_eval.py --tag {tag} --lora runs/train/{run_name}/final --suffix -{node_id}-96k --ctx 98304 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running 2 --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
 ensure_teacher = "uv run python engines/basalt/prepare_eval.py --mode config-only --tag teacher --pack {teacher_pack} --alias {teacher_model} --suffix -{node_id} --ctx 32768 --kv fp8 --ple-io none --vision dynamic --reasoning-effort none --vram-reserve-mib {vram_reserve_mib} --max-running 4 --spec 0 --gpu {gpu_index} --port {teacher_port} --serve --pid-file {basalt_pid} --log-file {basalt_log}"
 
@@ -49,7 +54,7 @@ ssh_host_env = "RTX5090_SSH_HOST"
 gpu_index = 1
 enabled = true
 optional = true
-capabilities = ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu", "ext-bench"]
+capabilities = ["eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu", "ext-bench", "swebench"]
 [nodes.vars]
 sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
 
@@ -324,6 +329,19 @@ priority = 66
 cmd = "{ensure_teacher} && uv run --extra eval refinedml-eval --score meme-judge-b --tags {tag} --workers {teacher_workers} --teacher-api {teacher_api} --teacher-model {teacher_model}"
 
 [[tasks]]
+id = "eval-swebench"
+name = "Optional Final Gate: SWE-bench Verified (50-100, air-gapped)"
+role = "gate"
+workload = "compute_heavy"
+work_units = 100.0
+depends_on = ["gate-agentic"]
+requires = ["swebench"]
+movable = false
+optional = true
+priority = 65
+cmd = "{ensure_student_64k} && uv run --extra eval refinedml-eval --suites swebench --tag {tag} --workers {swebench_workers} --swebench-limit {swebench_limit} --student-api {student_api}"
+
+[[tasks]]
 id = "stop-remote-basalt"
 name = "Stop Remote Basalt Server"
 role = "score"
@@ -342,7 +360,7 @@ name = "CPU Unified Scorecard"
 role = "score"
 workload = "io_cpu"
 work_units = 1.5
-depends_on = ["eval-core-s0", "eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-humaneval", "eval-mmlu", "eval-gsm8k", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b", "stop-remote-basalt"]
+depends_on = ["eval-core-s0", "eval-euro6", "eval-toolbatch", "eval-translit", "eval-rpgbatch", "eval-cotstress", "eval-pfgen-a", "eval-pfgen-b", "eval-jaclean-pp15", "eval-jaclean-pp0", "eval-humaneval", "eval-mmlu", "eval-gsm8k", "eval-insttrans-a", "eval-insttrans-b", "eval-meme", "eval-sandglass", "eval-qe", "gate-agentic-70k", "teacher-judge", "teacher-eye", "teacher-meme-a", "teacher-meme-b", "eval-swebench", "stop-remote-basalt"]
 requires = ["cpu", "metricx"]
 movable = false
 priority = 60

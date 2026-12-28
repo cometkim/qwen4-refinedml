@@ -412,12 +412,57 @@ def apply_topology_overrides(
     add_nodes: list[str] | None = None,
     node_vars: list[str] | None = None,
     topo_vars: list[str] | None = None,
+    enable_tasks: list[str] | None = None,
     probe_live: bool = False,
 ) -> tuple[MultiNodeTopologyConfig, list[str]]:
-    """Return an updated topology reflecting runtime node removals, additions, var overrides, or probes."""
+    """Return an updated topology reflecting runtime node removals, additions, var overrides, optional tasks, or probes."""
     nodes = [n.model_copy(deep=True) for n in cfg.nodes]
     merged_vars = dict(cfg.vars)
     notes: list[str] = []
+
+    requested_enable = {
+        item.strip() for raw in (enable_tasks or []) for item in raw.split(",") if item.strip()
+    }
+    all_task_ids = {t.id for t in cfg.tasks}
+    unknown_enable = sorted(requested_enable - all_task_ids)
+    if unknown_enable:
+        raise ValueError(f"Unknown task id(s) for --enable-tasks: {', '.join(unknown_enable)}")
+
+    tasks_by_id = {t.id: t for t in cfg.tasks}
+    pruned_ids = {t.id for t in cfg.tasks if t.optional and t.id not in requested_enable}
+    if pruned_ids:
+        def _resolve_deps(deps: list[str]) -> list[str]:
+            resolved: list[str] = []
+            seen: set[str] = set()
+            queue = list(deps)
+            while queue:
+                dep = queue.pop(0)
+                if dep in seen:
+                    continue
+                seen.add(dep)
+                if dep in pruned_ids:
+                    queue = list(tasks_by_id[dep].depends_on) + queue
+                else:
+                    resolved.append(dep)
+            return resolved
+
+        kept_tasks: list[DagTaskConfig] = []
+        for t in cfg.tasks:
+            if t.id in pruned_ids:
+                continue
+            tc = t.model_copy(deep=True)
+            if any(d in pruned_ids for d in tc.depends_on):
+                tc.depends_on = _resolve_deps(tc.depends_on)
+            kept_tasks.append(tc)
+        if not kept_tasks:
+            raise ValueError("No active tasks remain in topology after filtering optional tasks.")
+        notes.append(f"omitted optional task(s): {', '.join(sorted(pruned_ids))} (enable via --enable-tasks)")
+    else:
+        kept_tasks = [t.model_copy(deep=True) for t in cfg.tasks]
+
+    enabled_opt = sorted(t.id for t in kept_tasks if t.optional and t.id in requested_enable)
+    if enabled_opt:
+        notes.append(f"enabled optional task(s): {', '.join(enabled_opt)}")
 
     if topo_vars:
         for expr in topo_vars:
@@ -475,7 +520,7 @@ def apply_topology_overrides(
                 n.enabled = False
                 notes.append(f"dropped node `{n.id}`")
 
-    updated_cfg = cfg.model_copy(update={"nodes": nodes, "vars": merged_vars})
+    updated_cfg = cfg.model_copy(update={"nodes": nodes, "tasks": kept_tasks, "vars": merged_vars})
 
     if probe_live:
         tels = probe_all_nodes(updated_cfg, timeout_s=4.0)
@@ -1687,6 +1732,13 @@ def plan(
         list[str] | None,
         typer.Option("--var", help="Override topology [vars] entry, e.g. `eval_pack=models/foo.basalt` (repeatable)."),
     ] = None,
+    enable_tasks: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--enable-tasks",
+            help="Opt-in optional task id(s) (repeatable or comma-separated), e.g. `--enable-tasks eval-swebench`.",
+        ),
+    ] = None,
     probe_live: Annotated[
         bool, typer.Option("--probe-live", help="Probe live hardware and auto-exclude offline/detached nodes.")
     ] = False,
@@ -1698,7 +1750,13 @@ def plan(
     topo_path = resolve_topology_path(topology, run_name=run_name)
     cfg = load_multi_topology(topo_path)
     cfg, notes = apply_topology_overrides(
-        cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, topo_vars=var, probe_live=probe_live
+        cfg,
+        drop_nodes=drop_node,
+        add_nodes=add_node,
+        node_vars=node_var,
+        topo_vars=var,
+        enable_tasks=enable_tasks,
+        probe_live=probe_live,
     )
     for note in notes:
         typer.echo(f"[topology] {note}")
@@ -1776,6 +1834,10 @@ def audit(
     add_node: Annotated[list[str] | None, typer.Option("--add-node")] = None,
     node_var: Annotated[list[str] | None, typer.Option("--node-var")] = None,
     var: Annotated[list[str] | None, typer.Option("--var")] = None,
+    enable_tasks: Annotated[
+        list[str] | None,
+        typer.Option("--enable-tasks", help="Opt-in optional task id(s), e.g. `--enable-tasks eval-swebench`."),
+    ] = None,
     probe: Annotated[
         bool, typer.Option("--probe", help="Also probe live GPU utilization, memory, and power draw per node.")
     ] = False,
@@ -1786,7 +1848,13 @@ def audit(
     """Audit whether each step's multi-node placement is optimal and quantify time savings."""
     cfg = load_multi_topology(resolve_topology_path(topology))
     cfg, notes = apply_topology_overrides(
-        cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, topo_vars=var, probe_live=probe_live
+        cfg,
+        drop_nodes=drop_node,
+        add_nodes=add_node,
+        node_vars=node_var,
+        topo_vars=var,
+        enable_tasks=enable_tasks,
+        probe_live=probe_live,
     )
     for note in notes:
         typer.echo(f"[topology] {note}")
@@ -1870,24 +1938,34 @@ def rebalance(
     base_cfg = load_multi_topology(resolve_topology_path(topology, run_name=run_name))
     hist = _load_history_medians(topology_name=base_cfg.topology.name)
     sp = _state_path(run_name)
+    opt_ids = {t.id for t in base_cfg.tasks if t.optional}
     if sp.is_file():
         state = ScheduleRunState.model_validate_json(sp.read_text(encoding="utf-8"))
+        enabled_from_state = [s.task_id for s in state.slots if s.task_id in opt_ids]
     else:
-        slots, ms = compute_schedule(base_cfg, optimize=True, history_medians=hist)
+        enabled_from_state = []
+        init_cfg, _ = apply_topology_overrides(base_cfg)
+        slots, ms = compute_schedule(init_cfg, optimize=True, history_medians=hist)
         state = ScheduleRunState(
             run_name=run_name,
-            topology_name=base_cfg.topology.name,
+            topology_name=init_cfg.topology.name,
             tag=run_name,
             created_utc=_utc_now(),
             updated_utc=_utc_now(),
-            node_speed_scale={n.id: 1.0 for n in base_cfg.nodes if n.enabled},
+            node_speed_scale={n.id: 1.0 for n in init_cfg.nodes if n.enabled},
             slots=slots,
             makespan_min=ms,
             initial_makespan_min=ms,
             status="running",
         )
 
-    cfg, notes = apply_topology_overrides(base_cfg, drop_nodes=drop_node, add_nodes=add_node, probe_live=probe_live)
+    cfg, notes = apply_topology_overrides(
+        base_cfg,
+        drop_nodes=drop_node,
+        add_nodes=add_node,
+        enable_tasks=enabled_from_state,
+        probe_live=probe_live,
+    )
     for note in notes:
         typer.echo(f"[topology] {note}")
 
@@ -1979,6 +2057,13 @@ def run(
         list[str] | None,
         typer.Option("--var", help="Override topology [vars] entry, e.g. `eval_pack=models/foo.basalt` (repeatable)."),
     ] = None,
+    enable_tasks: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--enable-tasks",
+            help="Opt-in optional task id(s) (repeatable or comma-separated), e.g. `--enable-tasks eval-swebench`.",
+        ),
+    ] = None,
     skip_tasks: Annotated[
         list[str] | None,
         typer.Option(
@@ -1997,7 +2082,12 @@ def run(
     eff_tag = tag or f"{run_name}0"
     cfg = load_multi_topology(topo_path)
     cfg, notes = apply_topology_overrides(
-        cfg, drop_nodes=drop_node, add_nodes=add_node, node_vars=node_var, topo_vars=var
+        cfg,
+        drop_nodes=drop_node,
+        add_nodes=add_node,
+        node_vars=node_var,
+        topo_vars=var,
+        enable_tasks=enable_tasks,
     )
     for note in notes:
         typer.echo(f"[topology] {note}")
@@ -2227,6 +2317,14 @@ def run(
                         if cur_mt != last_topo_mtime:
                             try:
                                 new_cfg = load_multi_topology(topo_path)
+                                new_cfg, _ = apply_topology_overrides(
+                                    new_cfg,
+                                    drop_nodes=drop_node,
+                                    add_nodes=add_node,
+                                    node_vars=node_var,
+                                    topo_vars=var,
+                                    enable_tasks=enable_tasks,
+                                )
                                 if max_hours > 0:
                                     new_cfg.topology.max_hours = max_hours
                                 state_ids = {s.task_id for s in state.slots}

@@ -177,6 +177,7 @@ class DagTaskConfig(BaseModel, extra="forbid"):
     movable: bool = True
     priority: int = 50
     allow_fail: bool = False
+    optional: bool = False
     cmd: NonEmptyStr
     cmd_by_node: dict[str, NonEmptyStr] = Field(default_factory=dict)
     env: dict[str, str] = Field(default_factory=dict)

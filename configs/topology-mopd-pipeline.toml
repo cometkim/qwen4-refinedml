@@ -7,6 +7,8 @@
 #
 # Launch full automated pipeline:
 #   uv run refinedml-schedule run --topology configs/topology-mopd-pipeline.toml --run-name r7 --tag r7o0
+# Enable the optional air-gapped SWE-bench Verified final gate (50-100 samples):
+#   uv run refinedml-schedule run --topology configs/topology-mopd-pipeline.toml --run-name r7 --tag r7o0 --enable-tasks eval-swebench --var swebench_limit=50
 # Resume or skip already-trained specialists cleanly:
 #   uv run refinedml-schedule run --topology configs/topology-mopd-pipeline.toml --run-name r7 --tag r7o0 --skip-tasks data-t1,train-t1,eval-t1-fast
 
@@ -32,8 +34,11 @@ oapl_lr = "1e-5"
 oapl_beta1 = "0.7"
 oapl_beta2 = "1.2"
 rollout_workers = "12"
+swebench_limit = "50"
+swebench_workers = "8"
 ensure_stock = "uv run --extra merge python engines/basalt/prepare_eval.py --tag stock --suffix -{node_id} --ctx 32768 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {max_running} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log}"
 ensure_lora_base = "uv run --extra merge python engines/basalt/prepare_eval.py --suffix -{node_id} --ctx 32768 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {max_running} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
+ensure_lora_64k = "uv run --extra merge python engines/basalt/prepare_eval.py --suffix -{node_id}-64k --ctx 65536 --kv int8 --vram-reserve-mib {vram_reserve_mib} --max-running {swebench_workers} --spec {spec} --drafter {drafter} --gpu {gpu_index} --port {basalt_port} --serve --pid-file {basalt_pid} --log-file {basalt_log} {sync_lora_args}"
 
 # ---------------- Logical GPU Workers ----------------
 
@@ -63,7 +68,7 @@ ssh_host_env = "RTX5090_SSH_HOST"
 gpu_index = 1
 enabled = true
 optional = true
-capabilities = ["rollout", "eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu"]
+capabilities = ["rollout", "eval-short", "eval-medium", "eval-long", "agentic", "teacher", "metricx", "merge", "cpu", "swebench"]
 [nodes.vars]
 sync_lora_args = "--sync-lora-from-env SPARK_SSH_HOST"
 
@@ -267,12 +272,25 @@ priority = 86
 cmd = "{ensure_lora_base} --tag {tag} --lora runs/train/{run_name}_oapl/final && uv run --extra eval refinedml-eval --suites student-fast --tag {tag} --workers {student_workers} --student-api {student_api}"
 
 [[tasks]]
+id = "eval-swebench"
+name = "Optional Final Gate: SWE-bench Verified (50-100, air-gapped)"
+role = "gate"
+workload = "compute_heavy"
+work_units = 100.0
+depends_on = ["gate-agentic"]
+requires = ["swebench"]
+movable = false
+optional = true
+priority = 84
+cmd = "{ensure_lora_64k} --tag {tag} --lora runs/train/{run_name}_oapl/final && uv run --extra eval refinedml-eval --suites swebench --tag {tag} --workers {swebench_workers} --swebench-limit {swebench_limit} --student-api {student_api}"
+
+[[tasks]]
 id = "score-summary"
 name = "Unified Final Scorecard (MetricX + Fast Suite)"
 role = "score"
 workload = "io_cpu"
 work_units = 2.0
-depends_on = ["eval-student-fast"]
+depends_on = ["eval-student-fast", "eval-swebench"]
 requires = ["cpu", "metricx"]
 movable = false
 priority = 80

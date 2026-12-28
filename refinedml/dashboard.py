@@ -3988,6 +3988,15 @@ def collect_dashboard_snapshot(
     sched_tels = _historical_train_telemetry(cfg, active_run_label) if viewing_history else tels
     eff_run_key = active_run_label or (state.run_name if state else "planned")
     eff_cfg = cfg if state is None else _resolve_topology_for_state(cfg, state)
+    from refinedml.scheduler import apply_topology_overrides as _apply_topo_overrides
+
+    if state is None:
+        eff_cfg, _ = _apply_topo_overrides(eff_cfg)
+    else:
+        opt_ids = {t.id for t in eff_cfg.tasks if t.optional}
+        eff_cfg, _ = _apply_topo_overrides(
+            eff_cfg, enable_tasks=[s.task_id for s in state.slots if s.task_id in opt_ids]
+        )
     saved_migs = load_task_migrations(eff_run_key)
     if state is None:
         base_slots, base_ms = compute_schedule(eff_cfg, optimize=True)
@@ -5121,7 +5130,7 @@ _WEB_HTML = """<!DOCTYPE html>
     <div class="mt-hdr">
       <div>
         <h2 style="margin:0;">Multi-Teacher 3-Stage Pipeline (Stage 1 Teachers &rarr; Stage 2 MOPD &rarr; Stage 3 OAPL)</h2>
-        <div class="sub" id="mt-pipe-sub" style="margin-top:2px;">Click any Teacher or Stage card to inspect its step-by-step curves below.</div>
+        <div class="sub" id="mt-pipe-sub" style="margin-top:2px;">Click any Teacher or Stage card to inspect its step-by-step curves below. All Loss, val-*, and KL gap metrics: &darr; lower is better (0 KL = identical to teacher).</div>
       </div>
       <div class="mt-tabs" id="mt-pipe-tabs"></div>
     </div>
@@ -5130,9 +5139,15 @@ _WEB_HTML = """<!DOCTYPE html>
       <table>
         <thead>
           <tr>
-            <th>Stage</th><th>Run</th><th>Algo</th><th>Steps</th><th>Train Loss</th>
-            <th>Teacher FKL (T1 / T2 / T3)</th><th>val-core (ans)</th><th>val-euro6</th>
-            <th>val-ldoc</th><th>Pres KL</th><th>forb oth / H</th><th>Status</th>
+            <th>Stage</th><th>Run</th><th>Algo</th><th>Steps</th>
+            <th title="Training loss (lower is better)">Train Loss &darr;</th>
+            <th title="Forward-KL distance from each teacher (0 = identical to teacher; lower = closer, higher T3 = more drift from stock)">Teacher KL Gap &darr; (T1 / T2 / T3)</th>
+            <th title="BF16 validation CE loss on val-r5-core (lower is better vs stock)">val-core &darr; (ans)</th>
+            <th title="BF16 validation CE loss on val-r5-euro6-translit (lower is better vs stock)">val-euro6 &darr;</th>
+            <th title="BF16 validation CE loss on val-r6-t2-ldoc (lower is better vs stock)">val-ldoc &darr;</th>
+            <th title="Forward-KL drift vs stock on val-r5-preserve (lower = better preservation)">Pres KL &darr;</th>
+            <th title="Forbidden-script mass on non-Latin languages (lower is better) / entropy H">forb oth &darr; / H</th>
+            <th>Status</th>
           </tr>
         </thead>
         <tbody id="mt-table-body"></tbody>
@@ -5441,34 +5456,34 @@ function renderMultiTeacher(mt, activeRunName) {
     let domHtml = '';
     if (c.stage_key === 'mopd' && (m.dom_t1 != null || m.dom_t2 != null || m.dom_t3 != null)) {
       const fPair = (a, b) => (a != null && b != null) ? `${a.toFixed(3)}→${b.toFixed(3)}` : fmtNum(b, 3);
-      domHtml = `<div class="mt-dom-row mono">
-        <span class="mt-dom-pill t1">T1 ${fPair(m.dom_t1_first, m.dom_t1)}</span>
-        <span class="mt-dom-pill t2">T2 ${fPair(m.dom_t2_first, m.dom_t2)}</span>
-        <span class="mt-dom-pill t3">T3 ${fPair(m.dom_t3_first, m.dom_t3)}</span>
+      domHtml = `<div class="mt-dom-row mono" title="KL distance to each teacher (↓ lower = closer to teacher; higher T3 = more drift from stock)">
+        <span class="mt-dom-pill t1" title="KL gap to T1 short/translit teacher (↓ closer)">T1 gap ${fPair(m.dom_t1_first, m.dom_t1)}</span>
+        <span class="mt-dom-pill t2" title="KL gap to T2 long-doc/batch teacher (↓ closer)">T2 gap ${fPair(m.dom_t2_first, m.dom_t2)}</span>
+        <span class="mt-dom-pill t3" title="KL drift from T3=stock reference (0 = exact stock; higher = drifted away from stock)">T3 drift ${fPair(m.dom_t3_first, m.dom_t3)}</span>
       </div>`;
     }
 
     const kv = [];
     if (c.state === 'reference') {
-      kv.push(['val-core', fmtNum(m.val_core, 4)], ['val-euro6', fmtNum(m.val_euro6, 4)]);
-      kv.push(['val-ldoc', fmtNum(m.val_ldoc, 4)], ['val-pres', fmtNum(m.val_pres, 4)]);
+      kv.push(['val-core ↓', fmtNum(m.val_core, 4)], ['val-euro6 ↓', fmtNum(m.val_euro6, 4)]);
+      kv.push(['val-ldoc ↓', fmtNum(m.val_ldoc, 4)], ['val-pres ↓', fmtNum(m.val_pres, 4)]);
     } else if (!isPend) {
       if (c.stage_key === 'mopd') {
-        kv.push(['Distill Loss', m.loss_first != null ? `${fmtNum(m.loss_first, 3)}→${fmtNum(m.loss, 3)}` : fmtNum(m.loss, 4)]);
-        kv.push(['JSD / Ent', `${fmtNum(m.rev_kl, 4)} / ${fmtNum(m.ent, 3)}`]);
+        kv.push(['Distill Loss ↓', m.loss_first != null ? `${fmtNum(m.loss_first, 3)}→${fmtNum(m.loss, 3)}` : fmtNum(m.loss, 4)]);
+        kv.push(['JSD ↓ / Ent', `${fmtNum(m.rev_kl, 4)} / ${fmtNum(m.ent, 3)}`]);
       } else if (c.stage_key === 'oapl') {
-        kv.push(['OAPL Loss', fmtNum(m.loss, 4)], ['|Δ logp|', fmtNum(m.delta_abs, 5)]);
-        kv.push(['KL (k3) / Ent', `${fmtNum(m.kl, 5)} / ${fmtNum(m.ent, 3)}`], ['Grad Norm', fmtNum(m.gnorm, 3)]);
+        kv.push(['OAPL Loss ↓', fmtNum(m.loss, 4)], ['|Δ logp|', fmtNum(m.delta_abs, 5)]);
+        kv.push(['KL (k3) ↓ / Ent', `${fmtNum(m.kl, 5)} / ${fmtNum(m.ent, 3)}`], ['Grad Norm', fmtNum(m.gnorm, 3)]);
       } else {
-        kv.push(['Train Loss', m.loss_first != null ? `${fmtNum(m.loss_first, 2)}→${fmtNum(m.loss, 3)}` : fmtNum(m.loss, 4)]);
-        if (m.ban != null) kv.push(['Script-Ban', `${fmtNum(m.ban, 3)} / w:${fmtNum(m.words, 2)}`]);
-        else kv.push(['KL / kl_only', `${fmtNum(m.kl, 3)} / ${fmtNum(m.kl_only, 4)}`]);
+        kv.push(['Train Loss ↓', m.loss_first != null ? `${fmtNum(m.loss_first, 2)}→${fmtNum(m.loss, 3)}` : fmtNum(m.loss, 4)]);
+        if (m.ban != null) kv.push(['Script-Ban ↓', `${fmtNum(m.ban, 3)} / w:${fmtNum(m.words, 2)}`]);
+        else kv.push(['KL ↓ / kl_only', `${fmtNum(m.kl, 3)} / ${fmtNum(m.kl_only, 4)}`]);
       }
-      if (m.val_core != null) kv.push(['val-core (ans)', `${fmtNum(m.val_core, 3)} (${fmtNum(m.val_core_ans, 3)})`]);
-      if (m.val_ldoc != null) kv.push(['val-ldoc', fmtNum(m.val_ldoc, 4)]);
-      else if (m.val_euro6 != null) kv.push(['val-euro6', fmtNum(m.val_euro6, 4)]);
-      if (m.pres_kl != null) kv.push(['Pres ref_kl', fmtNum(m.pres_kl, 4)]);
-      if (m.forb_oth != null || m.forb_h != null) kv.push(['forb oth / H', `${fmtNum(m.forb_oth, 4)} / ${fmtNum(m.forb_h, 3)}`]);
+      if (m.val_core != null) kv.push(['val-core ↓ (ans)', `${fmtNum(m.val_core, 3)} (${fmtNum(m.val_core_ans, 3)})`]);
+      if (m.val_ldoc != null) kv.push(['val-ldoc ↓', fmtNum(m.val_ldoc, 4)]);
+      else if (m.val_euro6 != null) kv.push(['val-euro6 ↓', fmtNum(m.val_euro6, 4)]);
+      if (m.pres_kl != null) kv.push(['Pres ref_kl ↓', fmtNum(m.pres_kl, 4)]);
+      if (m.forb_oth != null || m.forb_h != null) kv.push(['forb oth ↓ / H', `${fmtNum(m.forb_oth, 4)} / ${fmtNum(m.forb_h, 3)}`]);
     }
 
     const progLine = c.of
@@ -5528,16 +5543,30 @@ function renderMultiTeacher(mt, activeRunName) {
 
   // Stage-by-Stage Progression Table
   const rows = pipe.stage_rows || [];
+  const stockM = ((rows.find(x => x.state === 'reference') || {}).metrics) || {};
+  const fmtValDelta = (val, ref, digits = 4) => {
+    if (val == null) return '-';
+    const base = fmtNum(val, digits);
+    if (ref == null || !Number.isFinite(Number(val)) || !Number.isFinite(Number(ref))) return base;
+    const d = Number(val) - Number(ref);
+    if (Math.abs(d) < 1e-6) return base;
+    const cls = d < 0 ? 'var(--ok)' : 'var(--crit)';
+    const sign = d > 0 ? '+' : '';
+    return `${base} <span style="color:${cls};font-size:0.74rem;">(${sign}${d.toFixed(3)})</span>`;
+  };
   tblBody.innerHTML = rows.length ? rows.map(c => {
     const m = c.metrics || {};
     const clickable = Boolean(c.run_name);
     const isSel = clickable && c.run_name === activeRunName;
+    const isRef = c.state === 'reference';
     const fklTxt = (m.dom_t1 != null || m.dom_t2 != null || m.dom_t3 != null)
       ? `<span style="color:var(--accent)">${fmtNum(m.dom_t1, 3)}</span> / <span style="color:var(--warn)">${fmtNum(m.dom_t2, 3)}</span> / <span style="color:var(--ok)">${fmtNum(m.dom_t3, 3)}</span>`
       : '-';
     const vcTxt = m.val_core != null
-      ? `${fmtNum(m.val_core, 4)}${m.val_core_ans != null ? ` (${fmtNum(m.val_core_ans, 4)})` : ''}`
+      ? `${isRef ? fmtNum(m.val_core, 4) : fmtValDelta(m.val_core, stockM.val_core, 4)}${m.val_core_ans != null ? ` <span class="sub">(${fmtNum(m.val_core_ans, 3)})</span>` : ''}`
       : '-';
+    const veTxt = isRef ? fmtNum(m.val_euro6, 4) : fmtValDelta(m.val_euro6, stockM.val_euro6, 4);
+    const vlTxt = isRef ? fmtNum(m.val_ldoc, 4) : fmtValDelta(m.val_ldoc, stockM.val_ldoc, 4);
     const forbTxt = (m.forb_oth != null || m.forb_h != null)
       ? `${fmtNum(m.forb_oth, 4)} / ${fmtNum(m.forb_h, 3)}`
       : '-';
@@ -5549,8 +5578,8 @@ function renderMultiTeacher(mt, activeRunName) {
       <td class="mono">${fmtNum(m.loss, 4)}</td>
       <td class="mono">${fklTxt}</td>
       <td class="mono">${vcTxt}</td>
-      <td class="mono">${fmtNum(m.val_euro6, 4)}</td>
-      <td class="mono">${fmtNum(m.val_ldoc, 4)}</td>
+      <td class="mono">${veTxt}</td>
+      <td class="mono">${vlTxt}</td>
       <td class="mono">${fmtNum(m.pres_kl, 4)}</td>
       <td class="mono">${forbTxt}</td>
       <td>${statePill(c.state)}</td>
